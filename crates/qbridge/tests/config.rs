@@ -495,6 +495,7 @@ secret = "s"
         default_resolved.identity_commands.register_mapping_command,
         "/registermapping"
     );
+    assert!(!default_resolved.identity_commands.allow_self_mapping);
     assert!(default_resolved.identity_commands.admin_openids.is_empty());
 
     let custom = Config::parse(
@@ -515,6 +516,7 @@ get_openid = true
 get_openid_command = "/oid"
 register_mapping = true
 register_mapping_command = "/map"
+allow_self_mapping = true
 admin_openids = ["ADMIN_OPENID_1", "ADMIN-2"]
 "#,
     )
@@ -526,6 +528,7 @@ admin_openids = ["ADMIN_OPENID_1", "ADMIN-2"]
     assert_eq!(custom.identity_commands.get_openid_command, "/oid");
     assert!(custom.identity_commands.register_mapping);
     assert_eq!(custom.identity_commands.register_mapping_command, "/map");
+    assert!(custom.identity_commands.allow_self_mapping);
     assert_eq!(
         custom.identity_commands.admin_openids,
         vec!["ADMIN_OPENID_1".to_owned(), "ADMIN-2".to_owned()]

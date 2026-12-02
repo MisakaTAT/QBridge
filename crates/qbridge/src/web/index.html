@@ -565,7 +565,13 @@
                 </div>
               </div>
               <div>
-                <label for="f-admins" class="block text-xs text-stone-500 mb-1">管理员 OpenID 白名单（每行一个，留空不限制）</label>
+                <label class="inline-flex items-center gap-2 cursor-pointer text-xs text-stone-700">
+                  <input id="f-cmd-self" type="checkbox" class="w-4 h-4 accent-stone-900" />
+                  <span>允许非管理员自助绑定自己（allow_self_mapping）</span>
+                </label>
+              </div>
+              <div>
+                <label for="f-admins" class="block text-xs text-stone-500 mb-1">管理员 OpenID 列表（每行一个；留空且未开启自助绑定时全部拒绝）</label>
                 <textarea id="f-admins" rows="3"
                   class="w-full p-2.5 rounded-lg border border-stone-300 font-mono text-xs"></textarea>
               </div>
@@ -944,6 +950,7 @@
         $("f-cmd-get-name").value = c.identity.commands.get_openid_command || "/getopenid";
         $("f-cmd-reg").checked = Boolean(c.identity.commands.register_mapping);
         $("f-cmd-reg-name").value = c.identity.commands.register_mapping_command || "/registermapping";
+        $("f-cmd-self").checked = Boolean(c.identity.commands.allow_self_mapping);
         $("f-admins").value = (c.identity.commands.admin_openids || []).join("\n");
 
         $("f-web-on").checked = Boolean(c.web.enabled);
@@ -1006,6 +1013,7 @@
               get_openid_command: $("f-cmd-get-name").value.trim(),
               register_mapping: $("f-cmd-reg").checked,
               register_mapping_command: $("f-cmd-reg-name").value.trim(),
+              allow_self_mapping: $("f-cmd-self").checked,
               admin_openids: $("f-admins").value.split(/[\n,]/).map((s) => s.trim()).filter(Boolean),
             },
           },

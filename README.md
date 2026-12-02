@@ -372,7 +372,7 @@ HTTP API 的动作参数支持 JSON、query 和表单；HTTP POST 上报事件�
 - **被动回复**：群聊每条入站消息最多 5 次，单聊最多 4 次；QBridge 自动维护 `msg_seq`。
 - **主动消息**：消息参数带 `active: true` 时跳过被动上下文。
 - **消息缓存**：入站和机器人发出的消息都会写入 SQLite，供 `get_msg`、`get_image`、引用和撤回使用；TTL 与清理间隔可在 `[cache]` 中配置，入站消息缓存时长与 QQ 被动回复窗口解耦。
-- **身份映射**：QQ OpenID 持久化在数据库中，群号与 QQ 号命名空间独立；支持通过独立映射文件（`[identity].mapping_file`，默认 `data/mappings.toml`）持久化自定义群号与 QQ 号映射，删库重建后会自动从映射文件恢复，手动编辑该文件后需重启 QBridge（或调用 `set_restart`）生效。可在 `[identity.commands]` 中按需开启内置命令 `/getopenid`（群聊获取群、`me` 或 `@成员` OpenID，私聊获取用户 OpenID；已绑定映射时同时输出真实号码）和 `/registermapping`（群聊支持 `<群号>`、`me <QQ号>`、`@成员 <QQ号>` 及 `unbind [me|@成员]`，私聊支持 `<QQ号>` 与 `unbind`，通过命令修改即时生效），支持自定义命令名、通过 `admin_openids` 限制管理者权限。
+- **身份映射**：QQ OpenID 持久化在数据库中，群号与 QQ 号命名空间独立；支持通过独立映射文件（`[identity].mapping_file`，默认 `data/mappings.toml`）持久化自定义群号与 QQ 号映射，删库重建后会自动从映射文件恢复，手动编辑该文件后需重启 QBridge（或调用 `set_restart`）生效。可在 `[identity.commands]` 中按需开启内置命令 `/getopenid`（群聊获取群、`me` 或 `@成员` OpenID，私聊获取用户 OpenID；已绑定映射时同时输出真实号码）和 `/registermapping`（群聊支持 `<群号>`、`me <QQ号>`、`@成员 <QQ号>` 及 `unbind [me|@成员]`，私聊支持 `<QQ号>` 与 `unbind`，通过命令修改即时生效），支持自定义命令名；仅 `admin_openids` 中的管理员可操作群和他人，非管理员默认全部拒绝（`admin_openids` 为空时同理），开启 `allow_self_mapping` 后允许非管理员自助查询、绑定或解绑自己。
 - **profile 缓存**：好友列表和群成员列表会读取昵称/名片缓存，减少重复接口调用。
 - **大文件**：本地媒体流式读取，按 QQ `upload_prepare`/分片流程上传。
 - **Markdown 图片**：支持 `![说明 #宽px #高px](url)`；合并转发节点图片会读取真实宽高后写入。

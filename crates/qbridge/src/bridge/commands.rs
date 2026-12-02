@@ -19,6 +19,7 @@ pub struct IdentityCommandOptions {
     pub get_openid_command: String,
     pub register_mapping: bool,
     pub register_mapping_command: String,
+    pub allow_self_mapping: bool,
     pub admin_openids: Vec<String>,
 }
 
@@ -29,6 +30,7 @@ impl Default for IdentityCommandOptions {
             get_openid_command: "/getopenid".into(),
             register_mapping: false,
             register_mapping_command: "/registermapping".into(),
+            allow_self_mapping: false,
             admin_openids: Vec::new(),
         }
     }
@@ -40,9 +42,6 @@ impl IdentityCommandOptions {
     }
 
     pub fn is_authorized(&self, sender_openid: &str, union_openid: Option<&str>) -> bool {
-        if self.admin_openids.is_empty() {
-            return true;
-        }
         self.admin_openids.iter().any(|allowed| {
             allowed == sender_openid || union_openid.is_some_and(|union| allowed == union)
         })
@@ -519,6 +518,14 @@ fn format_openid_reply(
     }
 }
 
+fn is_self_group_target(target: &MentionTarget, sender_openid: &str) -> bool {
+    match target {
+        MentionTarget::SelfMember => true,
+        MentionTarget::Member(openid) => openid == sender_openid,
+        MentionTarget::Default => false,
+    }
+}
+
 /// 若私聊消息命中已启用的内置指令，直接回复并返回 `true`（不再转发给下游 OB11）。
 pub(super) async fn try_handle_c2c(bridge: &Bridge, message: &C2cMessage) -> bool {
     if !bridge.identity_commands.any_enabled() {
@@ -531,10 +538,10 @@ pub(super) async fn try_handle_c2c(bridge: &Bridge, message: &C2cMessage) -> boo
     if match_command(&tokens, &bridge.identity_commands).is_none() {
         return false;
     }
-    let reply = if !bridge
+    let is_admin = bridge
         .identity_commands
-        .is_authorized(user_openid, message.author.union_openid.as_deref())
-    {
+        .is_authorized(user_openid, message.author.union_openid.as_deref());
+    let reply = if !is_admin && !bridge.identity_commands.allow_self_mapping {
         "Permission denied.".to_owned()
     } else {
         match parse(
@@ -577,10 +584,10 @@ pub(super) async fn try_handle_group(bridge: &Bridge, message: &GroupMessage) ->
         return false;
     }
     let event_mentions = extract_event_mentions(&message.mentions, bot_id.as_deref());
-    let reply = if !bridge
+    let is_admin = bridge
         .identity_commands
-        .is_authorized(sender_openid, message.author.union_openid.as_deref())
-    {
+        .is_authorized(sender_openid, message.author.union_openid.as_deref());
+    let reply = if !is_admin && !bridge.identity_commands.allow_self_mapping {
         "Permission denied.".to_owned()
     } else {
         match parse_with_mentions(
@@ -590,40 +597,63 @@ pub(super) async fn try_handle_group(bridge: &Bridge, message: &GroupMessage) ->
             &event_mentions,
             &bridge.identity_commands,
         ) {
-            Some(Ok(Command::GetOpenId {
-                target: MentionTarget::Default,
-            })) => {
-                let group_openid = message.group_openid.as_str();
-                let mapped = custom_mapped_id(bridge, IdentityKind::Group, group_openid).await;
-                format_openid_reply("group_openid", group_openid, "group_id", mapped)
-            }
-            Some(Ok(Command::GetOpenId {
-                target: MentionTarget::SelfMember,
-            })) => {
-                let mapped = custom_mapped_id(bridge, IdentityKind::Member, sender_openid).await;
-                format_openid_reply("member_openid", sender_openid, "user_id", mapped)
-            }
-            Some(Ok(Command::GetOpenId {
-                target: MentionTarget::Member(member_openid),
-            })) => {
-                let mapped = custom_mapped_id(bridge, IdentityKind::Member, &member_openid).await;
-                format_openid_reply("member_openid", &member_openid, "user_id", mapped)
+            Some(Ok(Command::GetOpenId { target })) => {
+                if !is_admin && !is_self_group_target(&target, sender_openid) {
+                    "Permission denied: non-admin users can only query or bind themselves."
+                        .to_owned()
+                } else {
+                    match target {
+                        MentionTarget::Default => {
+                            let group_openid = message.group_openid.as_str();
+                            let mapped =
+                                custom_mapped_id(bridge, IdentityKind::Group, group_openid).await;
+                            format_openid_reply("group_openid", group_openid, "group_id", mapped)
+                        }
+                        MentionTarget::SelfMember => {
+                            let mapped =
+                                custom_mapped_id(bridge, IdentityKind::Member, sender_openid).await;
+                            format_openid_reply("member_openid", sender_openid, "user_id", mapped)
+                        }
+                        MentionTarget::Member(member_openid) => {
+                            let mapped =
+                                custom_mapped_id(bridge, IdentityKind::Member, &member_openid)
+                                    .await;
+                            format_openid_reply("member_openid", &member_openid, "user_id", mapped)
+                        }
+                    }
+                }
             }
             Some(Ok(Command::RegisterMapping { target, target_id })) => {
-                let (kind, openid) = match target {
-                    MentionTarget::Default => (IdentityKind::Group, message.group_openid.as_str()),
-                    MentionTarget::SelfMember => (IdentityKind::Member, sender_openid),
-                    MentionTarget::Member(ref openid) => (IdentityKind::Member, openid.as_str()),
-                };
-                execute_register(bridge, kind, openid, target_id).await
+                if !is_admin && !is_self_group_target(&target, sender_openid) {
+                    "Permission denied: non-admin users can only bind themselves.".to_owned()
+                } else {
+                    let (kind, openid) = match target {
+                        MentionTarget::Default => {
+                            (IdentityKind::Group, message.group_openid.as_str())
+                        }
+                        MentionTarget::SelfMember => (IdentityKind::Member, sender_openid),
+                        MentionTarget::Member(ref openid) => {
+                            (IdentityKind::Member, openid.as_str())
+                        }
+                    };
+                    execute_register(bridge, kind, openid, target_id).await
+                }
             }
             Some(Ok(Command::UnregisterMapping { target })) => {
-                let (kind, openid) = match target {
-                    MentionTarget::Default => (IdentityKind::Group, message.group_openid.as_str()),
-                    MentionTarget::SelfMember => (IdentityKind::Member, sender_openid),
-                    MentionTarget::Member(ref openid) => (IdentityKind::Member, openid.as_str()),
-                };
-                execute_unregister(bridge, kind, openid).await
+                if !is_admin && !is_self_group_target(&target, sender_openid) {
+                    "Permission denied: non-admin users can only unbind themselves.".to_owned()
+                } else {
+                    let (kind, openid) = match target {
+                        MentionTarget::Default => {
+                            (IdentityKind::Group, message.group_openid.as_str())
+                        }
+                        MentionTarget::SelfMember => (IdentityKind::Member, sender_openid),
+                        MentionTarget::Member(ref openid) => {
+                            (IdentityKind::Member, openid.as_str())
+                        }
+                    };
+                    execute_unregister(bridge, kind, openid).await
+                }
             }
             Some(Err(ParseCommandError::Usage(message))) => message,
             None => return false,

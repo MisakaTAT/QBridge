@@ -177,6 +177,8 @@ pub struct IdentityCommandsConfig {
     #[serde(default = "default_register_mapping_command")]
     pub register_mapping_command: String,
     #[serde(default)]
+    pub allow_self_mapping: bool,
+    #[serde(default)]
     pub admin_openids: Vec<String>,
 }
 
@@ -187,6 +189,7 @@ impl Default for IdentityCommandsConfig {
             get_openid_command: default_get_openid_command(),
             register_mapping: false,
             register_mapping_command: default_register_mapping_command(),
+            allow_self_mapping: false,
             admin_openids: Vec::new(),
         }
     }
@@ -848,6 +851,7 @@ impl Config {
                 get_openid_command,
                 register_mapping: self.identity.commands.register_mapping,
                 register_mapping_command,
+                allow_self_mapping: self.identity.commands.allow_self_mapping,
                 admin_openids,
             },
             self_id: self.self_id,

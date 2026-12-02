@@ -29,6 +29,13 @@ fn enabled_options() -> IdentityCommandOptions {
     IdentityCommandOptions {
         get_openid: true,
         register_mapping: true,
+        admin_openids: vec![
+            "ADMIN_1".into(),
+            "MEM_1".into(),
+            "SELF_MEMBER".into(),
+            "USER_PRIVATE".into(),
+            "USER_ONE".into(),
+        ],
         ..IdentityCommandOptions::default()
     }
 }
@@ -299,6 +306,7 @@ fn parses_default_and_custom_commands_across_scenes() {
         get_openid_command: "/oid".into(),
         register_mapping: true,
         register_mapping_command: "/map".into(),
+        allow_self_mapping: false,
         admin_openids: Vec::new(),
     };
     assert_eq!(
@@ -497,7 +505,6 @@ async fn getopenid_replies_with_group_member_self_mentions_and_private_openids()
 
     let _ = std::fs::remove_dir_all(mapping_path.parent().unwrap());
 }
-
 #[tokio::test]
 async fn registermapping_binds_group_and_member_persists_and_takes_effect_immediately() {
     let mapping_path = temp_mapping_path("register");
@@ -739,7 +746,6 @@ async fn registermapping_binds_group_and_member_persists_and_takes_effect_immedi
 
     let _ = std::fs::remove_dir_all(mapping_path.parent().unwrap());
 }
-
 #[tokio::test]
 async fn admin_openids_restricts_commands_to_listed_admins() {
     let mapping_path = temp_mapping_path("admin");
@@ -751,6 +757,7 @@ async fn admin_openids_restricts_commands_to_listed_admins() {
             get_openid_command: "/oid".into(),
             register_mapping: true,
             register_mapping_command: "/map".into(),
+            allow_self_mapping: false,
             admin_openids: vec!["ADMIN_MEMBER".into()],
         },
         Some(mapping_path.clone()),
@@ -806,6 +813,262 @@ async fn admin_openids_restricts_commands_to_listed_admins() {
             .unwrap()
             .groups
             .get("GROUP_1"),
+        Some(&22222)
+    );
+
+    let _ = std::fs::remove_dir_all(mapping_path.parent().unwrap());
+}
+
+#[tokio::test]
+async fn allow_self_mapping_lets_non_admins_manage_only_themselves() {
+    let mapping_path = temp_mapping_path("self-mapping");
+    let service = service().await;
+    let store = memory_store();
+    let bridge = service.bridge(store).with_identity_commands(
+        IdentityCommandOptions {
+            get_openid: true,
+            get_openid_command: "/oid".into(),
+            register_mapping: true,
+            register_mapping_command: "/map".into(),
+            allow_self_mapping: true,
+            admin_openids: vec!["ADMIN_MEMBER".into()],
+        },
+        Some(mapping_path.clone()),
+    );
+
+    // Non-admin is denied for group and other members.
+    for cmd in [
+        " /map 22222",
+        " /map <@OTHER_MEMBER> 33333",
+        " /map unbind",
+        " /map unbind <@OTHER_MEMBER>",
+        " /oid",
+        " /oid <@OTHER_MEMBER>",
+    ] {
+        service.fake.respond(200, json!({"id": "R_DENY"}));
+        assert!(
+            bridge
+                .translate(group_envelope("M_DENY", "GROUP_1", "STRANGER", cmd))
+                .await
+                .is_none()
+        );
+        let reply = service.fake.take_requests();
+        assert_eq!(reply.len(), 1);
+        assert!(
+            reply[0].body["content"]
+                .as_str()
+                .unwrap()
+                .starts_with("Permission denied"),
+            "expected permission denied for {cmd}, got {:?}",
+            reply[0].body["content"]
+        );
+    }
+
+    // Non-admin can bind, query, and unbind themselves in group (`me` and `@self`).
+    service.fake.respond(200, json!({"id": "R_ME"}));
+    assert!(
+        bridge
+            .translate(group_envelope(
+                "M_ME",
+                "GROUP_1",
+                "STRANGER",
+                " /map me 44444"
+            ))
+            .await
+            .is_none()
+    );
+    let reply = service.fake.take_requests();
+    assert!(reply[0].body["content"].as_str().unwrap().contains("44444"));
+    assert_eq!(
+        CustomMappings::load(&mapping_path, 10_000)
+            .unwrap()
+            .users
+            .get("STRANGER"),
+        Some(&44444)
+    );
+
+    service.fake.respond(200, json!({"id": "R_SELF_AT"}));
+    assert!(
+        bridge
+            .translate(group_envelope(
+                "M_SELF_AT",
+                "GROUP_1",
+                "STRANGER",
+                " /map <@STRANGER> 44445"
+            ))
+            .await
+            .is_none()
+    );
+    service.fake.take_requests();
+    assert_eq!(
+        CustomMappings::load(&mapping_path, 10_000)
+            .unwrap()
+            .users
+            .get("STRANGER"),
+        Some(&44445)
+    );
+
+    service.fake.respond(200, json!({"id": "R_OID_ME"}));
+    assert!(
+        bridge
+            .translate(group_envelope(
+                "M_OID_ME", "GROUP_1", "STRANGER", " /oid me"
+            ))
+            .await
+            .is_none()
+    );
+    let reply = service.fake.take_requests();
+    assert_eq!(
+        reply[0].body["content"],
+        "member_openid: STRANGER\nuser_id: 44445"
+    );
+
+    service.fake.respond(200, json!({"id": "R_UNBIND_ME"}));
+    assert!(
+        bridge
+            .translate(group_envelope(
+                "M_UNBIND_ME",
+                "GROUP_1",
+                "STRANGER",
+                " /map unbind me"
+            ))
+            .await
+            .is_none()
+    );
+    service.fake.take_requests();
+    assert!(
+        !CustomMappings::load(&mapping_path, 10_000)
+            .unwrap()
+            .users
+            .contains_key("STRANGER")
+    );
+
+    // Non-admin can bind and unbind themselves in private chat.
+    service.fake.respond(200, json!({"id": "R_PRIV"}));
+    assert!(
+        bridge
+            .translate(c2c_envelope("M_PRIV", "STRANGER_PRIV", "/map 55555"))
+            .await
+            .is_none()
+    );
+    service.fake.take_requests();
+    assert_eq!(
+        CustomMappings::load(&mapping_path, 10_000)
+            .unwrap()
+            .users
+            .get("STRANGER_PRIV"),
+        Some(&55555)
+    );
+
+    // Admin still has full permissions on groups and other members.
+    service.fake.respond(200, json!({"id": "R_ADMIN"}));
+    assert!(
+        bridge
+            .translate(group_envelope(
+                "M_ADMIN",
+                "GROUP_1",
+                "ADMIN_MEMBER",
+                " /map 22222"
+            ))
+            .await
+            .is_none()
+    );
+    service.fake.take_requests();
+    assert_eq!(
+        CustomMappings::load(&mapping_path, 10_000)
+            .unwrap()
+            .groups
+            .get("GROUP_1"),
+        Some(&22222)
+    );
+
+    let _ = std::fs::remove_dir_all(mapping_path.parent().unwrap());
+}
+
+#[tokio::test]
+async fn empty_admin_openids_denies_all_unless_allow_self_mapping_enabled() {
+    let mapping_path = temp_mapping_path("empty-admins");
+    let service = service().await;
+    let store = memory_store();
+
+    // admin_openids = [] and allow_self_mapping = false => deny everything (including self).
+    let locked_bridge = service.bridge(store.clone()).with_identity_commands(
+        IdentityCommandOptions {
+            get_openid: true,
+            register_mapping: true,
+            allow_self_mapping: false,
+            admin_openids: Vec::new(),
+            ..IdentityCommandOptions::default()
+        },
+        Some(mapping_path.clone()),
+    );
+    for env in [
+        group_envelope("M1", "GROUP_1", "USER_A", " /registermapping 11111"),
+        group_envelope("M2", "GROUP_1", "USER_A", " /registermapping me 22222"),
+        group_envelope("M3", "GROUP_1", "USER_A", " /getopenid me"),
+        c2c_envelope("M4", "USER_A", "/registermapping 22222"),
+    ] {
+        service.fake.respond(200, json!({"id": "R_LOCK"}));
+        assert!(locked_bridge.translate(env).await.is_none());
+        let reply = service.fake.take_requests();
+        assert_eq!(reply[0].body["content"], "Permission denied.");
+    }
+    assert!(
+        CustomMappings::load(&mapping_path, 10_000)
+            .unwrap()
+            .users
+            .is_empty()
+    );
+
+    // admin_openids = [] and allow_self_mapping = true => self allowed, group & others denied.
+    let self_bridge = service.bridge(store).with_identity_commands(
+        IdentityCommandOptions {
+            get_openid: true,
+            register_mapping: true,
+            allow_self_mapping: true,
+            admin_openids: Vec::new(),
+            ..IdentityCommandOptions::default()
+        },
+        Some(mapping_path.clone()),
+    );
+    for cmd in [
+        " /registermapping 11111",
+        " /registermapping <@OTHER> 33333",
+    ] {
+        service.fake.respond(200, json!({"id": "R_NO"}));
+        assert!(
+            self_bridge
+                .translate(group_envelope("M_NO", "GROUP_1", "USER_A", cmd))
+                .await
+                .is_none()
+        );
+        let reply = service.fake.take_requests();
+        assert!(
+            reply[0].body["content"]
+                .as_str()
+                .unwrap()
+                .starts_with("Permission denied")
+        );
+    }
+
+    service.fake.respond(200, json!({"id": "R_OK"}));
+    assert!(
+        self_bridge
+            .translate(group_envelope(
+                "M_OK",
+                "GROUP_1",
+                "USER_A",
+                " /registermapping me 22222"
+            ))
+            .await
+            .is_none()
+    );
+    service.fake.take_requests();
+    assert_eq!(
+        CustomMappings::load(&mapping_path, 10_000)
+            .unwrap()
+            .users
+            .get("USER_A"),
         Some(&22222)
     );
 
