@@ -462,3 +462,88 @@ shards = [2, 4]
         );
     }
 }
+
+#[test]
+fn parses_and_validates_identity_mapping_file_and_commands() {
+    let default_resolved = Config::parse(
+        r#"
+self_id = 1
+
+[forward_ws]
+
+[qq]
+app_id = "1"
+secret = "s"
+"#,
+    )
+    .unwrap()
+    .resolve()
+    .unwrap();
+    assert_eq!(
+        default_resolved.mapping_file.to_str().unwrap(),
+        "data/mappings.toml"
+    );
+    assert!(!default_resolved.identity_commands.get_openid);
+    assert_eq!(
+        default_resolved.identity_commands.get_openid_command,
+        "/getopenid"
+    );
+    assert!(!default_resolved.identity_commands.register_mapping);
+    assert_eq!(
+        default_resolved.identity_commands.register_mapping_command,
+        "/registermapping"
+    );
+    assert!(default_resolved.identity_commands.admin_openids.is_empty());
+
+    let custom = Config::parse(
+        r#"
+self_id = 1
+
+[forward_ws]
+
+[qq]
+app_id = "1"
+secret = "s"
+
+[identity]
+mapping_file = "custom/maps.toml"
+
+[identity.commands]
+get_openid = true
+get_openid_command = "/oid"
+register_mapping = true
+register_mapping_command = "/map"
+admin_openids = ["ADMIN_OPENID_1", "ADMIN-2"]
+"#,
+    )
+    .unwrap()
+    .resolve()
+    .unwrap();
+    assert_eq!(custom.mapping_file.to_str().unwrap(), "custom/maps.toml");
+    assert!(custom.identity_commands.get_openid);
+    assert_eq!(custom.identity_commands.get_openid_command, "/oid");
+    assert!(custom.identity_commands.register_mapping);
+    assert_eq!(custom.identity_commands.register_mapping_command, "/map");
+    assert_eq!(
+        custom.identity_commands.admin_openids,
+        vec!["ADMIN_OPENID_1".to_owned(), "ADMIN-2".to_owned()]
+    );
+
+    for invalid in [
+        "self_id = 1\n[forward_ws]\n[qq]\napp_id = \"1\"\nsecret = \"s\"\n[identity]\nmapping_file = \"\"\n",
+        "self_id = 1\n[forward_ws]\n[qq]\napp_id = \"1\"\nsecret = \"s\"\n[identity.commands]\nget_openid_command = \"\"\n",
+        "self_id = 1\n[forward_ws]\n[qq]\napp_id = \"1\"\nsecret = \"s\"\n[identity.commands]\nget_openid_command = \"/get openid\"\n",
+        "self_id = 1\n[forward_ws]\n[qq]\napp_id = \"1\"\nsecret = \"s\"\n[identity.commands]\nregister_mapping_command = \"   \"\n",
+        "self_id = 1\n[forward_ws]\n[qq]\napp_id = \"1\"\nsecret = \"s\"\n[identity.commands]\nget_openid_command = \"/same\"\nregister_mapping_command = \"/same\"\n",
+        "self_id = 1\n[forward_ws]\n[qq]\napp_id = \"1\"\nsecret = \"s\"\n[identity.commands]\nadmin_openids = [\"bad/id\"]\n",
+        "self_id = 1\n[forward_ws]\n[qq]\napp_id = \"1\"\nsecret = \"s\"\n[identity.commands]\nadmin_openids = [\"\"]\n",
+    ] {
+        assert!(
+            matches!(
+                Config::parse(invalid).unwrap().resolve(),
+                Err(Error::Invalid(_))
+            ),
+            "expected invalid config for:\n{invalid}"
+        );
+    }
+}

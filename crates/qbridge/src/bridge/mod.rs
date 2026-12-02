@@ -1,5 +1,6 @@
 //! OB11 与 QQ 之间的转换与动作执行。
 
+pub mod commands;
 pub mod events;
 pub mod extension;
 pub mod forward;
@@ -8,6 +9,8 @@ pub(crate) mod notices;
 pub mod plan;
 pub mod query;
 pub mod send;
+
+pub use commands::IdentityCommandOptions;
 
 use crate::{
     error::{ActionError, UnsupportedKind},
@@ -18,6 +21,7 @@ use qbridge_qq::{Client, Envelope};
 use serde_json::{Map, Value, json};
 use std::{
     collections::HashMap,
+    path::PathBuf,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -107,6 +111,8 @@ pub struct Bridge {
     pub(crate) state: BotState,
     pub(crate) cache: CachePolicy,
     pub(crate) streams: StreamManager,
+    pub(crate) identity_commands: IdentityCommandOptions,
+    pub(crate) mapping_file: Option<PathBuf>,
 }
 
 #[derive(Clone)]
@@ -188,7 +194,20 @@ impl Bridge {
             state: BotState::new(online),
             cache,
             streams: StreamManager::default(),
+            identity_commands: IdentityCommandOptions::default(),
+            mapping_file: None,
         }
+    }
+
+    /// 配置内置身份映射指令与独立持久化映射文件路径。
+    pub fn with_identity_commands(
+        mut self,
+        options: IdentityCommandOptions,
+        mapping_file: Option<PathBuf>,
+    ) -> Self {
+        self.identity_commands = options;
+        self.mapping_file = mapping_file;
+        self
     }
 
     /// 清理超时的单聊流式消息会话，返回清理条数。

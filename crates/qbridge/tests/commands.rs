@@ -1,0 +1,813 @@
+mod common;
+
+use common::*;
+use qbridge::{
+    bridge::{
+        IdentityCommandOptions,
+        commands::{Command, CommandScene, MentionTarget, ParseCommandError, parse},
+    },
+    store::CustomMappings,
+};
+use qbridge_ob11::MessageFormat;
+use qbridge_qq::Envelope;
+use serde_json::{Value, json};
+use std::path::PathBuf;
+
+fn temp_mapping_path(label: &str) -> PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "qbridge-cmd-test-{label}-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir.join("mappings.toml")
+}
+
+fn enabled_options() -> IdentityCommandOptions {
+    IdentityCommandOptions {
+        get_openid: true,
+        register_mapping: true,
+        ..IdentityCommandOptions::default()
+    }
+}
+
+fn group_envelope(id: &str, group_openid: &str, member_openid: &str, content: &str) -> Envelope {
+    Envelope::from_json(&json!({
+        "t": "GROUP_AT_MESSAGE_CREATE",
+        "d": {
+            "id": id,
+            "content": content,
+            "timestamp": "2099-01-01T00:00:00Z",
+            "group_openid": group_openid,
+            "author": {"member_openid": member_openid}
+        }
+    }))
+    .unwrap()
+}
+
+fn group_envelope_with_mentions(
+    id: &str,
+    group_openid: &str,
+    member_openid: &str,
+    content: &str,
+    mentions: Value,
+) -> Envelope {
+    Envelope::from_json(&json!({
+        "t": "GROUP_AT_MESSAGE_CREATE",
+        "d": {
+            "id": id,
+            "content": content,
+            "timestamp": "2099-01-01T00:00:00Z",
+            "group_openid": group_openid,
+            "author": {"member_openid": member_openid},
+            "mentions": mentions
+        }
+    }))
+    .unwrap()
+}
+
+fn c2c_envelope(id: &str, user_openid: &str, content: &str) -> Envelope {
+    Envelope::from_json(&json!({
+        "t": "C2C_MESSAGE_CREATE",
+        "d": {
+            "id": id,
+            "content": content,
+            "timestamp": "2099-01-01T00:00:00Z",
+            "author": {"user_openid": user_openid}
+        }
+    }))
+    .unwrap()
+}
+
+#[test]
+fn parses_default_and_custom_commands_across_scenes() {
+    let options = enabled_options();
+    assert_eq!(
+        parse(" /getopenid ", CommandScene::Group, None, &options),
+        Some(Ok(Command::GetOpenId {
+            target: MentionTarget::Default,
+        }))
+    );
+    assert_eq!(
+        parse(" /getopenid me ", CommandScene::Group, None, &options),
+        Some(Ok(Command::GetOpenId {
+            target: MentionTarget::SelfMember,
+        }))
+    );
+    assert!(matches!(
+        parse(" /getopenid 我 ", CommandScene::Group, None, &options),
+        Some(Err(ParseCommandError::Usage(_)))
+    ));
+    // Supports <@!openid>, <@openid>, and <qqbot-at-user id="..." />
+    assert_eq!(
+        parse(
+            "<@!BOT_1> /getopenid <@!MEM_1>",
+            CommandScene::Group,
+            Some("BOT_1"),
+            &options
+        ),
+        Some(Ok(Command::GetOpenId {
+            target: MentionTarget::Member("MEM_1".into()),
+        }))
+    );
+    assert_eq!(
+        parse(" /getopenid <@MEM_2> ", CommandScene::Group, None, &options),
+        Some(Ok(Command::GetOpenId {
+            target: MentionTarget::Member("MEM_2".into()),
+        }))
+    );
+    assert_eq!(
+        parse(
+            r#" /getopenid <qqbot-at-user id="MEM_3" /> "#,
+            CommandScene::Group,
+            None,
+            &options
+        ),
+        Some(Ok(Command::GetOpenId {
+            target: MentionTarget::Member("MEM_3".into()),
+        }))
+    );
+    assert_eq!(
+        parse("/getopenid", CommandScene::Private, None, &options),
+        Some(Ok(Command::GetOpenId {
+            target: MentionTarget::Default,
+        }))
+    );
+    assert_eq!(
+        parse(
+            " /registermapping 12345 ",
+            CommandScene::Group,
+            None,
+            &options
+        ),
+        Some(Ok(Command::RegisterMapping {
+            target: MentionTarget::Default,
+            target_id: 12345,
+        }))
+    );
+    assert_eq!(
+        parse(
+            " /registermapping me 54321 ",
+            CommandScene::Group,
+            None,
+            &options
+        ),
+        Some(Ok(Command::RegisterMapping {
+            target: MentionTarget::SelfMember,
+            target_id: 54321,
+        }))
+    );
+    assert_eq!(
+        parse(
+            " /registermapping <@MEM_2> 67890 ",
+            CommandScene::Group,
+            None,
+            &options
+        ),
+        Some(Ok(Command::RegisterMapping {
+            target: MentionTarget::Member("MEM_2".into()),
+            target_id: 67890,
+        }))
+    );
+    assert_eq!(
+        parse(
+            " /registermapping 67890 <@!MEM_2> ",
+            CommandScene::Group,
+            None,
+            &options
+        ),
+        Some(Ok(Command::RegisterMapping {
+            target: MentionTarget::Member("MEM_2".into()),
+            target_id: 67890,
+        }))
+    );
+    assert_eq!(
+        parse(
+            "/registermapping 12345",
+            CommandScene::Private,
+            None,
+            &options
+        ),
+        Some(Ok(Command::RegisterMapping {
+            target: MentionTarget::Default,
+            target_id: 12345,
+        }))
+    );
+    assert_eq!(
+        parse(
+            "/registermapping unbind",
+            CommandScene::Private,
+            None,
+            &options
+        ),
+        Some(Ok(Command::UnregisterMapping {
+            target: MentionTarget::Default,
+        }))
+    );
+    assert_eq!(
+        parse(
+            "/registermapping unbind",
+            CommandScene::Group,
+            None,
+            &options
+        ),
+        Some(Ok(Command::UnregisterMapping {
+            target: MentionTarget::Default,
+        }))
+    );
+    assert_eq!(
+        parse(
+            "/registermapping unbind me",
+            CommandScene::Group,
+            None,
+            &options
+        ),
+        Some(Ok(Command::UnregisterMapping {
+            target: MentionTarget::SelfMember,
+        }))
+    );
+    assert_eq!(
+        parse(
+            "/registermapping unbind <@MEM_2>",
+            CommandScene::Group,
+            None,
+            &options
+        ),
+        Some(Ok(Command::UnregisterMapping {
+            target: MentionTarget::Member("MEM_2".into()),
+        }))
+    );
+    assert!(matches!(
+        parse(
+            "/getopenid @Zero Two",
+            CommandScene::Group,
+            None,
+            &options
+        ),
+        Some(Err(ParseCommandError::Usage(msg))) if msg.contains("OpenID") && msg.contains("me")
+    ));
+    assert!(matches!(
+        parse(
+            "/registermapping @plain 12345",
+            CommandScene::Group,
+            None,
+            &options
+        ),
+        Some(Err(ParseCommandError::Usage(msg))) if msg.contains("OpenID")
+    ));
+    assert!(matches!(
+        parse("/registermapping 0", CommandScene::Group, None, &options),
+        Some(Err(ParseCommandError::Usage(_)))
+    ));
+    assert!(matches!(
+        parse(
+            "/getopenid <@!A> <@!B>",
+            CommandScene::Group,
+            None,
+            &options
+        ),
+        Some(Err(ParseCommandError::Usage(_)))
+    ));
+    assert_eq!(
+        parse("/getopenid2", CommandScene::Group, None, &options),
+        None
+    );
+    assert_eq!(
+        parse("hello /getopenid", CommandScene::Group, None, &options),
+        None
+    );
+
+    let disabled = IdentityCommandOptions::default();
+    assert_eq!(
+        parse("/getopenid", CommandScene::Group, None, &disabled),
+        None
+    );
+    assert_eq!(
+        parse(
+            "/registermapping 12345",
+            CommandScene::Group,
+            None,
+            &disabled
+        ),
+        None
+    );
+
+    let custom = IdentityCommandOptions {
+        get_openid: true,
+        get_openid_command: "/oid".into(),
+        register_mapping: true,
+        register_mapping_command: "/map".into(),
+        admin_openids: Vec::new(),
+    };
+    assert_eq!(
+        parse("/getopenid", CommandScene::Group, None, &custom),
+        None
+    );
+    assert_eq!(
+        parse("/oid", CommandScene::Group, None, &custom),
+        Some(Ok(Command::GetOpenId {
+            target: MentionTarget::Default,
+        }))
+    );
+    assert_eq!(
+        parse("/map <@MEM_3> 999", CommandScene::Group, None, &custom),
+        Some(Ok(Command::RegisterMapping {
+            target: MentionTarget::Member("MEM_3".into()),
+            target_id: 999,
+        }))
+    );
+}
+
+#[tokio::test]
+async fn disabled_commands_pass_through_to_ob11_events() {
+    let service = service().await;
+    let store = memory_store();
+    let bridge = service.bridge(store);
+
+    let event = bridge
+        .translate(group_envelope("M1", "GROUP_1", "MEM_1", " /getopenid"))
+        .await;
+    assert!(event.is_some());
+    assert!(service.fake.take_requests().is_empty());
+
+    let event = bridge
+        .translate(group_envelope(
+            "M2",
+            "GROUP_1",
+            "MEM_1",
+            " /registermapping 12345",
+        ))
+        .await;
+    assert!(event.is_some());
+    assert!(service.fake.take_requests().is_empty());
+}
+
+#[tokio::test]
+async fn getopenid_replies_with_group_member_self_mentions_and_private_openids() {
+    let mapping_path = temp_mapping_path("getopenid");
+    let service = service().await;
+    let store = memory_store();
+    let bridge = service
+        .bridge(store)
+        .with_identity_commands(enabled_options(), Some(mapping_path.clone()));
+
+    // Unmapped group openid: only group_openid, no group_id line
+    service.fake.respond(200, json!({"id": "R1"}));
+    assert!(
+        bridge
+            .translate(group_envelope("M1", "GROUP_ABC", "MEM_1", " /getopenid"))
+            .await
+            .is_none()
+    );
+    let requests = service.fake.take_requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].path, "/v2/groups/GROUP_ABC/messages");
+    assert_eq!(requests[0].body["msg_id"], "M1");
+    assert_eq!(requests[0].body["content"], "group_openid: GROUP_ABC");
+
+    // Mapped group openid: outputs both group_openid and mapped group_id
+    service.fake.respond(200, json!({"id": "R1M"}));
+    assert!(
+        bridge
+            .translate(group_envelope(
+                "M1M",
+                "GROUP_ABC",
+                "MEM_1",
+                " /registermapping 24680"
+            ))
+            .await
+            .is_none()
+    );
+    service.fake.take_requests();
+    service.fake.respond(200, json!({"id": "R1Q"}));
+    assert!(
+        bridge
+            .translate(group_envelope("M1Q", "GROUP_ABC", "MEM_1", " /getopenid"))
+            .await
+            .is_none()
+    );
+    let requests = service.fake.take_requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(
+        requests[0].body["content"],
+        "group_openid: GROUP_ABC\ngroup_id: 24680"
+    );
+
+    // Mentioned group member via <@openid> (without '!')
+    service.fake.respond(200, json!({"id": "R2"}));
+    assert!(
+        bridge
+            .translate(group_envelope(
+                "M2",
+                "GROUP_ABC",
+                "MEM_1",
+                " /getopenid <@MEM_TARGET>"
+            ))
+            .await
+            .is_none()
+    );
+    let requests = service.fake.take_requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].body["content"], "member_openid: MEM_TARGET");
+
+    // Mentioned group member via event mentions array when content has plain @Zero
+    service.fake.respond(200, json!({"id": "R2B"}));
+    assert!(
+        bridge
+            .translate(group_envelope_with_mentions(
+                "M2B",
+                "GROUP_ABC",
+                "MEM_1",
+                " /getopenid @Zero",
+                json!([
+                    {"id": "BOT_ID", "bot": true},
+                    {"member_openid": "ZERO_OPENID", "username": "Zero", "bot": false}
+                ])
+            ))
+            .await
+            .is_none()
+    );
+    let requests = service.fake.take_requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].body["content"], "member_openid: ZERO_OPENID");
+
+    // Self member openid via `/getopenid me`, then bind and verify mapped user_id is shown
+    service.fake.respond(200, json!({"id": "R2C"}));
+    assert!(
+        bridge
+            .translate(group_envelope(
+                "M2C",
+                "GROUP_ABC",
+                "SELF_MEMBER",
+                " /getopenid me"
+            ))
+            .await
+            .is_none()
+    );
+    let requests = service.fake.take_requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].body["content"], "member_openid: SELF_MEMBER");
+
+    service.fake.respond(200, json!({"id": "R2D"}));
+    assert!(
+        bridge
+            .translate(group_envelope(
+                "M2D",
+                "GROUP_ABC",
+                "SELF_MEMBER",
+                " /registermapping me 13579"
+            ))
+            .await
+            .is_none()
+    );
+    service.fake.take_requests();
+    service.fake.respond(200, json!({"id": "R2E"}));
+    assert!(
+        bridge
+            .translate(group_envelope(
+                "M2E",
+                "GROUP_ABC",
+                "SELF_MEMBER",
+                " /getopenid me"
+            ))
+            .await
+            .is_none()
+    );
+    let requests = service.fake.take_requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(
+        requests[0].body["content"],
+        "member_openid: SELF_MEMBER\nuser_id: 13579"
+    );
+
+    // Private user openid (unmapped)
+    service.fake.respond(200, json!({"id": "R3"}));
+    assert!(
+        bridge
+            .translate(c2c_envelope("M3", "USER_PRIVATE", "/getopenid"))
+            .await
+            .is_none()
+    );
+    let requests = service.fake.take_requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].path, "/v2/users/USER_PRIVATE/messages");
+    assert_eq!(requests[0].body["content"], "user_openid: USER_PRIVATE");
+
+    let _ = std::fs::remove_dir_all(mapping_path.parent().unwrap());
+}
+
+#[tokio::test]
+async fn registermapping_binds_group_and_member_persists_and_takes_effect_immediately() {
+    let mapping_path = temp_mapping_path("register");
+    let service = service().await;
+    let store = memory_store();
+    let bridge = service
+        .bridge(store)
+        .with_identity_commands(enabled_options(), Some(mapping_path.clone()));
+
+    // Bind current group to 12345
+    service.fake.respond(200, json!({"id": "R1"}));
+    assert!(
+        bridge
+            .translate(group_envelope(
+                "M1",
+                "GROUP_ONE",
+                "ADMIN_1",
+                " /registermapping 12345"
+            ))
+            .await
+            .is_none()
+    );
+    let reply = service.fake.take_requests();
+    assert_eq!(reply.len(), 1);
+    assert!(reply[0].body["content"].as_str().unwrap().contains("12345"));
+
+    // Bind mentioned member via <@openid> to 67890
+    service.fake.respond(200, json!({"id": "R2"}));
+    assert!(
+        bridge
+            .translate(group_envelope(
+                "M2",
+                "GROUP_ONE",
+                "ADMIN_1",
+                " /registermapping <@MEMBER_ONE> 67890"
+            ))
+            .await
+            .is_none()
+    );
+    let reply = service.fake.take_requests();
+    assert_eq!(reply.len(), 1);
+    assert!(reply[0].body["content"].as_str().unwrap().contains("67890"));
+
+    // Bind mentioned member via event mentions array + plain @Zero Two 77777
+    service.fake.respond(200, json!({"id": "R2B"}));
+    assert!(
+        bridge
+            .translate(group_envelope_with_mentions(
+                "M2B",
+                "GROUP_ONE",
+                "ADMIN_1",
+                " /registermapping @Zero Two 77777",
+                json!([{"member_openid": "MEMBER_TWO", "bot": false}])
+            ))
+            .await
+            .is_none()
+    );
+    let reply = service.fake.take_requests();
+    assert_eq!(reply.len(), 1);
+    assert!(reply[0].body["content"].as_str().unwrap().contains("77777"));
+
+    // Bind sender self via `/registermapping me 88888`
+    service.fake.respond(200, json!({"id": "R2C"}));
+    assert!(
+        bridge
+            .translate(group_envelope(
+                "M2C",
+                "GROUP_ONE",
+                "ADMIN_1",
+                " /registermapping me 88888"
+            ))
+            .await
+            .is_none()
+    );
+    let reply = service.fake.take_requests();
+    assert_eq!(reply.len(), 1);
+    assert!(reply[0].body["content"].as_str().unwrap().contains("88888"));
+
+    // Verify mapping file persistence
+    let persisted = CustomMappings::load(&mapping_path, 10_000).unwrap();
+    assert_eq!(persisted.groups.get("GROUP_ONE"), Some(&12345));
+    assert_eq!(persisted.users.get("MEMBER_ONE"), Some(&67890));
+    assert_eq!(persisted.users.get("MEMBER_TWO"), Some(&77777));
+    assert_eq!(persisted.users.get("ADMIN_1"), Some(&88888));
+
+    // Next normal group message uses custom group_id and user_id immediately
+    let event = bridge
+        .translate(group_envelope("M3", "GROUP_ONE", "MEMBER_ONE", "hello"))
+        .await
+        .unwrap();
+    let value: Value = event.to_value(MessageFormat::Array);
+    assert_eq!(value["group_id"], 12345);
+    assert_eq!(value["user_id"], 67890);
+
+    // Private chat /registermapping binds sender's user_openid and unbinds cleanly
+    service.fake.respond(200, json!({"id": "R3"}));
+    assert!(
+        bridge
+            .translate(c2c_envelope("M4", "USER_ONE", "/registermapping 99999"))
+            .await
+            .is_none()
+    );
+    let reply = service.fake.take_requests();
+    assert_eq!(reply.len(), 1);
+    assert!(reply[0].body["content"].as_str().unwrap().contains("99999"));
+    let persisted = CustomMappings::load(&mapping_path, 10_000).unwrap();
+    assert_eq!(persisted.users.get("USER_ONE"), Some(&99999));
+
+    service.fake.respond(200, json!({"id": "R3G"}));
+    assert!(
+        bridge
+            .translate(c2c_envelope("M4G", "USER_ONE", "/getopenid"))
+            .await
+            .is_none()
+    );
+    let reply = service.fake.take_requests();
+    assert_eq!(
+        reply[0].body["content"],
+        "user_openid: USER_ONE\nuser_id: 99999"
+    );
+
+    service.fake.respond(200, json!({"id": "R3U"}));
+    assert!(
+        bridge
+            .translate(c2c_envelope("M4U", "USER_ONE", "/registermapping unbind"))
+            .await
+            .is_none()
+    );
+    let reply = service.fake.take_requests();
+    assert_eq!(reply.len(), 1);
+    assert!(
+        reply[0].body["content"]
+            .as_str()
+            .unwrap()
+            .contains("Removed custom mapping")
+    );
+    assert!(
+        !CustomMappings::load(&mapping_path, 10_000)
+            .unwrap()
+            .users
+            .contains_key("USER_ONE")
+    );
+
+    // Group unbind removes group mapping and /getopenid no longer displays group_id
+    service.fake.respond(200, json!({"id": "R3UG"}));
+    assert!(
+        bridge
+            .translate(group_envelope(
+                "M4UG",
+                "GROUP_ONE",
+                "ADMIN_1",
+                " /registermapping unbind"
+            ))
+            .await
+            .is_none()
+    );
+    let reply = service.fake.take_requests();
+    assert!(
+        reply[0].body["content"]
+            .as_str()
+            .unwrap()
+            .contains("Removed custom mapping")
+    );
+    service.fake.respond(200, json!({"id": "R3UG2"}));
+    assert!(
+        bridge
+            .translate(group_envelope(
+                "M4UG2",
+                "GROUP_ONE",
+                "ADMIN_1",
+                " /getopenid"
+            ))
+            .await
+            .is_none()
+    );
+    let reply = service.fake.take_requests();
+    assert_eq!(reply[0].body["content"], "group_openid: GROUP_ONE");
+
+    // Re-bind GROUP_ONE to 12345 so conflict check below tests live conflict
+    service.fake.respond(200, json!({"id": "R3RB"}));
+    assert!(
+        bridge
+            .translate(group_envelope(
+                "M4RB",
+                "GROUP_ONE",
+                "ADMIN_1",
+                " /registermapping 12345"
+            ))
+            .await
+            .is_none()
+    );
+    service.fake.take_requests();
+
+    // Unbinding an unmapped group reports no custom mapping found
+    service.fake.respond(200, json!({"id": "R3NM"}));
+    assert!(
+        bridge
+            .translate(group_envelope(
+                "M4NM",
+                "GROUP_TWO",
+                "ADMIN_1",
+                " /registermapping unbind"
+            ))
+            .await
+            .is_none()
+    );
+    let reply = service.fake.take_requests();
+    assert!(
+        reply[0].body["content"]
+            .as_str()
+            .unwrap()
+            .contains("No custom mapping")
+    );
+
+    // Conflicting group registration is rejected
+    service.fake.respond(200, json!({"id": "R4"}));
+    assert!(
+        bridge
+            .translate(group_envelope(
+                "M5",
+                "GROUP_TWO",
+                "ADMIN_1",
+                " /registermapping 12345"
+            ))
+            .await
+            .is_none()
+    );
+    let reply = service.fake.take_requests();
+    assert_eq!(reply.len(), 1);
+    assert!(
+        reply[0].body["content"]
+            .as_str()
+            .unwrap()
+            .contains("already mapped")
+    );
+    let persisted = CustomMappings::load(&mapping_path, 10_000).unwrap();
+    assert_eq!(persisted.groups.get("GROUP_ONE"), Some(&12345));
+    assert!(!persisted.groups.contains_key("GROUP_TWO"));
+
+    let _ = std::fs::remove_dir_all(mapping_path.parent().unwrap());
+}
+
+#[tokio::test]
+async fn admin_openids_restricts_commands_to_listed_admins() {
+    let mapping_path = temp_mapping_path("admin");
+    let service = service().await;
+    let store = memory_store();
+    let bridge = service.bridge(store).with_identity_commands(
+        IdentityCommandOptions {
+            get_openid: true,
+            get_openid_command: "/oid".into(),
+            register_mapping: true,
+            register_mapping_command: "/map".into(),
+            admin_openids: vec!["ADMIN_MEMBER".into()],
+        },
+        Some(mapping_path.clone()),
+    );
+
+    // Non-admin is blocked on both commands
+    service.fake.respond(200, json!({"id": "R1"}));
+    assert!(
+        bridge
+            .translate(group_envelope("M1", "GROUP_1", "STRANGER", " /oid"))
+            .await
+            .is_none()
+    );
+    let reply = service.fake.take_requests();
+    assert_eq!(reply.len(), 1);
+    assert_eq!(reply[0].body["content"], "Permission denied.");
+
+    service.fake.respond(200, json!({"id": "R2"}));
+    assert!(
+        bridge
+            .translate(group_envelope("M2", "GROUP_1", "STRANGER", " /map 22222"))
+            .await
+            .is_none()
+    );
+    let reply = service.fake.take_requests();
+    assert_eq!(reply.len(), 1);
+    assert_eq!(reply[0].body["content"], "Permission denied.");
+    assert!(
+        CustomMappings::load(&mapping_path, 10_000)
+            .unwrap()
+            .groups
+            .is_empty()
+    );
+
+    // Admin succeeds
+    service.fake.respond(200, json!({"id": "R3"}));
+    assert!(
+        bridge
+            .translate(group_envelope(
+                "M3",
+                "GROUP_1",
+                "ADMIN_MEMBER",
+                " /map 22222"
+            ))
+            .await
+            .is_none()
+    );
+    let reply = service.fake.take_requests();
+    assert_eq!(reply.len(), 1);
+    assert!(reply[0].body["content"].as_str().unwrap().contains("22222"));
+    assert_eq!(
+        CustomMappings::load(&mapping_path, 10_000)
+            .unwrap()
+            .groups
+            .get("GROUP_1"),
+        Some(&22222)
+    );
+
+    let _ = std::fs::remove_dir_all(mapping_path.parent().unwrap());
+}

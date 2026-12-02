@@ -28,3 +28,54 @@ fn local_builds_are_marked_as_dev_unless_a_release_version_is_injected() {
 fn help_lists_the_version_flag() {
     assert!(qbridge("--help").contains("[--version]"));
 }
+
+#[test]
+fn check_validates_mapping_file_when_present() {
+    let dir = std::env::temp_dir().join(format!("qbridge-cli-check-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mapping_path = dir.join("mappings.toml");
+    let config_path = dir.join("qbridge.toml");
+    let config = format!(
+        r#"
+self_id = 10000
+
+[forward_ws]
+
+[qq]
+app_id = "1234"
+secret = "secret"
+
+[identity]
+mapping_file = "{}"
+"#,
+        mapping_path.display().to_string().replace('\\', "\\\\")
+    );
+    std::fs::write(&config_path, config).unwrap();
+
+    // Missing mapping file is valid.
+    let ok = Command::new(env!("CARGO_BIN_EXE_qbridge"))
+        .args(["--check", "--config"])
+        .arg(&config_path)
+        .output()
+        .unwrap();
+    assert!(ok.status.success());
+
+    // Valid mapping file passes.
+    std::fs::write(&mapping_path, "[groups]\n\"GROUP_1\" = 12345\n").unwrap();
+    let ok = Command::new(env!("CARGO_BIN_EXE_qbridge"))
+        .args(["--check", "--config"])
+        .arg(&config_path)
+        .output()
+        .unwrap();
+    assert!(ok.status.success());
+
+    // Invalid mapping file fails --check.
+    std::fs::write(&mapping_path, "[groups]\n\"GROUP_1\" = 10000\n").unwrap();
+    let err = Command::new(env!("CARGO_BIN_EXE_qbridge"))
+        .args(["--check", "--config"])
+        .arg(&config_path)
+        .output()
+        .unwrap();
+    assert!(!err.status.success());
+    let _ = std::fs::remove_dir_all(dir);
+}

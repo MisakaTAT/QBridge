@@ -493,3 +493,198 @@ rate_limit_ms = 10
     let _ = std::fs::remove_file(&config_path);
     let _ = std::fs::remove_file(&storage);
 }
+
+#[tokio::test]
+async fn end_to_end_custom_mapping_persists_across_database_recreation() {
+    let (post_receiver, post_address, post_task) = start_post_receiver().await;
+    let qq = service().await;
+    let webhook_address = free_address().await;
+    let http_address = free_address().await;
+    let dir = std::env::temp_dir().join(format!(
+        "qbridge-e2e-map-{}-{}",
+        std::process::id(),
+        webhook_address.port()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let storage = dir.join("state.sqlite");
+    let mapping_file = dir.join("mappings.toml");
+    let config_path = dir.join("qbridge.toml");
+    let config = format!(
+        r#"
+self_id = 10000
+access_token = "OB11TOKEN"
+message_format = "array"
+heartbeat_ms = 0
+
+[qq]
+app_id = "1234"
+secret = "{SECRET}"
+source = "webhook"
+intents = ["group_and_c2c"]
+
+[qq.webhook]
+bind = "{webhook_address}"
+path = "/qq/webhook"
+
+[storage]
+path = "{storage}"
+
+[identity]
+mapping_file = "{mapping_file}"
+
+[identity.commands]
+get_openid = true
+register_mapping = true
+
+[http]
+bind = "{http_address}"
+
+[[http_post]]
+url = "http://{post_address}/"
+timeout_ms = 2000
+
+[limits]
+max_body_bytes = 1048576
+max_ws_bytes = 1048576
+queue_capacity = 64
+rate_limit_ms = 10
+"#,
+        storage = storage.display().to_string().replace('\\', "\\\\"),
+        mapping_file = mapping_file.display().to_string().replace('\\', "\\\\"),
+    );
+    std::fs::write(&config_path, &config).unwrap();
+
+    let endpoints = Endpoints {
+        api_base: Some(qq.base.clone()),
+        token_url: Some(format!("{}/token", qq.base)),
+    };
+    let http = Client::new();
+    let api_url = format!("http://{http_address}");
+
+    // First run: register group and member mappings via chat command
+    let cancel = CancellationToken::new();
+    let app_task = tokio::spawn(app::run_until(
+        config_path.clone(),
+        endpoints.clone(),
+        cancel.clone(),
+    ));
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if http
+            .get(format!("{api_url}/get_version_info"))
+            .query(&[("access_token", "OB11TOKEN")])
+            .send()
+            .await
+            .is_ok_and(|response| response.status() == 200)
+        {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    qq.fake.respond(200, json!({"id": "R1"}));
+    qq.fake.respond(200, json!({"id": "R2"}));
+    for (event_id, msg_id, content) in [
+        ("EV-1", "CMD-1", " /registermapping 778899"),
+        ("EV-2", "CMD-2", " /registermapping <@!MEM_E2E> 556677"),
+    ] {
+        let payload = json!({
+            "id": event_id,
+            "op": 0,
+            "t": "GROUP_AT_MESSAGE_CREATE",
+            "d": {
+                "id": msg_id,
+                "content": content,
+                "timestamp": timestamp(),
+                "group_openid": "GROUP_E2E",
+                "author": {"member_openid": "ADMIN_E2E"}
+            }
+        })
+        .to_string();
+        let response = http
+            .post(format!("http://{webhook_address}/qq/webhook"))
+            .headers(signature(SECRET, "1725442341", payload.as_bytes()))
+            .body(payload)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+    }
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if qq.fake.requests().len() >= 2 {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    cancel.cancel();
+    tokio::time::timeout(Duration::from_secs(5), app_task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+
+    // Delete SQLite database and restart: custom mappings must reload from mappings.toml
+    let _ = std::fs::remove_file(&storage);
+    let _ = std::fs::remove_file(storage.with_extension("sqlite-wal"));
+    let _ = std::fs::remove_file(storage.with_extension("sqlite-shm"));
+
+    let cancel = CancellationToken::new();
+    let app_task = tokio::spawn(app::run_until(
+        config_path.clone(),
+        endpoints,
+        cancel.clone(),
+    ));
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if http
+            .get(format!("{api_url}/get_version_info"))
+            .query(&[("access_token", "OB11TOKEN")])
+            .send()
+            .await
+            .is_ok_and(|response| response.status() == 200)
+        {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let normal = json!({
+        "id": "EV-3",
+        "op": 0,
+        "t": "GROUP_AT_MESSAGE_CREATE",
+        "d": {
+            "id": "MSG-AFTER-WIPE",
+            "content": "hello",
+            "timestamp": timestamp(),
+            "group_openid": "GROUP_E2E",
+            "author": {"member_openid": "MEM_E2E"}
+        }
+    })
+    .to_string();
+    let response = http
+        .post(format!("http://{webhook_address}/qq/webhook"))
+        .headers(signature(SECRET, "1725442341", normal.as_bytes()))
+        .body(normal)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+
+    let delivered = wait_for_post_event(&post_receiver, "MSG-AFTER-WIPE").await;
+    assert_eq!(delivered["group_id"], 778899);
+    assert_eq!(delivered["user_id"], 556677);
+
+    cancel.cancel();
+    tokio::time::timeout(Duration::from_secs(5), app_task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    post_task.abort();
+    let _ = std::fs::remove_dir_all(dir);
+}

@@ -597,6 +597,38 @@ async fn inbound_messages_capture_member_nickname_avatar_and_union_group_openid(
     assert_eq!(user_profile.avatar_url, "https://example.com/alice.png");
 }
 
+#[tokio::test]
+async fn group_messages_map_angle_bracket_and_qqbot_at_user_mentions() {
+    let service = service().await;
+    let store = memory_store();
+    let bridge = service.bridge(store.clone());
+    let envelope = Envelope::from_json(&json!({
+        "t": "GROUP_AT_MESSAGE_CREATE",
+        "d": {
+            "id": "G-AT-FMT-1",
+            "content": r#" hi <@MEM_A> and <qqbot-at-user id="MEM_B" /> <@all>"#,
+            "timestamp": "2099-01-01T00:00:00Z",
+            "group_openid": "GROUP",
+            "author": {"member_openid": "SENDER"}
+        }
+    }))
+    .unwrap();
+    let value = event_value(&bridge.translate(envelope).await.unwrap());
+    let mem_a = store.identity(IdentityKind::Member, "MEM_A").await.unwrap();
+    let mem_b = store.identity(IdentityKind::Member, "MEM_B").await.unwrap();
+    assert_eq!(
+        value["message"],
+        json!([
+            {"type": "text", "data": {"text": "hi "}},
+            {"type": "at", "data": {"qq": mem_a.to_string()}},
+            {"type": "text", "data": {"text": " and "}},
+            {"type": "at", "data": {"qq": mem_b.to_string()}},
+            {"type": "text", "data": {"text": " "}},
+            {"type": "at", "data": {"qq": "all"}},
+        ])
+    );
+}
+
 trait SceneGroup {
     fn scene_group_id(&self) -> i64;
 }

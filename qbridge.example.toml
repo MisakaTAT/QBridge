@@ -56,6 +56,16 @@ path = "/qq/webhook"
 mode = "hash"
 salt = "qbridge"
 bits = 52
+mapping_file = "data/mappings.toml"        # 自定义群号/QQ号独立持久化文件；手动修改后需重启（或 set_restart）生效
+
+# 内置身份映射指令（默认均关闭，可按需开启并自定义命令名；指令回复均为英文）
+# admin_openids 留空表示所有人可用；非空时仅列表内的管理者 OpenID 可用。
+[identity.commands]
+get_openid = false                         # 群聊：群 / me / @成员；私聊：当前用户（已绑定映射时同时输出真实号码）
+get_openid_command = "/getopenid"
+register_mapping = false                   # 群聊：<群号> / me <QQ号> / @成员 <QQ号> / unbind [me|@成员]；私聊：<QQ号> / unbind
+register_mapping_command = "/registermapping"
+admin_openids = []
 
 [storage]
 path = "data/qbridge.sqlite"

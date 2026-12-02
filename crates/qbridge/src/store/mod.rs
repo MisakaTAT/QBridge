@@ -9,11 +9,13 @@ use rusqlite::{
 use sha1::{Digest, Sha1};
 
 mod gateway;
+mod mapping;
 mod schema;
+pub use mapping::{CustomMappings, MappingError};
 use serde::Serialize;
 use serde_json::Value;
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     path::Path,
     sync::{
         Arc, Mutex,
@@ -45,6 +47,10 @@ pub enum Error {
     SchemaVersion(i64),
     #[error("deterministic identity id collision")]
     IdentityCollision,
+    #[error("target id is already bound to another entity")]
+    MappingConflict,
+    #[error("mapping file error: {0}")]
+    MappingFile(String),
     #[error("unknown target")]
     UnknownTarget,
     #[error("message is not cached")]
@@ -70,6 +76,40 @@ fn unix_now() -> i64 {
         .unwrap_or(0)
 }
 
+fn allocate_sequence_id(
+    transaction: &rusqlite::Transaction<'_>,
+    app_id: &str,
+) -> Result<i64, Error> {
+    let mut candidate: i64 = transaction
+        .query_row("SELECT next_entity_id FROM meta WHERE id=1", [], |row| {
+            row.get(0)
+        })
+        .map_err(database)?;
+    loop {
+        let exists: bool = transaction
+            .query_row(
+                "SELECT 1 FROM entity WHERE app_id=?1 AND id=?2 LIMIT 1",
+                params![app_id, candidate],
+                |_| Ok(true),
+            )
+            .optional()
+            .map_err(database)?
+            .unwrap_or(false);
+        if !exists {
+            break;
+        }
+        candidate = candidate.checked_add(1).ok_or(Error::IdExhausted)?;
+    }
+    let next = candidate.checked_add(1).ok_or(Error::IdExhausted)?;
+    transaction
+        .execute(
+            "UPDATE meta SET next_entity_id=?1 WHERE id=1",
+            params![next],
+        )
+        .map_err(database)?;
+    Ok(candidate)
+}
+
 fn create_entity(
     transaction: &rusqlite::Transaction<'_>,
     app_id: &str,
@@ -79,9 +119,11 @@ fn create_entity(
 ) -> Result<i64, Error> {
     if let Some(id) = explicit_id {
         let exists: bool = transaction
-            .query_row("SELECT 1 FROM entity WHERE id=?1", params![id], |_| {
-                Ok(true)
-            })
+            .query_row(
+                "SELECT 1 FROM entity WHERE app_id=?1 AND kind=?2 AND id=?3",
+                params![app_id, kind, id],
+                |_| Ok(true),
+            )
             .optional()
             .map_err(database)?
             .unwrap_or(false);
@@ -90,20 +132,336 @@ fn create_entity(
         }
         transaction
             .execute(
-                "INSERT INTO entity(id, app_id, kind, created_at, updated_at) VALUES(?1, ?2, ?3, ?4, ?4)",
-                params![id, app_id, kind, now],
+                "INSERT INTO entity(app_id, kind, id, created_at, updated_at) VALUES(?1, ?2, ?3, ?4, ?4)",
+                params![app_id, kind, id, now],
             )
             .map_err(database)?;
         Ok(id)
     } else {
+        let candidate = allocate_sequence_id(transaction, app_id)?;
         transaction
             .execute(
-                "INSERT INTO entity(app_id, kind, created_at, updated_at) VALUES(?1, ?2, ?3, ?3)",
-                params![app_id, kind, now],
+                "INSERT INTO entity(app_id, kind, id, created_at, updated_at) VALUES(?1, ?2, ?3, ?4, ?4)",
+                params![app_id, kind, candidate, now],
             )
             .map_err(database)?;
-        Ok(transaction.last_insert_rowid())
+        Ok(candidate)
     }
+}
+
+/// 自定义映射写入后的变更结果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MappingChange {
+    pub previous_id: Option<i64>,
+    pub entity_id: i64,
+    pub changed: bool,
+}
+
+/// 解除自定义映射后的结果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnregisterOutcome {
+    NotMapped,
+    Unbound {
+        previous_id: i64,
+        new_id: Option<i64>,
+    },
+}
+
+fn patch_cached_message_target(scope: &str, content: &str, target_id: i64) -> Option<String> {
+    let mut value: Value = serde_json::from_str(content).ok()?;
+    let Value::Object(object) = &mut value else {
+        return None;
+    };
+    if scope == "group" {
+        if object.contains_key("group_id") {
+            object.insert("group_id".into(), Value::from(target_id));
+        }
+    } else {
+        if object.contains_key("user_id") {
+            object.insert("user_id".into(), Value::from(target_id));
+        }
+        if let Some(Value::Object(sender)) = object.get_mut("sender")
+            && sender.contains_key("user_id")
+        {
+            sender.insert("user_id".into(), Value::from(target_id));
+        }
+    }
+    serde_json::to_string(&value).ok()
+}
+
+fn migrate_messages(
+    transaction: &rusqlite::Transaction<'_>,
+    scope: &str,
+    old_entity_id: i64,
+    target_id: i64,
+) -> Result<(), Error> {
+    let mut rows_to_patch = Vec::new();
+    {
+        let mut statement = transaction
+            .prepare("SELECT id, content FROM message WHERE scope=?1 AND target=?2")
+            .map_err(database)?;
+        let rows = statement
+            .query_map(params![scope, old_entity_id], |row| {
+                Ok((row.get::<_, i32>(0)?, row.get::<_, String>(1)?))
+            })
+            .map_err(database)?;
+        for row in rows {
+            rows_to_patch.push(row.map_err(database)?);
+        }
+    }
+    for (msg_id, content) in rows_to_patch {
+        let updated_content =
+            patch_cached_message_target(scope, &content, target_id).unwrap_or(content);
+        let updated = transaction
+            .execute(
+                "UPDATE OR IGNORE message SET target=?1, content=?2 WHERE id=?3",
+                params![target_id, updated_content, msg_id],
+            )
+            .map_err(database)?;
+        if updated == 0 {
+            transaction
+                .execute("DELETE FROM message WHERE id=?1", params![msg_id])
+                .map_err(database)?;
+        }
+    }
+    Ok(())
+}
+
+fn upsert_custom_mapping(
+    transaction: &rusqlite::Transaction<'_>,
+    app_id: &str,
+    kind: IdentityKind,
+    openid: &str,
+    target_id: i64,
+    is_custom: bool,
+    now: i64,
+) -> Result<MappingChange, Error> {
+    let target_kind = kind.entity_kind();
+    let custom_flag = i64::from(is_custom);
+    let scene = match kind {
+        IdentityKind::User => "private",
+        IdentityKind::Member => "member",
+        IdentityKind::Group => "group",
+    };
+    let scope = if target_kind == "group" {
+        "group"
+    } else {
+        "private"
+    };
+
+    let existing: Option<(i64, i64)> = transaction
+        .query_row(
+            "SELECT id, entity_id FROM identity \
+             WHERE app_id=?1 AND platform='QQ' AND kind='openid' \
+             AND external_id=?2 AND target_kind=?3",
+            params![app_id, openid, target_kind],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(database)?;
+
+    if let Some((identity_id, current_entity_id)) = existing
+        && current_entity_id == target_id
+    {
+        transaction
+            .execute(
+                "UPDATE identity SET is_custom=?1, last_seen=?2 WHERE id=?3",
+                params![custom_flag, now, identity_id],
+            )
+            .map_err(database)?;
+        transaction
+            .execute(
+                "INSERT OR REPLACE INTO context_seen(app_id, entity_id, scene_type, scene_id, identity_id, updated_at) \
+                 VALUES(?1, ?2, ?3, ?2, ?4, ?5)",
+                params![app_id, target_id, scene, identity_id, now],
+            )
+            .map_err(database)?;
+        return Ok(MappingChange {
+            previous_id: Some(current_entity_id),
+            entity_id: target_id,
+            changed: false,
+        });
+    }
+
+    let conflict: Option<String> = transaction
+        .query_row(
+            "SELECT external_id FROM identity \
+             WHERE app_id=?1 AND target_kind=?2 AND entity_id=?3 AND external_id!=?4 LIMIT 1",
+            params![app_id, target_kind, target_id, openid],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(database)?;
+    if conflict.is_some() {
+        return Err(Error::MappingConflict);
+    }
+
+    transaction
+        .execute(
+            "INSERT OR IGNORE INTO entity(app_id, kind, id, created_at, updated_at) \
+             VALUES(?1, ?2, ?3, ?4, ?4)",
+            params![app_id, target_kind, target_id, now],
+        )
+        .map_err(database)?;
+
+    if let Some((identity_id, old_entity_id)) = existing {
+        let mut scenes = Vec::new();
+        {
+            let mut statement = transaction
+                .prepare("SELECT scene_type FROM context_seen WHERE app_id=?1 AND identity_id=?2")
+                .map_err(database)?;
+            let rows = statement
+                .query_map(params![app_id, identity_id], |row| row.get::<_, String>(0))
+                .map_err(database)?;
+            for row in rows {
+                scenes.push(row.map_err(database)?);
+            }
+        }
+        if !scenes.iter().any(|existing| existing == scene) {
+            scenes.push(scene.to_owned());
+        }
+        transaction
+            .execute(
+                "DELETE FROM context_seen WHERE app_id=?1 AND identity_id=?2",
+                params![app_id, identity_id],
+            )
+            .map_err(database)?;
+        transaction
+            .execute(
+                "UPDATE identity SET entity_id=?1, is_custom=?2, last_seen=?3 WHERE id=?4",
+                params![target_id, custom_flag, now, identity_id],
+            )
+            .map_err(database)?;
+        for scene_type in scenes {
+            transaction
+                .execute(
+                    "INSERT OR REPLACE INTO context_seen(app_id, entity_id, scene_type, scene_id, identity_id, updated_at) \
+                     VALUES(?1, ?2, ?3, ?2, ?4, ?5)",
+                    params![app_id, target_id, scene_type, identity_id, now],
+                )
+                .map_err(database)?;
+        }
+        let remaining: i64 = transaction
+            .query_row(
+                "SELECT COUNT(*) FROM identity WHERE app_id=?1 AND target_kind=?2 AND entity_id=?3",
+                params![app_id, target_kind, old_entity_id],
+                |row| row.get(0),
+            )
+            .map_err(database)?;
+        if remaining == 0 {
+            if target_kind == "user" {
+                transaction
+                    .execute(
+                        "UPDATE OR REPLACE profile_cache SET entity_id=?1 WHERE app_id=?2 AND entity_id=?3",
+                        params![target_id, app_id, old_entity_id],
+                    )
+                    .map_err(database)?;
+            }
+            migrate_messages(transaction, scope, old_entity_id, target_id)?;
+            transaction
+                .execute(
+                    "DELETE FROM entity WHERE app_id=?1 AND kind=?2 AND id=?3",
+                    params![app_id, target_kind, old_entity_id],
+                )
+                .map_err(database)?;
+        }
+        Ok(MappingChange {
+            previous_id: Some(old_entity_id),
+            entity_id: target_id,
+            changed: true,
+        })
+    } else {
+        transaction
+            .execute(
+                "INSERT INTO identity(app_id, entity_id, target_kind, platform, kind, external_id, is_custom, first_seen, last_seen) \
+                 VALUES(?1, ?2, ?3, 'QQ', 'openid', ?4, ?5, ?6, ?6)",
+                params![app_id, target_id, target_kind, openid, custom_flag, now],
+            )
+            .map_err(database)?;
+        let identity_id = transaction.last_insert_rowid();
+        transaction
+            .execute(
+                "INSERT OR REPLACE INTO context_seen(app_id, entity_id, scene_type, scene_id, identity_id, updated_at) \
+                 VALUES(?1, ?2, ?3, ?2, ?4, ?5)",
+                params![app_id, target_id, scene, identity_id, now],
+            )
+            .map_err(database)?;
+        Ok(MappingChange {
+            previous_id: None,
+            entity_id: target_id,
+            changed: true,
+        })
+    }
+}
+
+fn reconcile_kind_mappings(
+    transaction: &rusqlite::Transaction<'_>,
+    app_id: &str,
+    kind: IdentityKind,
+    desired: &BTreeMap<String, i64>,
+    identity_options: &IdentityOptions,
+    now: i64,
+) -> Result<(), Error> {
+    let target_kind = kind.entity_kind();
+    let mut existing_custom = Vec::new();
+    {
+        let mut statement = transaction
+            .prepare(
+                "SELECT external_id FROM identity \
+                 WHERE app_id=?1 AND platform='QQ' AND kind='openid' \
+                 AND target_kind=?2 AND is_custom=1",
+            )
+            .map_err(database)?;
+        let rows = statement
+            .query_map(params![app_id, target_kind], |row| row.get::<_, String>(0))
+            .map_err(database)?;
+        for row in rows {
+            existing_custom.push(row.map_err(database)?);
+        }
+    }
+
+    let removed: Vec<String> = existing_custom
+        .into_iter()
+        .filter(|openid| !desired.contains_key(openid))
+        .collect();
+
+    // 第一阶段：把待删除与待改号的实体先退避到临时负 ID，释放原号码槽位（支持交换与删旧复用）。
+    let mut next_temp_id = -1_i64;
+    for openid in &removed {
+        upsert_custom_mapping(transaction, app_id, kind, openid, next_temp_id, false, now)?;
+        next_temp_id -= 1;
+    }
+    for (openid, &target_id) in desired {
+        let current: Option<i64> = transaction
+            .query_row(
+                "SELECT entity_id FROM identity \
+                 WHERE app_id=?1 AND platform='QQ' AND kind='openid' \
+                 AND external_id=?2 AND target_kind=?3",
+                params![app_id, openid, target_kind],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(database)?;
+        if let Some(current_id) = current
+            && current_id != target_id
+        {
+            upsert_custom_mapping(transaction, app_id, kind, openid, next_temp_id, false, now)?;
+            next_temp_id -= 1;
+        }
+    }
+
+    // 第二阶段：先落位全部期望的自定义映射，再把删除的条目恢复到默认 ID。
+    for (openid, &target_id) in desired {
+        upsert_custom_mapping(transaction, app_id, kind, openid, target_id, true, now)?;
+    }
+    for openid in &removed {
+        let fallback_id = match identity_options.mode {
+            IdentityIdMode::Hash => identity_options.deterministic_id(app_id, target_kind, openid),
+            IdentityIdMode::Sequence => allocate_sequence_id(transaction, app_id)?,
+        };
+        upsert_custom_mapping(transaction, app_id, kind, openid, fallback_id, false, now)?;
+    }
+    Ok(())
 }
 
 pub(super) fn database(error: impl std::fmt::Display) -> Error {
@@ -415,7 +773,8 @@ impl Store {
                     .map_err(database)?;
                 let existing: Option<(i64, i64)> = transaction
                     .query_row(
-                        "SELECT e.id, i.id FROM identity i JOIN entity e ON e.id=i.entity_id \
+                        "SELECT e.id, i.id FROM identity i \
+                         JOIN entity e ON e.app_id=i.app_id AND e.kind=i.target_kind AND e.id=i.entity_id \
                          WHERE i.app_id=?1 AND i.platform='QQ' AND i.kind='openid' \
                          AND i.external_id=?2 AND i.target_kind=?3",
                         params![key_app.as_ref(), key_openid, key_kind],
@@ -487,7 +846,7 @@ impl Store {
             let mut statement = connection
                 .prepare(
                     "SELECT e.id, i.external_id FROM entity e \
-                     JOIN identity i ON i.entity_id=e.id \
+                     JOIN identity i ON i.app_id=e.app_id AND i.target_kind=e.kind AND i.entity_id=e.id \
                      JOIN context_seen c ON c.app_id=e.app_id AND c.entity_id=e.id AND c.scene_type=?3 \
                      WHERE e.app_id=?1 AND e.kind=?2 AND i.target_kind=?2 \
                      GROUP BY e.id ORDER BY e.id",
@@ -510,8 +869,9 @@ impl Store {
         self.call(move |connection| {
             connection
                 .query_row(
-                    "SELECT i.external_id FROM identity i JOIN entity e ON e.id=i.entity_id \
-                     WHERE e.id=?1 AND e.app_id=?2 AND i.target_kind=?3 \
+                    "SELECT i.external_id FROM identity i \
+                     JOIN entity e ON e.app_id=i.app_id AND e.kind=i.target_kind AND e.id=i.entity_id \
+                     WHERE e.id=?1 AND e.app_id=?2 AND e.kind=?3 AND i.target_kind=?3 \
                      ORDER BY i.last_seen DESC, i.id ASC LIMIT 1",
                     params![id, app_id, target_kind],
                     |row| row.get(0),
@@ -520,6 +880,218 @@ impl Store {
                 .map_err(database)
         })
         .await
+    }
+
+    /// 启动时全量对账持久化配置文件中的自定义群号与 QQ 号映射（支持新增、改号、交换与手动删除）。
+    pub async fn apply_custom_mappings(&self, mappings: &CustomMappings) -> Result<(), Error> {
+        let app_id = self.app_id.to_string();
+        let mappings = mappings.clone();
+        let identity_options = self.identity_options.clone();
+        self.call(move |connection| {
+            let now = unix_now();
+            let transaction = connection
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(database)?;
+            reconcile_kind_mappings(
+                &transaction,
+                &app_id,
+                IdentityKind::Group,
+                &mappings.groups,
+                &identity_options,
+                now,
+            )?;
+            reconcile_kind_mappings(
+                &transaction,
+                &app_id,
+                IdentityKind::Member,
+                &mappings.users,
+                &identity_options,
+                now,
+            )?;
+            transaction.commit().map_err(database)
+        })
+        .await?;
+        if let Ok(mut cache) = self.identity_cache.lock() {
+            cache.clear();
+        }
+        Ok(())
+    }
+
+    /// 运行时注册或更新单条自定义映射，并原子持久化到独立映射文件。
+    pub async fn register_custom_mapping(
+        &self,
+        kind: IdentityKind,
+        openid: &str,
+        target_id: i64,
+        mapping_file: Option<&Path>,
+        self_id: i64,
+    ) -> Result<MappingChange, Error> {
+        if target_id <= 0 || target_id == self_id {
+            return Err(Error::InvalidConfig);
+        }
+        match kind {
+            IdentityKind::Group => {
+                if qbridge_qq::GroupOpenId::new(openid).is_err() {
+                    return Err(Error::InvalidConfig);
+                }
+            }
+            IdentityKind::User | IdentityKind::Member => {
+                if qbridge_qq::UserOpenId::new(openid).is_err() {
+                    return Err(Error::InvalidConfig);
+                }
+            }
+        }
+        let app_id = self.app_id.to_string();
+        let openid = openid.to_owned();
+        let mapping_file = mapping_file.map(Path::to_path_buf);
+        let change = self
+            .call(move |connection| {
+                let now = unix_now();
+                let transaction = connection
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
+                    .map_err(database)?;
+                let change = upsert_custom_mapping(
+                    &transaction,
+                    &app_id,
+                    kind,
+                    &openid,
+                    target_id,
+                    true,
+                    now,
+                )?;
+                if let Some(path) = mapping_file {
+                    let mut mappings = CustomMappings::load(&path, self_id)
+                        .map_err(|error| Error::MappingFile(error.to_string()))?;
+                    match kind {
+                        IdentityKind::Group => {
+                            mappings.groups.insert(openid.clone(), target_id);
+                        }
+                        IdentityKind::User | IdentityKind::Member => {
+                            mappings.users.insert(openid.clone(), target_id);
+                        }
+                    }
+                    mappings
+                        .validate(self_id)
+                        .map_err(|_| Error::MappingConflict)?;
+                    mappings
+                        .save(&path)
+                        .map_err(|error| Error::MappingFile(error.to_string()))?;
+                }
+                transaction.commit().map_err(database)?;
+                Ok(change)
+            })
+            .await?;
+        if let Ok(mut cache) = self.identity_cache.lock() {
+            cache.clear();
+        }
+        self.metrics.binds.fetch_add(1, Ordering::Relaxed);
+        Ok(change)
+    }
+
+    /// 解除指定 OpenID 的自定义映射，恢复默认 ID 策略并原子更新独立映射文件。
+    pub async fn unregister_custom_mapping(
+        &self,
+        kind: IdentityKind,
+        openid: &str,
+        mapping_file: Option<&Path>,
+        self_id: i64,
+    ) -> Result<UnregisterOutcome, Error> {
+        match kind {
+            IdentityKind::Group => {
+                if qbridge_qq::GroupOpenId::new(openid).is_err() {
+                    return Err(Error::InvalidConfig);
+                }
+            }
+            IdentityKind::User | IdentityKind::Member => {
+                if qbridge_qq::UserOpenId::new(openid).is_err() {
+                    return Err(Error::InvalidConfig);
+                }
+            }
+        }
+        let app_id = self.app_id.to_string();
+        let target_kind = kind.entity_kind().to_owned();
+        let openid = openid.to_owned();
+        let mapping_file = mapping_file.map(Path::to_path_buf);
+        let identity_options = self.identity_options.clone();
+        let outcome = self
+            .call(move |connection| {
+                let now = unix_now();
+                let transaction = connection
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
+                    .map_err(database)?;
+                let mut file_state = if let Some(path) = mapping_file {
+                    let mut mappings = CustomMappings::load(&path, self_id)
+                        .map_err(|error| Error::MappingFile(error.to_string()))?;
+                    let removed = match kind {
+                        IdentityKind::Group => mappings.groups.remove(&openid),
+                        IdentityKind::User | IdentityKind::Member => mappings.users.remove(&openid),
+                    };
+                    let Some(mapped_id) = removed else {
+                        return Ok(UnregisterOutcome::NotMapped);
+                    };
+                    Some((path, mappings, mapped_id))
+                } else {
+                    None
+                };
+
+                let existing: Option<i64> = transaction
+                    .query_row(
+                        "SELECT entity_id FROM identity \
+                         WHERE app_id=?1 AND platform='QQ' AND kind='openid' \
+                         AND external_id=?2 AND target_kind=?3",
+                        params![app_id, openid, target_kind],
+                        |row| row.get(0),
+                    )
+                    .optional()
+                    .map_err(database)?;
+
+                let (previous_id, new_id) = match (existing, file_state.as_ref()) {
+                    (Some(current_id), _) => {
+                        let fallback_id = match identity_options.mode {
+                            IdentityIdMode::Hash => {
+                                identity_options.deterministic_id(&app_id, &target_kind, &openid)
+                            }
+                            IdentityIdMode::Sequence => {
+                                allocate_sequence_id(&transaction, &app_id)?
+                            }
+                        };
+                        if file_state.is_none() && fallback_id == current_id {
+                            return Ok(UnregisterOutcome::NotMapped);
+                        }
+                        upsert_custom_mapping(
+                            &transaction,
+                            &app_id,
+                            kind,
+                            &openid,
+                            fallback_id,
+                            false,
+                            now,
+                        )?;
+                        (current_id, Some(fallback_id))
+                    }
+                    (None, Some((_, _, mapped_id))) => (*mapped_id, None),
+                    (None, None) => return Ok(UnregisterOutcome::NotMapped),
+                };
+
+                if let Some((path, mappings, _)) = file_state.take() {
+                    mappings
+                        .save(&path)
+                        .map_err(|error| Error::MappingFile(error.to_string()))?;
+                }
+                transaction.commit().map_err(database)?;
+                Ok(UnregisterOutcome::Unbound {
+                    previous_id,
+                    new_id,
+                })
+            })
+            .await?;
+        if matches!(outcome, UnregisterOutcome::Unbound { .. }) {
+            if let Ok(mut cache) = self.identity_cache.lock() {
+                cache.clear();
+            }
+            self.metrics.unbinds.fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(outcome)
     }
 
     /// 批量解析实体 ID，缺失的身份在同一个事务里创建。
@@ -554,7 +1126,8 @@ impl Store {
                 for openid in values {
                     let existing: Option<(i64, i64)> = transaction
                         .query_row(
-                            "SELECT e.id, i.id FROM identity i JOIN entity e ON e.id=i.entity_id \
+                            "SELECT e.id, i.id FROM identity i \
+                             JOIN entity e ON e.app_id=i.app_id AND e.kind=i.target_kind AND e.id=i.entity_id \
                              WHERE i.app_id=?1 AND i.platform='QQ' AND i.kind='openid' \
                              AND i.external_id=?2 AND i.target_kind=?3",
                             params![app_id, openid, target_kind],
@@ -714,14 +1287,17 @@ impl Store {
                     .map_err(database)?;
                 let remaining: i64 = transaction
                     .query_row(
-                        "SELECT COUNT(*) FROM identity WHERE entity_id=?1",
-                        params![entity_id],
+                        "SELECT COUNT(*) FROM identity WHERE app_id=?1 AND target_kind=?2 AND entity_id=?3",
+                        params![app_id, target_kind, entity_id],
                         |row| row.get(0),
                     )
                     .map_err(database)?;
                 if remaining == 0 {
                     transaction
-                        .execute("DELETE FROM entity WHERE id=?1", params![entity_id])
+                        .execute(
+                            "DELETE FROM entity WHERE app_id=?1 AND kind=?2 AND id=?3",
+                            params![app_id, target_kind, entity_id],
+                        )
                         .map_err(database)?;
                 }
                 transaction.commit().map_err(database)?;
@@ -931,41 +1507,47 @@ impl Store {
             let transaction = connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(database)?;
-            let old_exists: bool = transaction
+            let matched_kind: Option<String> = transaction
                 .query_row(
-                    "SELECT 1 FROM entity WHERE id=?1 AND app_id=?2",
-                    params![old_id, app_id],
-                    |_| Ok(true),
+                    "SELECT o.kind FROM entity o \
+                     JOIN entity n ON n.app_id=o.app_id AND n.kind=o.kind \
+                     WHERE o.app_id=?1 AND o.id=?2 AND n.id=?3 LIMIT 1",
+                    params![app_id, old_id, new_id],
+                    |row| row.get(0),
                 )
                 .optional()
-                .map_err(database)?
-                .unwrap_or(false);
-            let new_exists: bool = transaction
-                .query_row(
-                    "SELECT 1 FROM entity WHERE id=?1 AND app_id=?2",
-                    params![new_id, app_id],
-                    |_| Ok(true),
-                )
-                .optional()
-                .map_err(database)?
-                .unwrap_or(false);
-            if !old_exists || !new_exists {
+                .map_err(database)?;
+            let Some(kind) = matched_kind else {
                 return Err(Error::UnknownTarget);
+            };
+            transaction
+                .execute(
+                    "UPDATE identity SET entity_id=?1 WHERE app_id=?2 AND target_kind=?3 AND entity_id=?4",
+                    params![new_id, app_id, kind, old_id],
+                )
+                .map_err(database)?;
+            if kind == "group" {
+                transaction
+                    .execute(
+                        "UPDATE OR REPLACE context_seen SET entity_id=?1, scene_id=?1 \
+                         WHERE app_id=?2 AND entity_id=?3 AND scene_type='group'",
+                        params![new_id, app_id, old_id],
+                    )
+                    .map_err(database)?;
+            } else {
+                transaction
+                    .execute(
+                        "UPDATE OR REPLACE context_seen SET entity_id=?1, scene_id=?1 \
+                         WHERE app_id=?2 AND entity_id=?3 AND scene_type IN ('private', 'member')",
+                        params![new_id, app_id, old_id],
+                    )
+                    .map_err(database)?;
             }
             transaction
                 .execute(
-                    "UPDATE identity SET entity_id=?1 WHERE entity_id=?2",
-                    params![new_id, old_id],
+                    "DELETE FROM entity WHERE app_id=?1 AND kind=?2 AND id=?3",
+                    params![app_id, kind, old_id],
                 )
-                .map_err(database)?;
-            transaction
-                .execute(
-                    "UPDATE context_seen SET entity_id=?1 WHERE entity_id=?2",
-                    params![new_id, old_id],
-                )
-                .map_err(database)?;
-            transaction
-                .execute("DELETE FROM entity WHERE id=?1", params![old_id])
                 .map_err(database)?;
             transaction.commit().map_err(database)
         })
@@ -1152,7 +1734,8 @@ impl Store {
             let target = conversation.target();
             let openid: Option<String> = transaction
                 .query_row(
-                    "SELECT i.external_id FROM identity i JOIN entity e ON e.id=i.entity_id \
+                    "SELECT i.external_id FROM identity i \
+                     JOIN entity e ON e.app_id=i.app_id AND e.kind=i.target_kind AND e.id=i.entity_id \
                      WHERE e.id=?1 AND e.app_id=?2 AND e.kind=?3 AND i.target_kind=?3 \
                      ORDER BY i.last_seen DESC, i.id ASC LIMIT 1",
                     params![target, app_id, target_kind],
@@ -1225,7 +1808,7 @@ impl Store {
                      FROM message m \
                      JOIN entity e ON e.id=m.target AND e.app_id=?2 \
                        AND e.kind=CASE m.scope WHEN 'private' THEN 'user' ELSE 'group' END \
-                     JOIN identity i ON i.entity_id=e.id AND i.target_kind=e.kind \
+                     JOIN identity i ON i.app_id=e.app_id AND i.entity_id=e.id AND i.target_kind=e.kind \
                      WHERE m.id=?1 \
                      ORDER BY i.last_seen DESC, i.id ASC LIMIT 1",
                     params![id, app_id],

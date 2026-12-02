@@ -173,6 +173,8 @@ impl From<store::Error> for ActionError {
             | store::Error::AppMismatch
             | store::Error::SchemaVersion(_)
             | store::Error::IdentityCollision
+            | store::Error::MappingConflict
+            | store::Error::MappingFile(_)
             | store::Error::InvalidContent => Self::Storage,
         }
     }

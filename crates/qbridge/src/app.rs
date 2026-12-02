@@ -145,6 +145,8 @@ async fn run_once(
         &config.qq.app_id,
         config.identity.clone(),
     )?;
+    let custom_mappings = crate::store::CustomMappings::load(&config.mapping_file, config.self_id)?;
+    store.apply_custom_mappings(&custom_mappings).await?;
     let qq = Arc::new(match (&endpoints.api_base, &endpoints.token_url) {
         (Some(api_base), Some(token_url)) => {
             Client::with_endpoints(&config.qq.app_id, &config.qq.secret, api_base, token_url)?
@@ -154,13 +156,19 @@ async fn run_once(
     });
     let source = create_source(&config.qq, &config.limits, qq.clone(), &store).await?;
     let online = source.online();
-    let bridge = Arc::new(Bridge::with_cache(
-        qq.clone(),
-        store.clone(),
-        config.self_id,
-        online.clone(),
-        config.cache.policy(),
-    ));
+    let bridge = Arc::new(
+        Bridge::with_cache(
+            qq.clone(),
+            store.clone(),
+            config.self_id,
+            online.clone(),
+            config.cache.policy(),
+        )
+        .with_identity_commands(
+            config.identity_commands.clone(),
+            Some(config.mapping_file.clone()),
+        ),
+    );
     let (restart_tx, mut restart_rx) = mpsc::channel::<u64>(1);
     let handler = Arc::new(AppHandler {
         bridge: bridge.clone(),

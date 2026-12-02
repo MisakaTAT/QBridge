@@ -37,7 +37,12 @@ async fn main() {
         }
     }
     if check {
-        match Config::load(&config_path).and_then(|config| config.resolve()) {
+        match Config::load(&config_path)
+            .and_then(|config| config.resolve())
+            .and_then(|resolved| {
+                qbridge::store::CustomMappings::load(&resolved.mapping_file, resolved.self_id)
+                    .map_err(|error| qbridge::config::Error::Invalid(error.to_string()))
+            }) {
             Ok(_) => println!("configuration is valid"),
             Err(error) => {
                 eprintln!("configuration error: {error}");

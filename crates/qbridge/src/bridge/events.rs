@@ -177,6 +177,9 @@ async fn translate_c2c(
     event_id: Option<&str>,
     message: C2cMessage,
 ) -> Result<Option<Event>, &'static str> {
+    if super::commands::try_handle_c2c(bridge, &message).await {
+        return Ok(None);
+    }
     let time = parse_time(Some(&message.timestamp))?;
     let openid = message
         .author
@@ -245,6 +248,9 @@ async fn translate_group(
     event_type: &'static str,
     message: GroupMessage,
 ) -> Result<Option<Event>, &'static str> {
+    if super::commands::try_handle_group(bridge, &message).await {
+        return Ok(None);
+    }
     let time = parse_time(Some(&message.timestamp))?;
     let group_openid = message.group_openid.as_str();
     let member_openid = message
@@ -435,12 +441,12 @@ async fn build_group_message(
     Ok((Message(segments), to_me))
 }
 
-enum GroupMention<'a> {
+pub(super) enum GroupMention<'a> {
     All(usize),
     User { id: &'a str, len: usize },
 }
 
-fn next_group_mention(text: &str) -> Option<(usize, GroupMention<'_>)> {
+pub(super) fn next_group_mention(text: &str) -> Option<(usize, GroupMention<'_>)> {
     let mut offset = 0;
     while offset < text.len() {
         let slice = &text[offset..];
@@ -456,21 +462,63 @@ fn next_group_mention(text: &str) -> Option<(usize, GroupMention<'_>)> {
                 GroupMention::All("<qqbot-at-everyone".len() + end + 1),
             ));
         }
+        if let Some(rest) = candidate.strip_prefix("<qqbot-at-user")
+            && let Some(end) = rest.find('>')
+            && let Some(id) = extract_tag_id(&rest[..end])
+            && qbridge_qq::MemberOpenId::new(id).is_ok()
+        {
+            return Some((
+                start,
+                GroupMention::User {
+                    id,
+                    len: "<qqbot-at-user".len() + end + 1,
+                },
+            ));
+        }
         if let Some(rest) = candidate.strip_prefix("<@!")
             && let Some(end) = rest.find('>')
         {
             let id = &rest[..end];
-            if !id.is_empty() && !id.contains('<') {
-                return Some((
-                    start,
-                    GroupMention::User {
-                        id,
-                        len: "<@!".len() + end + 1,
-                    },
-                ));
+            if !id.is_empty() && !id.contains('<') && !id.chars().any(char::is_whitespace) {
+                let len = "<@!".len() + end + 1;
+                if id.eq_ignore_ascii_case("all") || id.eq_ignore_ascii_case("everyone") {
+                    return Some((start, GroupMention::All(len)));
+                }
+                return Some((start, GroupMention::User { id, len }));
+            }
+        }
+        if let Some(rest) = candidate.strip_prefix("<@")
+            && !rest.starts_with('!')
+            && let Some(end) = rest.find('>')
+        {
+            let id = &rest[..end];
+            if !id.is_empty() && !id.contains('<') && !id.chars().any(char::is_whitespace) {
+                let len = "<@".len() + end + 1;
+                if id.eq_ignore_ascii_case("all") || id.eq_ignore_ascii_case("everyone") {
+                    return Some((start, GroupMention::All(len)));
+                }
+                if qbridge_qq::MemberOpenId::new(id).is_ok() {
+                    return Some((start, GroupMention::User { id, len }));
+                }
             }
         }
         offset = start + 1;
+    }
+    None
+}
+
+fn extract_tag_id(attrs: &str) -> Option<&str> {
+    for quote in ['"', '\''] {
+        let marker = format!("id={quote}");
+        if let Some(pos) = attrs.find(&marker) {
+            let rest = &attrs[pos + marker.len()..];
+            if let Some(end) = rest.find(quote) {
+                let id = &rest[..end];
+                if !id.is_empty() {
+                    return Some(id);
+                }
+            }
+        }
     }
     None
 }

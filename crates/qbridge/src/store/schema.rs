@@ -4,7 +4,7 @@ use super::Error;
 use rusqlite::{Connection, TransactionBehavior, params};
 use serde_json::Value;
 
-const SCHEMA_VERSION: i64 = 20261126;
+const SCHEMA_VERSION: i64 = 20261202;
 
 fn database(error: impl std::fmt::Display) -> Error {
     Error::Database(error.to_string())
@@ -30,29 +30,34 @@ fn initialize(connection: &mut Connection) -> Result<(), Error> {
         .execute_batch(
             "CREATE TABLE meta (
                 id INTEGER PRIMARY KEY CHECK(id=1),
-                app_id TEXT NOT NULL
+                app_id TEXT NOT NULL,
+                next_entity_id INTEGER NOT NULL DEFAULT 1
              );
              CREATE TABLE entity (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
                 app_id TEXT NOT NULL,
                 kind TEXT NOT NULL CHECK(kind IN ('user','group')),
+                id INTEGER NOT NULL,
                 created_at INTEGER NOT NULL,
-                updated_at INTEGER NOT NULL
+                updated_at INTEGER NOT NULL,
+                PRIMARY KEY(app_id, kind, id)
              );
              CREATE INDEX entity_app_kind ON entity(app_id, kind);
              CREATE TABLE identity (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 app_id TEXT NOT NULL,
-                entity_id INTEGER NOT NULL REFERENCES entity(id) ON DELETE CASCADE,
+                entity_id INTEGER NOT NULL,
                 target_kind TEXT NOT NULL CHECK(target_kind IN ('user','group')),
                 platform TEXT NOT NULL,
                 kind TEXT NOT NULL,
                 external_id TEXT NOT NULL,
+                is_custom INTEGER NOT NULL DEFAULT 0 CHECK(is_custom IN (0, 1)),
                 first_seen INTEGER NOT NULL,
                 last_seen INTEGER NOT NULL,
-                UNIQUE(app_id, platform, kind, external_id, target_kind)
+                UNIQUE(app_id, platform, kind, external_id, target_kind),
+                FOREIGN KEY(app_id, target_kind, entity_id)
+                    REFERENCES entity(app_id, kind, id) ON DELETE CASCADE
              );
-             CREATE INDEX identity_entity ON identity(entity_id);
+             CREATE INDEX identity_entity ON identity(app_id, target_kind, entity_id);
              CREATE INDEX identity_lookup
                 ON identity(app_id, platform, kind, external_id, target_kind);
              CREATE TABLE context_seen (

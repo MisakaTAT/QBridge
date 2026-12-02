@@ -103,6 +103,8 @@ impl Dispatch {
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct Author {
     #[serde(default)]
+    pub id: Option<String>,
+    #[serde(default)]
     pub user_openid: Option<String>,
     #[serde(default)]
     pub member_openid: Option<String>,
@@ -133,6 +135,15 @@ impl Author {
     /// 群聊发送者。
     pub fn member_openid(&self) -> Option<&str> {
         self.member_openid.as_deref()
+    }
+
+    /// 提及列表或作者中的成员 OpenID，按 `member_openid` → `id` → `user_openid` 回退。
+    pub fn mention_openid(&self) -> Option<&str> {
+        self.member_openid
+            .as_deref()
+            .filter(|id| !id.is_empty())
+            .or_else(|| self.id.as_deref().filter(|id| !id.is_empty()))
+            .or_else(|| self.user_openid.as_deref().filter(|id| !id.is_empty()))
     }
 
     /// 发送者昵称，兼容 `username` / `nickname` / `member_nickname`。
@@ -209,6 +220,8 @@ pub struct GroupMessage {
     pub union_group_openid: Option<String>,
     #[serde(default)]
     pub attachments: Vec<Attachment>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mentions: Vec<Author>,
     #[serde(default)]
     pub message_scene: Option<Value>,
     #[serde(default)]

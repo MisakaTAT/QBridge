@@ -3,7 +3,7 @@
 use crate::{
     bridge::{
         CachePolicy, DEFAULT_INBOUND_CACHE_TTL, DEFAULT_PROFILE_CACHE_TTL,
-        DEFAULT_STREAM_SESSION_TTL,
+        DEFAULT_STREAM_SESSION_TTL, IdentityCommandOptions,
     },
     server::{PostTargetConfig, session::Role},
     store::SENT_CACHE_TTL,
@@ -141,6 +141,10 @@ pub struct IdentityConfig {
     pub salt: String,
     #[serde(default = "default_identity_bits")]
     pub bits: u8,
+    #[serde(default = "default_mapping_file")]
+    pub mapping_file: PathBuf,
+    #[serde(default)]
+    pub commands: IdentityCommandsConfig,
 }
 
 impl Default for IdentityConfig {
@@ -149,6 +153,35 @@ impl Default for IdentityConfig {
             mode: IdentityMode::Hash,
             salt: default_identity_salt(),
             bits: default_identity_bits(),
+            mapping_file: default_mapping_file(),
+            commands: IdentityCommandsConfig::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IdentityCommandsConfig {
+    #[serde(default)]
+    pub get_openid: bool,
+    #[serde(default = "default_get_openid_command")]
+    pub get_openid_command: String,
+    #[serde(default)]
+    pub register_mapping: bool,
+    #[serde(default = "default_register_mapping_command")]
+    pub register_mapping_command: String,
+    #[serde(default)]
+    pub admin_openids: Vec<String>,
+}
+
+impl Default for IdentityCommandsConfig {
+    fn default() -> Self {
+        Self {
+            get_openid: false,
+            get_openid_command: default_get_openid_command(),
+            register_mapping: false,
+            register_mapping_command: default_register_mapping_command(),
+            admin_openids: Vec::new(),
         }
     }
 }
@@ -167,6 +200,18 @@ fn default_identity_salt() -> String {
 
 fn default_identity_bits() -> u8 {
     52
+}
+
+fn default_mapping_file() -> PathBuf {
+    PathBuf::from("data/mappings.toml")
+}
+
+fn default_get_openid_command() -> String {
+    "/getopenid".into()
+}
+
+fn default_register_mapping_command() -> String {
+    "/registermapping".into()
 }
 
 #[derive(Debug, Deserialize)]
@@ -385,6 +430,8 @@ pub struct ResolvedConfig {
     pub qq: ResolvedQq,
     pub storage_path: PathBuf,
     pub identity: crate::store::IdentityOptions,
+    pub mapping_file: PathBuf,
+    pub identity_commands: IdentityCommandOptions,
     pub self_id: i64,
     pub access_token: Option<String>,
     pub message_format: MessageFormat,
@@ -467,6 +514,16 @@ fn forward_ws_bind(
     })
 }
 
+fn validate_command_name(field: &str, value: &str) -> Result<String, Error> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_whitespace) {
+        return Err(Error::Invalid(format!(
+            "{field} must be a non-empty command without whitespace"
+        )));
+    }
+    Ok(trimmed.to_owned())
+}
+
 impl Config {
     pub fn load(path: &Path) -> Result<Self, Error> {
         let text = std::fs::read_to_string(path)?;
@@ -516,6 +573,32 @@ impl Config {
         }
         if self.identity.salt.is_empty() {
             return Err(Error::Invalid("identity.salt is empty".into()));
+        }
+        if self.identity.mapping_file.as_os_str().is_empty() {
+            return Err(Error::Invalid("identity.mapping_file is empty".into()));
+        }
+        let get_openid_command = validate_command_name(
+            "identity.commands.get_openid_command",
+            &self.identity.commands.get_openid_command,
+        )?;
+        let register_mapping_command = validate_command_name(
+            "identity.commands.register_mapping_command",
+            &self.identity.commands.register_mapping_command,
+        )?;
+        if get_openid_command == register_mapping_command {
+            return Err(Error::Invalid(
+                "identity.commands.get_openid_command and register_mapping_command must differ"
+                    .into(),
+            ));
+        }
+        let mut admin_openids = Vec::with_capacity(self.identity.commands.admin_openids.len());
+        for openid in &self.identity.commands.admin_openids {
+            if qbridge_qq::UserOpenId::new(openid).is_err() {
+                return Err(Error::Invalid(
+                    "identity.commands.admin_openids contains an invalid openid".into(),
+                ));
+            }
+            admin_openids.push(openid.clone());
         }
         let access_token = self
             .access_token
@@ -630,6 +713,14 @@ impl Config {
                 },
                 salt: self.identity.salt.clone(),
                 bits: self.identity.bits,
+            },
+            mapping_file: self.identity.mapping_file.clone(),
+            identity_commands: IdentityCommandOptions {
+                get_openid: self.identity.commands.get_openid,
+                get_openid_command,
+                register_mapping: self.identity.commands.register_mapping,
+                register_mapping_command,
+                admin_openids,
             },
             self_id: self.self_id,
             access_token,
