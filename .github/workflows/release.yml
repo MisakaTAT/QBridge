@@ -146,3 +146,72 @@ jobs:
         with:
           files: dist/*
           generate_release_notes: true
+
+  docker:
+    name: publish docker image
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: checkout
+        uses: actions/checkout@v4
+
+      - name: version from tag
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          echo "QBRIDGE_VERSION=${version}" >> "$GITHUB_ENV"
+
+      - name: download linux musl artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: qbridge-*-unknown-linux-musl
+          path: artifacts
+          merge-multiple: true
+
+      - name: prepare docker context
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p docker-context/amd64 docker-context/arm64
+          tar -xzf "artifacts/qbridge-${GITHUB_REF_NAME}-x86_64-unknown-linux-musl.tar.gz" -C docker-context/amd64 qbridge
+          tar -xzf "artifacts/qbridge-${GITHUB_REF_NAME}-aarch64-unknown-linux-musl.tar.gz" -C docker-context/arm64 qbridge
+          cp qbridge.example.toml docker-context/qbridge.example.toml
+          chmod +x docker-context/amd64/qbridge docker-context/arm64/qbridge
+          docker-context/amd64/qbridge --version
+
+      - name: set up qemu
+        uses: docker/setup-qemu-action@v3
+
+      - name: set up docker buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: login to docker hub
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: extract metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: misakatat/qbridge
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=semver,pattern={{major}}
+            type=raw,value=latest
+
+      - name: build and push
+        uses: docker/build-push-action@v6
+        with:
+          context: docker-context
+          file: .github/docker/Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          build-args: |
+            QBRIDGE_VERSION=${{ env.QBRIDGE_VERSION }}

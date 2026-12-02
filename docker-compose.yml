@@ -1,0 +1,39 @@
+services:
+  qbridge:
+    image: misakatat/qbridge:latest
+    container_name: qbridge
+    restart: unless-stopped
+    init: true
+
+    environment:
+      TZ: Asia/Shanghai
+      RUST_LOG: info
+      # 可选：指定 Web 管理面板初始密码；未设置时随机生成并打印在 `docker logs qbridge` 中
+      # QBRIDGE_WEB_TOKEN: change-me
+      # 可选：在 Web 面板中选择「改用环境变量」引用下列密钥，避免明文写入配置文件
+      # QBRIDGE_QQ_SECRET: your-qq-secret
+      # QBRIDGE_TOKEN: your-ob11-token
+
+    # env_file:
+    #   - .env
+
+    ports:
+      # Web 管理面板（首次启动后访问 http://<主机>:5780 完成初始化）
+      - "5780:5780"
+      # OneBot HTTP API / 正向 WebSocket（在面板开启时请将 bind 设为 0.0.0.0:5700）
+      - "5700:5700"
+      # 使用 QQ Webhook 模式时取消注释（并将 webhook bind 设为 0.0.0.0:8080）
+      # - "8080:8080"
+
+    volumes:
+      # 统一持久化配置文件（qbridge.toml）、SQLite 数据库与映射文件（mappings.toml）
+      - ./data:/app/data
+
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

@@ -238,14 +238,58 @@ flowchart LR
 
 ## 快速开始
 
+### 直接启动（Web 初始化）
+
+不准备 `qbridge.toml`，直接运行：
+
 ```sh
 cargo build --release --locked
-cp qbridge.example.toml qbridge.toml
+target/release/qbridge
 ```
 
-参照 `qbridge.example.toml` 填写 `qbridge.toml`，检查通过后再启动：
+找不到配置文件时，QBridge 会启动初始化面板（默认监听 `127.0.0.1:5780`），并在终端打印随机初始密码。打开浏览器后：
+
+1. 使用初始密码登录，先修改密码。
+2. 填写 QQ 官方机器人的 `AppID` 与 `AppSecret`，保存后写入 `qbridge.toml` 并启动服务。
+3. 四种 OneBot 接入方式默认关闭，需要时在主页面的「OneBot 接入」中开启。
+
+远程访问初始化面板时指定监听地址：
 
 ```sh
+QBRIDGE_WEB_BIND=0.0.0.0:5780 target/release/qbridge
+```
+
+### 通过环境变量提供密钥
+
+不想把明文密钥写进 `qbridge.toml` 时，可以在启动前设置环境变量：
+
+```sh
+export QBRIDGE_QQ_SECRET="your-qq-secret"
+export QBRIDGE_TOKEN="your-ob11-token"
+export QBRIDGE_WEB_BIND="0.0.0.0:5780"
+export QBRIDGE_WEB_TOKEN="your-init-password"
+
+target/release/qbridge
+```
+
+在初始化页或主页面把密钥切到「环境变量」模式时，会自动填入对应的默认变量名（`QBRIDGE_QQ_SECRET`、`QBRIDGE_TOKEN`），配置文件中只记录 `{ env = "..." }`。
+
+| 环境变量 | 说明 | 默认值 |
+| --- | --- | --- |
+| `QBRIDGE_WEB_ENABLED` | 配置中省略 `[web]` 段时是否启用面板（`true`/`false`） | `false`（Docker 镜像为 `true`；无配置文件时总是启用） |
+| `QBRIDGE_WEB_BIND` | Web 面板监听地址 | `127.0.0.1:5780`（Docker 镜像为 `0.0.0.0:5780`） |
+| `QBRIDGE_WEB_TOKEN` | 未配置 `[web].token` 时的面板密码或初始密码 | 未设置时随机生成并打印到标准输出 |
+| `QBRIDGE_QQ_SECRET` | `qbridge.example.toml` 和面板默认引用的 QQ `AppSecret` | 无 |
+| `QBRIDGE_TOKEN` | `qbridge.example.toml` 和面板默认引用的 OB11 `access_token` | 无 |
+| `QBRIDGE_POST_SECRET` | `qbridge.example.toml` 默认引用的 HTTP POST 签名密钥 | 无 |
+| `RUST_LOG` | 日志级别 | `info` |
+
+### 手动编写配置文件
+
+参照 `qbridge.example.toml` 编写 `qbridge.toml`（其中四种 OB11 传输默认注释），检查通过后启动：
+
+```sh
+cp qbridge.example.toml qbridge.toml
 target/release/qbridge --check
 target/release/qbridge
 ```
@@ -256,7 +300,7 @@ target/release/qbridge
 
 | 用途 | 命令 | 说明 |
 | --- | --- | --- |
-| 启动 | `qbridge` | 读取当前目录的 `qbridge.toml` 并启动服务 |
+| 启动 | `qbridge` | 读取当前目录的 `qbridge.toml`；文件不存在时进入 Web 初始化 |
 | 指定配置启动 | `qbridge --config ./bot.toml` | 使用指定的配置文件 |
 | 检查配置 | `qbridge --check` | 校验配置和所需的环境变量，不连接 QQ，也不启动服务 |
 | 检查指定配置 | `qbridge --check --config ./bot.toml` | 只校验指定的配置文件及其所需的环境变量 |
@@ -264,6 +308,44 @@ target/release/qbridge
 | 查看帮助 | `qbridge --help` 或 `qbridge -h` | 显示命令用法，不读取配置 |
 
 发布包的版本来自 Git tag，例如 `v0.1.0-beta.2` 显示为 `qbridge 0.1.0-beta.2`；本地构建默认显示 `qbridge 0.0.0-dev`。
+
+### Docker 部署
+
+Docker Hub 镜像为 [`misakatat/qbridge`](https://hub.docker.com/r/misakatat/qbridge)（支持 `linux/amd64` 与 `linux/arm64`），默认使用 `--config /app/data/qbridge.toml` 并开启 Web 面板（`0.0.0.0:5780`）。
+
+直接拉取镜像启动（无需准备配置文件）：
+
+```sh
+docker run -d --name qbridge --restart unless-stopped \
+  -p 5780:5780 -p 5700:5700 \
+  -v "$(pwd)/data:/app/data" \
+  misakatat/qbridge:latest
+
+docker logs qbridge
+```
+
+从日志查看随机初始密码，浏览器打开 `http://<主机>:5780` 完成密码修改和 QQ 机器人配置。
+
+通过环境变量传入初始密码与密钥：
+
+```sh
+docker run -d --name qbridge --restart unless-stopped \
+  -p 5780:5780 -p 5700:5700 \
+  -e QBRIDGE_WEB_TOKEN="your-init-password" \
+  -e QBRIDGE_QQ_SECRET="your-qq-secret" \
+  -e QBRIDGE_TOKEN="your-ob11-token" \
+  -v "$(pwd)/data:/app/data" \
+  misakatat/qbridge:latest
+```
+
+使用 Docker Compose 时可直接参考仓库中的 [docker-compose.yml](docker-compose.yml)（默认拉取 `misakatat/qbridge:latest`）：
+
+```sh
+docker compose up -d
+docker logs qbridge
+```
+
+`/app/data` 保存 `qbridge.toml`、`qbridge.sqlite` 和 `mappings.toml`。容器内启用 HTTP、正向 WS 或 Webhook 监听时，把对应 `bind` 设为 `0.0.0.0:<端口>`。如需本地从源码构建镜像，可执行 `docker build -t qbridge .`。
 
 ## 下游接口
 
@@ -283,7 +365,7 @@ Authorization: Bearer <token>
 
 HTTP API 的动作参数支持 JSON、query 和表单；HTTP POST 上报事件使用 JSON。
 
-至少配置一种下游传输。仅启用反向 WebSocket 或 HTTP POST 时，可同时省略 `[http]` 与 `[forward_ws]`。HTTP POST 单独启用时，动作通过响应体的快速操作触发。
+四种下游传输默认全部禁用，可按需在配置文件或 Web 面板中启用。仅启用反向 WebSocket 或 HTTP POST 时，可同时省略 `[http]` 与 `[forward_ws]`。HTTP POST 单独启用时，动作通过响应体的快速操作触发。
 
 ## 行为说明
 
