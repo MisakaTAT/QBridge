@@ -1,5 +1,3 @@
-# syntax=docker/dockerfile:1
-
 FROM rust:1-alpine AS builder
 
 ARG QBRIDGE_VERSION=0.0.0-dev
@@ -7,11 +5,7 @@ ENV QBRIDGE_VERSION=${QBRIDGE_VERSION}
 
 WORKDIR /build
 
-RUN apk add --no-cache build-base pkgconf ca-certificates tzdata \
-    && mkdir -p /rootfs/app/data /rootfs/tmp /rootfs/etc/ssl/certs /rootfs/usr/share \
-    && chmod 1777 /rootfs/tmp \
-    && cp /etc/ssl/certs/ca-certificates.crt /rootfs/etc/ssl/certs/ca-certificates.crt \
-    && cp -r /usr/share/zoneinfo /rootfs/usr/share/zoneinfo
+RUN apk add --no-cache build-base pkgconf
 
 COPY Cargo.toml Cargo.lock qbridge.example.toml ./
 COPY crates/ crates/
@@ -19,10 +13,11 @@ COPY crates/ crates/
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/usr/local/cargo/git \
     --mount=type=cache,target=/build/target \
-    RUSTFLAGS="-C target-feature=+crt-static" \
-    cargo build --release --locked -p qbridge \
-    && strip --strip-all target/release/qbridge \
-    && cp target/release/qbridge /usr/local/bin/qbridge
+    TARGET="$(rustc -vV | awk '/^host:/{print $2}')" \
+    && RUSTFLAGS="-C target-feature=+crt-static" \
+       cargo build --release --locked --target "${TARGET}" -p qbridge \
+    && strip --strip-all "target/${TARGET}/release/qbridge" \
+    && cp "target/${TARGET}/release/qbridge" /usr/local/bin/qbridge
 
 FROM scratch AS runtime
 
@@ -34,12 +29,10 @@ LABEL org.opencontainers.image.title="QBridge" \
       org.opencontainers.image.licenses="AGPL-3.0-only" \
       org.opencontainers.image.version="${QBRIDGE_VERSION}"
 
-ENV TZ=Asia/Shanghai \
-    RUST_LOG=info \
+ENV RUST_LOG=info \
     QBRIDGE_WEB_ENABLED=true \
     QBRIDGE_WEB_BIND=0.0.0.0:5780
 
-COPY --from=builder /rootfs/ /
 COPY --from=builder --chmod=0755 /usr/local/bin/qbridge /usr/local/bin/qbridge
 COPY --from=builder /build/qbridge.example.toml /app/qbridge.example.toml
 
