@@ -87,17 +87,19 @@ fn parses_notice_events() {
         ("C2C_MSG_REJECT", |d| matches!(d, Dispatch::C2cMsgReject(_))),
     ];
     for (t, recognizes) in cases {
-        let data = if t.starts_with("GROUP") {
-            json!({"group_openid": "G1", "op_member_openid": "M1", "timestamp": "2026-01-01T00:00:00Z"})
-        } else {
-            json!({"openid": "U1", "timestamp": "2026-01-01T00:00:00Z"})
-        };
-        let event = envelope(t, data);
-        assert!(
-            recognizes(&event.dispatch),
-            "failed to parse {t}: {:?}",
-            event.dispatch
-        );
+        for ts in [json!("2026-01-01T00:00:00Z"), json!(1_796_194_008)] {
+            let data = if t.starts_with("GROUP") {
+                json!({"group_openid": "G1", "op_member_openid": "M1", "timestamp": ts})
+            } else {
+                json!({"openid": "U1", "timestamp": ts})
+            };
+            let event = envelope(t, data);
+            assert!(
+                recognizes(&event.dispatch),
+                "failed to parse {t} with timestamp {ts}: {:?}",
+                event.dispatch
+            );
+        }
     }
 }
 

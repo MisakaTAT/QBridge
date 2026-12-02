@@ -629,6 +629,27 @@ async fn group_messages_map_angle_bracket_and_qqbot_at_user_mentions() {
     );
 }
 
+#[tokio::test]
+async fn translates_group_add_robot_with_integer_unix_timestamp() {
+    let service = service().await;
+    let store = memory_store();
+    let bridge = service.bridge(store.clone());
+    let envelope = Envelope::from_json(&json!({
+        "t": "GROUP_ADD_ROBOT",
+        "d": {
+            "group_openid": "GROUP_REAL",
+            "op_member_openid": "OP_REAL",
+            "timestamp": 1_796_194_008
+        }
+    }))
+    .unwrap();
+    let value = event_value(&bridge.translate(envelope).await.unwrap());
+    assert_eq!(value["post_type"], "notice");
+    assert_eq!(value["notice_type"], "group_increase");
+    assert_eq!(value["time"], 1_796_194_008);
+    assert_eq!(value["qq"]["event_type"], "GROUP_ADD_ROBOT");
+}
+
 trait SceneGroup {
     fn scene_group_id(&self) -> i64;
 }

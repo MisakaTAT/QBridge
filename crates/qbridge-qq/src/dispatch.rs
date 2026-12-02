@@ -189,12 +189,67 @@ pub struct Attachment {
     pub extra: Map<String, Value>,
 }
 
+fn deserialize_timestamp<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(deserialize_opt_timestamp(deserializer)?.unwrap_or_default())
+}
+
+fn deserialize_opt_timestamp<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct TimestampVisitor;
+
+    impl<'de> serde::de::Visitor<'de> for TimestampVisitor {
+        type Value = Option<String>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a timestamp string or integer")
+        }
+
+        fn visit_none<E>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_unit<E>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_some<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+        where
+            D: serde::Deserializer<'de>,
+        {
+            deserializer.deserialize_any(self)
+        }
+
+        fn visit_str<E>(self, value: &str) -> Result<Self::Value, E> {
+            Ok(Some(value.to_owned()))
+        }
+
+        fn visit_string<E>(self, value: String) -> Result<Self::Value, E> {
+            Ok(Some(value))
+        }
+
+        fn visit_i64<E>(self, value: i64) -> Result<Self::Value, E> {
+            Ok(Some(value.to_string()))
+        }
+
+        fn visit_u64<E>(self, value: u64) -> Result<Self::Value, E> {
+            Ok(Some(value.to_string()))
+        }
+    }
+
+    deserializer.deserialize_option(TimestampVisitor)
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct C2cMessage {
     pub id: String,
     #[serde(default)]
     pub content: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_timestamp")]
     pub timestamp: String,
     pub author: Author,
     #[serde(default)]
@@ -212,7 +267,7 @@ pub struct GroupMessage {
     pub id: String,
     #[serde(default)]
     pub content: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_timestamp")]
     pub timestamp: String,
     pub author: Author,
     pub group_openid: String,
@@ -233,7 +288,7 @@ pub struct GroupMessage {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct UserEvent {
     pub openid: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_opt_timestamp")]
     pub timestamp: Option<String>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
@@ -246,7 +301,7 @@ pub struct GroupRobotEvent {
     pub union_group_openid: Option<String>,
     #[serde(default)]
     pub op_member_openid: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_opt_timestamp")]
     pub timestamp: Option<String>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
@@ -269,7 +324,7 @@ pub struct Interaction {
     pub button_data: Option<String>,
     #[serde(default)]
     pub button_id: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_opt_timestamp")]
     pub timestamp: Option<String>,
     #[serde(default)]
     pub data: Option<Value>,

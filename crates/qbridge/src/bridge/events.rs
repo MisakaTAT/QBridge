@@ -649,8 +649,22 @@ fn scene_reference(scene: &Option<Value>) -> Option<String> {
         .map(str::to_owned)
 }
 
+fn normalize_unix_timestamp(value: i64) -> i64 {
+    if value >= 100_000_000_000 {
+        value / 1000
+    } else {
+        value
+    }
+}
+
 pub(super) fn parse_time(timestamp: Option<&str>) -> Result<i64, &'static str> {
-    let timestamp = timestamp.ok_or("QQ event omitted its timestamp")?;
+    let timestamp = timestamp
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or("QQ event omitted its timestamp")?;
+    if let Ok(seconds) = timestamp.parse::<i64>() {
+        return Ok(normalize_unix_timestamp(seconds));
+    }
     DateTime::parse_from_rfc3339(timestamp)
         .map(|time| time.timestamp())
         .map_err(|_| "QQ event timestamp is invalid")
@@ -659,7 +673,10 @@ pub(super) fn parse_time(timestamp: Option<&str>) -> Result<i64, &'static str> {
 pub(super) fn parse_time_value(timestamp: Option<&Value>) -> Result<i64, &'static str> {
     match timestamp {
         Some(Value::String(text)) => parse_time(Some(text)),
-        Some(Value::Number(number)) => number.as_i64().ok_or("QQ event timestamp is invalid"),
+        Some(Value::Number(number)) => number
+            .as_i64()
+            .map(normalize_unix_timestamp)
+            .ok_or("QQ event timestamp is invalid"),
         Some(_) => Err("QQ event timestamp is invalid"),
         None => Err("QQ event omitted its timestamp"),
     }
