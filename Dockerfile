@@ -1,18 +1,17 @@
 # syntax=docker/dockerfile:1
 
-# ---- 编译阶段（用于本地从源码构建：docker build -t qbridge .）----
-FROM rust:1-bookworm AS builder
+FROM rust:1-alpine AS builder
 
 ARG QBRIDGE_VERSION=0.0.0-dev
 ENV QBRIDGE_VERSION=${QBRIDGE_VERSION}
 
 WORKDIR /build
 
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends \
-        build-essential \
-        pkg-config \
-    && rm -rf /var/lib/apt/lists/*
+RUN apk add --no-cache build-base pkgconf ca-certificates tzdata \
+    && mkdir -p /rootfs/app/data /rootfs/tmp /rootfs/etc/ssl/certs /rootfs/usr/share \
+    && chmod 1777 /rootfs/tmp \
+    && cp /etc/ssl/certs/ca-certificates.crt /rootfs/etc/ssl/certs/ca-certificates.crt \
+    && cp -r /usr/share/zoneinfo /rootfs/usr/share/zoneinfo
 
 COPY Cargo.toml Cargo.lock qbridge.example.toml ./
 COPY crates/ crates/
@@ -20,12 +19,12 @@ COPY crates/ crates/
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/usr/local/cargo/git \
     --mount=type=cache,target=/build/target \
+    RUSTFLAGS="-C target-feature=+crt-static" \
     cargo build --release --locked -p qbridge \
     && strip --strip-all target/release/qbridge \
     && cp target/release/qbridge /usr/local/bin/qbridge
 
-# ---- 运行阶段 ----
-FROM debian:bookworm-slim AS runtime
+FROM scratch AS runtime
 
 ARG QBRIDGE_VERSION=0.0.0-dev
 
@@ -40,17 +39,11 @@ ENV TZ=Asia/Shanghai \
     QBRIDGE_WEB_ENABLED=true \
     QBRIDGE_WEB_BIND=0.0.0.0:5780
 
-WORKDIR /app
-
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends \
-        ca-certificates \
-        tzdata \
-    && rm -rf /var/lib/apt/lists/* \
-    && mkdir -p /app/data
-
-COPY --from=builder /usr/local/bin/qbridge /usr/local/bin/qbridge
+COPY --from=builder /rootfs/ /
+COPY --from=builder --chmod=0755 /usr/local/bin/qbridge /usr/local/bin/qbridge
 COPY --from=builder /build/qbridge.example.toml /app/qbridge.example.toml
+
+WORKDIR /app
 
 EXPOSE 5700 5780 8080
 
