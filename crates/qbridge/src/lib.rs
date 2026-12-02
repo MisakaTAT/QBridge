@@ -10,6 +10,7 @@ pub mod config;
 pub mod error;
 pub mod server;
 pub mod store;
+pub mod web;
 
 pub use error::{ActionError, NotFoundKind, ReplyContextKind, UnsupportedKind};
 

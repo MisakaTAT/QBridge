@@ -1,0 +1,1476 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>QBridge</title>
+  <script src="/assets/tailwindcss.min.js"></script>
+  <style>
+    [hidden] { display: none !important; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+    }
+  </style>
+</head>
+<body class="bg-stone-50 text-stone-900 antialiased text-sm leading-relaxed">
+
+  <!-- 登录页 -->
+  <div id="view-login" class="min-h-screen flex items-center justify-center px-4 py-12" hidden>
+    <div class="w-full max-w-sm">
+      <div class="mb-8">
+        <div class="text-base font-semibold tracking-tight text-stone-900">QBridge</div>
+        <h1 class="mt-6 text-2xl font-semibold tracking-tight text-stone-900">登录管理面板</h1>
+        <p id="login-lead" class="mt-1 text-stone-500">输入管理密码以继续。</p>
+      </div>
+
+      <form id="login-form" class="space-y-4">
+        <div>
+          <label for="login-password" class="block text-sm font-medium text-stone-700 mb-1.5">密码</label>
+          <input id="login-password" type="password" autocomplete="current-password" required
+            class="w-full h-10 px-3 rounded-lg border border-stone-300 bg-white text-stone-900 focus:outline-none focus:ring-2 focus:ring-stone-900/15 focus:border-stone-500" />
+        </div>
+        <p id="login-error" class="text-xs text-red-600" hidden></p>
+        <button type="submit"
+          class="w-full h-10 rounded-lg bg-stone-900 text-white font-medium hover:bg-stone-800 transition-colors cursor-pointer">
+          登录
+        </button>
+      </form>
+
+      <p class="mt-8 pt-5 border-t border-stone-200 text-xs text-stone-500 leading-5">
+        首次启动未检测到配置文件时，终端或容器日志会输出随机初始密码，登录后按提示完成初始化配置。
+      </p>
+    </div>
+  </div>
+
+  <!-- 初次初始化向导（1. 强制改密码 -> 2. 配置 QQ 官方参数） -->
+  <div id="view-init" class="min-h-screen flex items-center justify-center px-4 py-12" hidden>
+    <div class="w-full max-w-md">
+      <div class="flex items-center justify-between mb-8">
+        <span class="text-base font-semibold tracking-tight text-stone-900">QBridge 初始化</span>
+        <button type="button" id="init-logout" class="text-xs text-stone-500 hover:text-stone-900 cursor-pointer">退出登录</button>
+      </div>
+
+      <!-- 步骤条 -->
+      <ol class="flex items-center gap-3 mb-8 text-xs">
+        <li id="step-ind-1" class="flex items-center gap-2 font-medium text-stone-900">
+          <span class="w-5 h-5 rounded-full flex items-center justify-center bg-stone-900 text-white text-[11px]">1</span>
+          <span>修改初始密码</span>
+        </li>
+        <li class="flex-1 h-px bg-stone-200"></li>
+        <li id="step-ind-2" class="flex items-center gap-2 text-stone-400">
+          <span class="w-5 h-5 rounded-full flex items-center justify-center border border-stone-300 text-[11px]">2</span>
+          <span>QQ 官方配置</span>
+        </li>
+      </ol>
+
+      <!-- Step 1: 强制修改初始密码 -->
+      <div id="init-step-1" class="bg-white border border-stone-200 rounded-xl p-6" hidden>
+        <h1 class="text-lg font-semibold text-stone-900">设置新的管理密码</h1>
+        <p class="mt-1 text-xs text-stone-500">当前使用的是随机初始密码，请先设置一个至少 6 位的新密码再继续。</p>
+
+        <form id="init-pwd-form" class="mt-6 space-y-4">
+          <div>
+            <label for="init-new-pwd" class="block text-sm font-medium text-stone-700 mb-1.5">新密码</label>
+            <input id="init-new-pwd" type="password" minlength="6" autocomplete="new-password" required
+              placeholder="至少 6 位字符"
+              class="w-full h-10 px-3 rounded-lg border border-stone-300 bg-white focus:outline-none focus:ring-2 focus:ring-stone-900/15 focus:border-stone-500" />
+          </div>
+          <div>
+            <label for="init-confirm-pwd" class="block text-sm font-medium text-stone-700 mb-1.5">确认新密码</label>
+            <input id="init-confirm-pwd" type="password" minlength="6" autocomplete="new-password" required
+              placeholder="再次输入新密码"
+              class="w-full h-10 px-3 rounded-lg border border-stone-300 bg-white focus:outline-none focus:ring-2 focus:ring-stone-900/15 focus:border-stone-500" />
+          </div>
+          <p id="init-pwd-error" class="text-xs text-red-600" hidden></p>
+          <button id="init-pwd-submit" type="submit"
+            class="w-full h-10 rounded-lg bg-stone-900 text-white font-medium hover:bg-stone-800 disabled:opacity-50 transition-colors cursor-pointer">
+            确认并下一步
+          </button>
+        </form>
+      </div>
+
+      <!-- Step 2: QQ 官方机器人参数 -->
+      <div id="init-step-2" class="bg-white border border-stone-200 rounded-xl p-6" hidden>
+        <h1 class="text-lg font-semibold text-stone-900">配置 QQ 官方机器人</h1>
+        <p class="mt-1 text-xs text-stone-500">在 QQ 开放平台「开发管理」中获取 AppID 与 AppSecret。</p>
+
+        <form id="init-qq-form" class="mt-6 space-y-4">
+          <div>
+            <label for="init-appid" class="block text-sm font-medium text-stone-700 mb-1.5">AppID</label>
+            <input id="init-appid" type="text" inputmode="numeric" autocomplete="off" required
+              placeholder="例如 102030405"
+              class="w-full h-10 px-3 rounded-lg border border-stone-300 bg-white font-mono focus:outline-none focus:ring-2 focus:ring-stone-900/15 focus:border-stone-500" />
+          </div>
+
+          <div>
+            <div class="flex items-center justify-between mb-1.5">
+              <label for="init-secret-val" class="text-sm font-medium text-stone-700">AppSecret</label>
+              <button type="button" id="init-secret-mode-btn" class="text-xs text-stone-500 hover:text-stone-900 underline cursor-pointer">
+                改用环境变量
+              </button>
+            </div>
+            <input id="init-secret-val" type="password" autocomplete="new-password" required
+              placeholder="输入机器人 AppSecret"
+              class="w-full h-10 px-3 rounded-lg border border-stone-300 bg-white focus:outline-none focus:ring-2 focus:ring-stone-900/15 focus:border-stone-500" />
+            <input id="init-secret-env" type="text" autocomplete="off" hidden value="QBRIDGE_QQ_SECRET"
+              placeholder="QBRIDGE_QQ_SECRET"
+              class="w-full h-10 px-3 rounded-lg border border-stone-300 bg-white font-mono focus:outline-none focus:ring-2 focus:ring-stone-900/15 focus:border-stone-500" />
+          </div>
+
+          <div>
+            <label for="init-source" class="block text-sm font-medium text-stone-700 mb-1.5">事件接收方式</label>
+            <select id="init-source"
+              class="w-full h-10 px-3 rounded-lg border border-stone-300 bg-white focus:outline-none focus:ring-2 focus:ring-stone-900/15 focus:border-stone-500">
+              <option value="gateway">Gateway（WebSocket 主动连接，推荐）</option>
+              <option value="webhook">Webhook（HTTP 回调，需公网反向代理）</option>
+            </select>
+          </div>
+
+          <div id="init-gateway-box">
+            <span class="block text-sm font-medium text-stone-700 mb-2">订阅事件</span>
+            <div class="space-y-2 text-sm text-stone-700">
+              <label class="flex items-center gap-2 cursor-pointer">
+                <input type="checkbox" data-init-intent="group_and_c2c" checked class="w-4 h-4 accent-stone-900" />
+                <span>群聊与单聊消息</span>
+                <span class="text-xs text-stone-400 font-mono">group_and_c2c</span>
+              </label>
+              <label class="flex items-center gap-2 cursor-pointer">
+                <input type="checkbox" data-init-intent="group_member" checked class="w-4 h-4 accent-stone-900" />
+                <span>群成员变动</span>
+                <span class="text-xs text-stone-400 font-mono">group_member</span>
+              </label>
+              <label class="flex items-center gap-2 cursor-pointer">
+                <input type="checkbox" data-init-intent="interaction" checked class="w-4 h-4 accent-stone-900" />
+                <span>互动按钮回调</span>
+                <span class="text-xs text-stone-400 font-mono">interaction</span>
+              </label>
+            </div>
+          </div>
+
+          <div id="init-webhook-box" class="grid grid-cols-2 gap-3" hidden>
+            <div>
+              <label for="init-wh-bind" class="block text-sm font-medium text-stone-700 mb-1.5">监听地址</label>
+              <input id="init-wh-bind" type="text" value="127.0.0.1:8080"
+                class="w-full h-10 px-3 rounded-lg border border-stone-300 bg-white font-mono focus:outline-none focus:ring-2 focus:ring-stone-900/15 focus:border-stone-500" />
+            </div>
+            <div>
+              <label for="init-wh-path" class="block text-sm font-medium text-stone-700 mb-1.5">回调路径</label>
+              <input id="init-wh-path" type="text" value="/qq/webhook"
+                class="w-full h-10 px-3 rounded-lg border border-stone-300 bg-white font-mono focus:outline-none focus:ring-2 focus:ring-stone-900/15 focus:border-stone-500" />
+            </div>
+          </div>
+
+          <p id="init-qq-error" class="text-xs text-red-600" hidden></p>
+
+          <button id="init-qq-submit" type="submit"
+            class="w-full h-10 rounded-lg bg-stone-900 text-white font-medium hover:bg-stone-800 disabled:opacity-50 transition-colors cursor-pointer">
+            保存并启动
+          </button>
+        </form>
+      </div>
+    </div>
+  </div>
+
+  <!-- 主页面 -->
+  <div id="view-app" class="min-h-screen flex flex-col md:flex-row" hidden>
+    <!-- 侧边栏 -->
+    <aside class="w-full md:w-56 md:shrink-0 md:sticky md:top-0 md:h-screen bg-white border-b md:border-b-0 md:border-r border-stone-200 flex flex-col">
+      <div class="px-5 py-4 md:py-5 flex items-center justify-between md:block">
+        <div class="flex items-center gap-2">
+          <span class="text-base font-semibold tracking-tight text-stone-900">QBridge</span>
+          <span id="side-version" class="text-xs text-stone-400 font-mono"></span>
+        </div>
+        <div id="side-status" class="mt-0 md:mt-2 flex items-center gap-1.5 text-xs text-stone-500">
+          <span id="side-dot" class="w-2 h-2 rounded-full bg-stone-300"></span>
+          <span id="side-status-text">加载中</span>
+        </div>
+      </div>
+
+      <nav id="nav" class="px-3 pb-3 md:pb-0 flex md:flex-col gap-1 overflow-x-auto">
+        <a href="#overview" class="nav-link px-3 py-2 rounded-lg text-stone-600 hover:text-stone-900 hover:bg-stone-100 whitespace-nowrap">概览</a>
+        <a href="#qq" class="nav-link px-3 py-2 rounded-lg text-stone-600 hover:text-stone-900 hover:bg-stone-100 whitespace-nowrap">QQ 官方</a>
+        <a href="#onebot" class="nav-link px-3 py-2 rounded-lg text-stone-600 hover:text-stone-900 hover:bg-stone-100 whitespace-nowrap">OneBot 接入</a>
+        <a href="#mappings" class="nav-link px-3 py-2 rounded-lg text-stone-600 hover:text-stone-900 hover:bg-stone-100 whitespace-nowrap">ID 映射</a>
+        <a href="#system" class="nav-link px-3 py-2 rounded-lg text-stone-600 hover:text-stone-900 hover:bg-stone-100 whitespace-nowrap">面板与高级</a>
+      </nav>
+
+      <div class="hidden md:block mt-auto px-5 py-4 border-t border-stone-100">
+        <button id="btn-logout" type="button" class="text-xs text-stone-500 hover:text-stone-900 cursor-pointer">退出登录</button>
+      </div>
+    </aside>
+
+    <!-- 内容区 -->
+    <main class="flex-1 min-w-0 px-5 py-8 md:px-12 md:py-10 pb-28 max-w-3xl">
+
+      <!-- 概览 -->
+      <section data-page="overview">
+        <div class="flex items-center justify-between mb-6">
+          <div>
+            <h2 class="text-xl font-semibold text-stone-900">概览</h2>
+            <p class="mt-0.5 text-xs text-stone-500">当前桥接服务运行状态。</p>
+          </div>
+          <div class="flex items-center gap-2">
+            <button id="btn-refresh" type="button"
+              class="h-9 px-3.5 rounded-lg border border-stone-300 bg-white text-stone-700 text-xs font-medium hover:bg-stone-50 cursor-pointer">
+              刷新
+            </button>
+            <button id="btn-reload" type="button"
+              class="h-9 px-3.5 rounded-lg bg-stone-900 text-white text-xs font-medium hover:bg-stone-800 cursor-pointer">
+              重新加载
+            </button>
+          </div>
+        </div>
+
+        <div id="ov-error" class="mb-6 rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-xs text-red-800" hidden>
+          <div class="font-semibold mb-1">最近一次启动或加载失败</div>
+          <div id="ov-error-text" class="font-mono break-all"></div>
+        </div>
+
+        <div class="bg-white border border-stone-200 rounded-xl divide-y divide-stone-100">
+          <dl id="ov-list" class="divide-y divide-stone-100"></dl>
+        </div>
+
+        <div id="ov-no-ob11" class="mt-4 rounded-lg border border-stone-200 bg-white px-4 py-3 flex items-center justify-between gap-4 text-xs" hidden>
+          <span class="text-stone-600">当前未开启任何 OneBot 连接方式，下游机器人框架尚无法接入。</span>
+          <a href="#onebot" class="font-medium text-stone-900 underline shrink-0">前往开启</a>
+        </div>
+      </section>
+
+      <!-- 配置表单容器（跨 qq / onebot / mappings-identity / system 四个页面共享） -->
+      <div id="settings-root">
+
+        <!-- QQ 官方 -->
+        <section data-page="qq" hidden>
+          <div class="mb-6">
+            <h2 class="text-xl font-semibold text-stone-900">QQ 官方配置</h2>
+            <p class="mt-0.5 text-xs text-stone-500">QQ 开放平台机器人凭证与事件接入参数。</p>
+          </div>
+
+          <div class="bg-white border border-stone-200 rounded-xl divide-y divide-stone-100 px-6">
+            <div class="py-5 grid sm:grid-cols-3 gap-3 items-start">
+              <div>
+                <label for="f-appid" class="font-medium text-stone-800">AppID</label>
+              </div>
+              <div class="sm:col-span-2">
+                <input id="f-appid" type="text" inputmode="numeric"
+                  class="w-full h-9 px-3 rounded-lg border border-stone-300 font-mono focus:outline-none focus:ring-2 focus:ring-stone-900/15 focus:border-stone-500" />
+              </div>
+            </div>
+
+            <div class="py-5 grid sm:grid-cols-3 gap-3 items-start">
+              <div>
+                <span class="font-medium text-stone-800">AppSecret</span>
+                <p class="text-xs text-stone-400 mt-0.5">不会回显明文</p>
+              </div>
+              <div class="sm:col-span-2" data-secret="qq-secret" data-default-env="QBRIDGE_QQ_SECRET"></div>
+            </div>
+
+            <div class="py-5 grid sm:grid-cols-3 gap-3 items-start">
+              <div>
+                <label for="f-source" class="font-medium text-stone-800">事件来源</label>
+                <p class="text-xs text-stone-400 mt-0.5">无公网域名请选 Gateway</p>
+              </div>
+              <div class="sm:col-span-2">
+                <select id="f-source"
+                  class="w-full h-9 px-3 rounded-lg border border-stone-300 bg-white focus:outline-none focus:ring-2 focus:ring-stone-900/15 focus:border-stone-500">
+                  <option value="gateway">Gateway（WebSocket）</option>
+                  <option value="webhook">Webhook（HTTP 回调）</option>
+                </select>
+              </div>
+            </div>
+
+            <div class="py-5 grid sm:grid-cols-3 gap-3 items-start" data-qq-mode="gateway">
+              <div>
+                <span class="font-medium text-stone-800">订阅事件</span>
+              </div>
+              <div class="sm:col-span-2 space-y-2">
+                <label class="flex items-center gap-2 cursor-pointer">
+                  <input type="checkbox" data-intent="group_and_c2c" class="w-4 h-4 accent-stone-900" />
+                  <span>群聊与单聊消息</span>
+                  <span class="text-xs text-stone-400 font-mono">group_and_c2c</span>
+                </label>
+                <label class="flex items-center gap-2 cursor-pointer">
+                  <input type="checkbox" data-intent="group_member" class="w-4 h-4 accent-stone-900" />
+                  <span>群成员变动</span>
+                  <span class="text-xs text-stone-400 font-mono">group_member</span>
+                </label>
+                <label class="flex items-center gap-2 cursor-pointer">
+                  <input type="checkbox" data-intent="interaction" class="w-4 h-4 accent-stone-900" />
+                  <span>互动按钮回调</span>
+                  <span class="text-xs text-stone-400 font-mono">interaction</span>
+                </label>
+              </div>
+            </div>
+
+            <div class="py-5 grid sm:grid-cols-3 gap-3 items-start" data-qq-mode="gateway">
+              <div>
+                <label for="f-shard-mode" class="font-medium text-stone-800">分片模式</label>
+              </div>
+              <div class="sm:col-span-2 space-y-3">
+                <select id="f-shard-mode"
+                  class="w-full h-9 px-3 rounded-lg border border-stone-300 bg-white focus:outline-none focus:ring-2 focus:ring-stone-900/15 focus:border-stone-500">
+                  <option value="auto">auto（自动）</option>
+                  <option value="count">count（指定总分片数）</option>
+                  <option value="single">single（运行单个分片）</option>
+                </select>
+                <div id="wrap-shard-nums" class="grid grid-cols-2 gap-3" hidden>
+                  <div id="wrap-shard-id" hidden>
+                    <label for="f-shard-id" class="block text-xs text-stone-500 mb-1">分片序号 (id)</label>
+                    <input id="f-shard-id" type="number" min="0"
+                      class="w-full h-9 px-3 rounded-lg border border-stone-300 font-mono" />
+                  </div>
+                  <div>
+                    <label for="f-shard-count" class="block text-xs text-stone-500 mb-1">分片总数 (count)</label>
+                    <input id="f-shard-count" type="number" min="1"
+                      class="w-full h-9 px-3 rounded-lg border border-stone-300 font-mono" />
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div class="py-5 grid sm:grid-cols-3 gap-3 items-start" data-qq-mode="webhook" hidden>
+              <div>
+                <label for="f-wh-bind" class="font-medium text-stone-800">Webhook 监听地址</label>
+              </div>
+              <div class="sm:col-span-2">
+                <input id="f-wh-bind" type="text" placeholder="127.0.0.1:8080"
+                  class="w-full h-9 px-3 rounded-lg border border-stone-300 font-mono" />
+              </div>
+            </div>
+
+            <div class="py-5 grid sm:grid-cols-3 gap-3 items-start" data-qq-mode="webhook" hidden>
+              <div>
+                <label for="f-wh-path" class="font-medium text-stone-800">Webhook 路径</label>
+              </div>
+              <div class="sm:col-span-2">
+                <input id="f-wh-path" type="text" placeholder="/qq/webhook"
+                  class="w-full h-9 px-3 rounded-lg border border-stone-300 font-mono" />
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- OneBot 接入（四种方式默认关闭，按需开启） -->
+        <section data-page="onebot" hidden>
+          <div class="mb-6">
+            <h2 class="text-xl font-semibold text-stone-900">OneBot 接入</h2>
+            <p class="mt-0.5 text-xs text-stone-500">四种连接方式默认均关闭，按下游框架需求手动开启对应方式即可。</p>
+          </div>
+
+          <!-- 通用参数 -->
+          <div class="bg-white border border-stone-200 rounded-xl divide-y divide-stone-100 px-6 mb-6">
+            <div class="py-4 grid sm:grid-cols-3 gap-3 items-center">
+              <div>
+                <label for="f-self-id" class="font-medium text-stone-800">机器人 QQ 号 (self_id)</label>
+              </div>
+              <div class="sm:col-span-2">
+                <input id="f-self-id" type="number" min="1"
+                  class="w-full h-9 px-3 rounded-lg border border-stone-300 font-mono" />
+              </div>
+            </div>
+            <div class="py-4 grid sm:grid-cols-3 gap-3 items-start">
+              <div>
+                <span class="font-medium text-stone-800">访问令牌 (access_token)</span>
+                <p class="text-xs text-stone-400 mt-0.5">可选，不设则不鉴权</p>
+              </div>
+              <div class="sm:col-span-2" data-secret="access-token" data-optional data-default-env="QBRIDGE_TOKEN"></div>
+            </div>
+            <div class="py-4 grid sm:grid-cols-3 gap-3 items-center">
+              <div>
+                <label for="f-format" class="font-medium text-stone-800">消息格式</label>
+              </div>
+              <div class="sm:col-span-2 grid grid-cols-2 gap-3">
+                <select id="f-format" class="h-9 px-3 rounded-lg border border-stone-300 bg-white">
+                  <option value="array">消息段数组 (array)</option>
+                  <option value="string">CQ 码字符串 (string)</option>
+                </select>
+                <div class="flex items-center gap-2">
+                  <input id="f-heartbeat" type="number" min="0" aria-label="心跳间隔"
+                    class="w-full h-9 px-3 rounded-lg border border-stone-300 font-mono" />
+                  <span class="text-xs text-stone-400 shrink-0">ms 心跳</span>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- 4 种连接方式 -->
+          <div class="space-y-4">
+            <!-- 1. HTTP API -->
+            <div class="bg-white border border-stone-200 rounded-xl p-5">
+              <div class="flex items-center justify-between gap-4">
+                <div>
+                  <div class="font-medium text-stone-900">1. HTTP API</div>
+                  <div class="text-xs text-stone-500">提供正向 HTTP 动作调用接口。</div>
+                </div>
+                <label class="inline-flex items-center gap-2 cursor-pointer text-xs font-medium text-stone-700">
+                  <input id="f-http-on" type="checkbox" class="w-4 h-4 accent-stone-900" />
+                  <span>启用</span>
+                </label>
+              </div>
+              <div id="panel-http" class="mt-4 pt-4 border-t border-stone-100" hidden>
+                <label for="f-http-bind" class="block text-xs text-stone-500 mb-1.5">监听地址 (bind)</label>
+                <input id="f-http-bind" type="text" placeholder="127.0.0.1:5700"
+                  class="w-full max-w-xs h-9 px-3 rounded-lg border border-stone-300 font-mono" />
+              </div>
+            </div>
+
+            <!-- 2. 正向 WebSocket -->
+            <div class="bg-white border border-stone-200 rounded-xl p-5">
+              <div class="flex items-center justify-between gap-4">
+                <div>
+                  <div class="font-medium text-stone-900">2. 正向 WebSocket</div>
+                  <div class="text-xs text-stone-500">等待下游框架连接（支持 /、/api、/event）。</div>
+                </div>
+                <label class="inline-flex items-center gap-2 cursor-pointer text-xs font-medium text-stone-700">
+                  <input id="f-fws-on" type="checkbox" class="w-4 h-4 accent-stone-900" />
+                  <span>启用</span>
+                </label>
+              </div>
+              <div id="panel-fws" class="mt-4 pt-4 border-t border-stone-100" hidden>
+                <label for="f-fws-bind" class="block text-xs text-stone-500 mb-1.5">独立监听地址（留空则与 HTTP API 共用，否则默认 127.0.0.1:5700）</label>
+                <input id="f-fws-bind" type="text" placeholder="留空表示默认"
+                  class="w-full max-w-xs h-9 px-3 rounded-lg border border-stone-300 font-mono" />
+              </div>
+            </div>
+
+            <!-- 3. 反向 WebSocket -->
+            <div class="bg-white border border-stone-200 rounded-xl p-5">
+              <div class="flex items-center justify-between gap-4">
+                <div>
+                  <div class="font-medium text-stone-900">3. 反向 WebSocket</div>
+                  <div class="text-xs text-stone-500">主动连接 NoneBot、Koishi、AstrBot 等框架。</div>
+                </div>
+                <button id="btn-add-rws" type="button"
+                  class="h-8 px-3 rounded-lg border border-stone-300 text-xs font-medium text-stone-700 hover:bg-stone-50 cursor-pointer">
+                  + 添加目标
+                </button>
+              </div>
+              <div id="list-rws" class="mt-4 space-y-3"></div>
+            </div>
+
+            <!-- 4. HTTP POST -->
+            <div class="bg-white border border-stone-200 rounded-xl p-5">
+              <div class="flex items-center justify-between gap-4">
+                <div>
+                  <div class="font-medium text-stone-900">4. HTTP POST 上报</div>
+                  <div class="text-xs text-stone-500">将 OneBot 事件推送到指定 HTTP 接口。</div>
+                </div>
+                <button id="btn-add-post" type="button"
+                  class="h-8 px-3 rounded-lg border border-stone-300 text-xs font-medium text-stone-700 hover:bg-stone-50 cursor-pointer">
+                  + 添加目标
+                </button>
+              </div>
+              <div id="list-post" class="mt-4 space-y-3"></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- ID 映射与身份设置 -->
+        <section data-page="mappings" hidden>
+          <div class="mb-6">
+            <h2 class="text-xl font-semibold text-stone-900">ID 映射</h2>
+            <p class="mt-0.5 text-xs text-stone-500">将 QQ 官方 OpenID 绑定为真实群号或 QQ 号，运行中修改立即生效。</p>
+          </div>
+
+          <div class="bg-white border border-stone-200 rounded-xl p-5 mb-6">
+            <form id="map-form" class="grid sm:grid-cols-12 gap-2.5">
+              <select id="map-kind" aria-label="类型"
+                class="sm:col-span-2 h-9 px-2.5 rounded-lg border border-stone-300 bg-white">
+                <option value="group">群</option>
+                <option value="user">用户</option>
+              </select>
+              <input id="map-openid" type="text" required placeholder="粘贴 OpenID"
+                class="sm:col-span-5 h-9 px-3 rounded-lg border border-stone-300 font-mono" />
+              <input id="map-id" type="number" min="1" required placeholder="目标群号 / QQ 号"
+                class="sm:col-span-3 h-9 px-3 rounded-lg border border-stone-300 font-mono" />
+              <button type="submit"
+                class="sm:col-span-2 h-9 rounded-lg bg-stone-900 text-white text-xs font-medium hover:bg-stone-800 cursor-pointer">
+                绑定
+              </button>
+            </form>
+
+            <div class="mt-5 overflow-x-auto">
+              <table class="w-full text-left border-collapse">
+                <thead>
+                  <tr class="border-b border-stone-200 text-xs text-stone-500">
+                    <th class="py-2 pr-3 font-medium w-16">类型</th>
+                    <th class="py-2 pr-3 font-medium w-32">号码</th>
+                    <th class="py-2 pr-3 font-medium">OpenID</th>
+                    <th class="py-2 text-right font-medium w-16">操作</th>
+                  </tr>
+                </thead>
+                <tbody id="map-bound" class="divide-y divide-stone-100"></tbody>
+              </table>
+            </div>
+            <p class="mt-3 text-xs text-stone-400">映射文件：<code id="map-file" class="font-mono"></code></p>
+          </div>
+
+          <!-- 见过的 OpenID -->
+          <div class="bg-white border border-stone-200 rounded-xl p-5 mb-6">
+            <div class="flex items-center justify-between gap-3 mb-3">
+              <h3 class="font-medium text-stone-900">已发现的 OpenID</h3>
+              <input id="map-search" type="text" placeholder="搜索 OpenID 或 ID"
+                class="w-48 h-8 px-2.5 rounded-lg border border-stone-300 text-xs" />
+            </div>
+            <div class="overflow-x-auto">
+              <table class="w-full text-left border-collapse">
+                <thead>
+                  <tr class="border-b border-stone-200 text-xs text-stone-500">
+                    <th class="py-2 pr-3 font-medium w-16">类型</th>
+                    <th class="py-2 pr-3 font-medium w-32">当前 ID</th>
+                    <th class="py-2 pr-3 font-medium">OpenID</th>
+                    <th class="py-2 text-right font-medium w-20">操作</th>
+                  </tr>
+                </thead>
+                <tbody id="map-known" class="divide-y divide-stone-100"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <!-- 身份策略与内置指令 -->
+          <details class="bg-white border border-stone-200 rounded-xl px-6 py-4">
+            <summary class="cursor-pointer font-medium text-stone-800 select-none">身份生成策略与内置聊天指令</summary>
+            <div class="mt-4 pt-4 border-t border-stone-100 space-y-4">
+              <div class="grid sm:grid-cols-3 gap-3">
+                <div>
+                  <label for="f-id-mode" class="block text-xs text-stone-500 mb-1">ID 模式</label>
+                  <select id="f-id-mode" class="w-full h-9 px-3 rounded-lg border border-stone-300 bg-white">
+                    <option value="hash">hash（哈希）</option>
+                    <option value="sequence">sequence（自增）</option>
+                  </select>
+                </div>
+                <div>
+                  <label for="f-salt" class="block text-xs text-stone-500 mb-1">哈希盐 (salt)</label>
+                  <input id="f-salt" type="text" class="w-full h-9 px-3 rounded-lg border border-stone-300 font-mono" />
+                </div>
+                <div>
+                  <label for="f-bits" class="block text-xs text-stone-500 mb-1">位宽 (bits)</label>
+                  <input id="f-bits" type="number" min="1" max="63" class="w-full h-9 px-3 rounded-lg border border-stone-300 font-mono" />
+                </div>
+              </div>
+              <div>
+                <label for="f-mapfile" class="block text-xs text-stone-500 mb-1">映射文件路径</label>
+                <input id="f-mapfile" type="text" class="w-full h-9 px-3 rounded-lg border border-stone-300 font-mono" />
+              </div>
+              <div class="grid sm:grid-cols-2 gap-3">
+                <div class="flex items-center gap-2">
+                  <input id="f-cmd-get" type="checkbox" class="w-4 h-4 accent-stone-900" />
+                  <input id="f-cmd-get-name" type="text" placeholder="/getopenid"
+                    class="flex-1 h-9 px-3 rounded-lg border border-stone-300 font-mono" />
+                </div>
+                <div class="flex items-center gap-2">
+                  <input id="f-cmd-reg" type="checkbox" class="w-4 h-4 accent-stone-900" />
+                  <input id="f-cmd-reg-name" type="text" placeholder="/registermapping"
+                    class="flex-1 h-9 px-3 rounded-lg border border-stone-300 font-mono" />
+                </div>
+              </div>
+              <div>
+                <label for="f-admins" class="block text-xs text-stone-500 mb-1">管理员 OpenID 白名单（每行一个，留空不限制）</label>
+                <textarea id="f-admins" rows="3"
+                  class="w-full p-2.5 rounded-lg border border-stone-300 font-mono text-xs"></textarea>
+              </div>
+            </div>
+          </details>
+        </section>
+
+        <!-- 面板与高级 -->
+        <section data-page="system" hidden>
+          <div class="mb-6">
+            <h2 class="text-xl font-semibold text-stone-900">面板与高级</h2>
+            <p class="mt-0.5 text-xs text-stone-500">修改面板密码、监听地址及底层存储和缓存参数。</p>
+          </div>
+
+          <!-- 独立修改密码 -->
+          <div class="bg-white border border-stone-200 rounded-xl p-6 mb-6">
+            <h3 class="font-medium text-stone-900">修改管理密码</h3>
+            <p class="text-xs text-stone-500 mt-0.5">提交后立即生效并写入配置文件。</p>
+            <form id="sys-pwd-form" class="mt-4 grid sm:grid-cols-3 gap-3 items-end">
+              <div>
+                <label for="sys-new-pwd" class="block text-xs text-stone-500 mb-1">新密码（至少 6 位）</label>
+                <input id="sys-new-pwd" type="password" minlength="6" required autocomplete="new-password"
+                  class="w-full h-9 px-3 rounded-lg border border-stone-300" />
+              </div>
+              <div>
+                <label for="sys-confirm-pwd" class="block text-xs text-stone-500 mb-1">确认新密码</label>
+                <input id="sys-confirm-pwd" type="password" minlength="6" required autocomplete="new-password"
+                  class="w-full h-9 px-3 rounded-lg border border-stone-300" />
+              </div>
+              <button type="submit"
+                class="h-9 rounded-lg bg-stone-900 text-white text-xs font-medium hover:bg-stone-800 cursor-pointer">
+                更新密码
+              </button>
+            </form>
+          </div>
+
+          <!-- Web 面板配置 -->
+          <div class="bg-white border border-stone-200 rounded-xl divide-y divide-stone-100 px-6 mb-6">
+            <div class="py-4 flex items-center justify-between">
+              <div>
+                <div class="font-medium text-stone-800">保持启用 Web 面板</div>
+                <div class="text-xs text-stone-400">关闭后需手动编辑 qbridge.toml 才能重新打开。</div>
+              </div>
+              <input id="f-web-on" type="checkbox" class="w-4 h-4 accent-stone-900" />
+            </div>
+            <div class="py-4 grid sm:grid-cols-3 gap-3 items-center">
+              <label for="f-web-bind" class="font-medium text-stone-800">面板监听地址</label>
+              <div class="sm:col-span-2">
+                <input id="f-web-bind" type="text" class="w-full h-9 px-3 rounded-lg border border-stone-300 font-mono" />
+              </div>
+            </div>
+          </div>
+
+          <!-- 高级参数（默认折叠） -->
+          <details class="bg-white border border-stone-200 rounded-xl px-6 py-4">
+            <summary class="cursor-pointer font-medium text-stone-800 select-none">存储、限流与缓存（高级）</summary>
+            <div class="mt-4 pt-4 border-t border-stone-100 grid sm:grid-cols-2 gap-4">
+              <div class="sm:col-span-2">
+                <label for="f-storage" class="block text-xs text-stone-500 mb-1">SQLite 路径 (storage.path)</label>
+                <input id="f-storage" type="text" class="w-full h-9 px-3 rounded-lg border border-stone-300 font-mono" />
+              </div>
+              <div>
+                <label for="f-body" class="block text-xs text-stone-500 mb-1">HTTP 请求体上限 (bytes)</label>
+                <input id="f-body" type="number" min="1" class="w-full h-9 px-3 rounded-lg border border-stone-300 font-mono" />
+              </div>
+              <div>
+                <label for="f-ws" class="block text-xs text-stone-500 mb-1">WS 单帧上限 (bytes)</label>
+                <input id="f-ws" type="number" min="1" class="w-full h-9 px-3 rounded-lg border border-stone-300 font-mono" />
+              </div>
+              <div>
+                <label for="f-queue" class="block text-xs text-stone-500 mb-1">事件队列容量</label>
+                <input id="f-queue" type="number" min="1" class="w-full h-9 px-3 rounded-lg border border-stone-300 font-mono" />
+              </div>
+              <div>
+                <label for="f-rate" class="block text-xs text-stone-500 mb-1">发送限流间隔 (ms)</label>
+                <input id="f-rate" type="number" min="1" class="w-full h-9 px-3 rounded-lg border border-stone-300 font-mono" />
+              </div>
+              <div>
+                <label for="f-c-inbound" class="block text-xs text-stone-500 mb-1">入站缓存 TTL (s)</label>
+                <input id="f-c-inbound" type="number" min="1" class="w-full h-9 px-3 rounded-lg border border-stone-300 font-mono" />
+              </div>
+              <div>
+                <label for="f-c-sent" class="block text-xs text-stone-500 mb-1">发出消息 TTL (s)</label>
+                <input id="f-c-sent" type="number" min="1" class="w-full h-9 px-3 rounded-lg border border-stone-300 font-mono" />
+              </div>
+              <div>
+                <label for="f-c-profile" class="block text-xs text-stone-500 mb-1">资料缓存 TTL (s)</label>
+                <input id="f-c-profile" type="number" min="1" class="w-full h-9 px-3 rounded-lg border border-stone-300 font-mono" />
+              </div>
+              <div>
+                <label for="f-c-stream" class="block text-xs text-stone-500 mb-1">流式会话 TTL (s)</label>
+                <input id="f-c-stream" type="number" min="1" class="w-full h-9 px-3 rounded-lg border border-stone-300 font-mono" />
+              </div>
+              <div>
+                <label for="f-c-cleanup" class="block text-xs text-stone-500 mb-1">过期清理间隔 (s)</label>
+                <input id="f-c-cleanup" type="number" min="1" class="w-full h-9 px-3 rounded-lg border border-stone-300 font-mono" />
+              </div>
+            </div>
+          </details>
+        </section>
+
+      </div>
+    </main>
+
+    <!-- 底部保存栏（仅在有未保存改动时出现） -->
+    <div id="savebar" class="fixed bottom-0 left-0 md:left-56 right-0 bg-white border-t border-stone-200 px-5 md:px-12 py-3 z-30" hidden>
+      <div class="max-w-3xl flex items-center justify-between gap-3">
+        <span id="savebar-msg" class="text-xs text-stone-500">有未保存的配置修改</span>
+        <div class="flex items-center gap-2">
+          <button id="btn-discard" type="button"
+            class="h-9 px-3.5 rounded-lg border border-stone-300 text-xs font-medium text-stone-700 hover:bg-stone-50 cursor-pointer">
+            撤销
+          </button>
+          <button id="btn-validate" type="button"
+            class="h-9 px-3.5 rounded-lg border border-stone-300 text-xs font-medium text-stone-700 hover:bg-stone-50 cursor-pointer">
+            校验
+          </button>
+          <button id="btn-save" type="button"
+            class="h-9 px-4 rounded-lg bg-stone-900 text-white text-xs font-medium hover:bg-stone-800 disabled:opacity-50 cursor-pointer">
+            保存并重载
+          </button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 轻提示 -->
+  <div id="toast" role="status" aria-live="polite"
+    class="fixed bottom-6 left-1/2 -translate-x-1/2 z-50 px-4 py-2 rounded-lg bg-stone-900 text-white text-xs font-medium shadow-lg transition-opacity duration-150 opacity-0 pointer-events-none"></div>
+
+  <script>
+    (() => {
+      const TOKEN_KEY = "qbridge_web_token";
+      const PAGES = ["overview", "qq", "onebot", "mappings", "system"];
+      const $ = (id) => document.getElementById(id);
+      const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+      const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+      let token = sessionStorage.getItem(TOKEN_KEY) || "";
+      let status = null;
+      let configResp = null;
+      let mappings = null;
+      let rws = [];
+      let posts = [];
+      let dirty = false;
+      let initSecretMode = "literal";
+      const secrets = {};
+
+      class Unauthorized extends Error {}
+
+      let toastTimer = null;
+      function toast(msg, isErr = false) {
+        const el = $("toast");
+        el.textContent = msg;
+        el.classList.toggle("bg-red-700", isErr);
+        el.classList.toggle("bg-stone-900", !isErr);
+        el.classList.remove("opacity-0");
+        el.classList.add("opacity-100");
+        clearTimeout(toastTimer);
+        toastTimer = setTimeout(() => {
+          el.classList.remove("opacity-100");
+          el.classList.add("opacity-0");
+        }, 3000);
+      }
+
+      async function api(path, opts = {}) {
+        const headers = { "Content-Type": "application/json", ...(opts.headers || {}) };
+        if (token) headers.Authorization = "Bearer " + token;
+        const res = await fetch(path, { ...opts, headers });
+        const text = await res.text();
+        let data = null;
+        try { data = text ? JSON.parse(text) : null; } catch (_) {}
+        if (res.status === 401) throw new Unauthorized();
+        if (!res.ok) throw new Error((data && data.error) || text || "HTTP " + res.status);
+        return data;
+      }
+
+      function showView(name) {
+        for (const v of ["login", "init", "app"]) $("view-" + v).hidden = v !== name;
+      }
+
+      /* ---------- 密钥字段组件 ---------- */
+      function mountSecret(name, field) {
+        const host = document.querySelector(`[data-secret="${name}"]`);
+        const optional = host.hasAttribute("data-optional");
+        const s = {
+          host,
+          optional,
+          defaultEnv: host.dataset.defaultEnv || "",
+          mode: field && field.mode === "env" ? "env" : "literal",
+          configured: Boolean(field && field.configured),
+          cleared: false,
+          env: (field && field.env) || "",
+        };
+        secrets[name] = s;
+        renderSecret(s);
+      }
+
+      function renderSecret(s) {
+        const kept = s.configured && !s.cleared;
+        if (s.mode === "env") {
+          const envVal = s.env || s.defaultEnv;
+          s.host.innerHTML = `
+            <input type="text" data-role="env" value="${esc(envVal)}" placeholder="${esc(s.defaultEnv || "环境变量名")}"
+              class="w-full h-9 px-3 rounded-lg border border-stone-300 font-mono" />
+            <div class="mt-1.5 flex gap-3 text-xs text-stone-500">
+              <button type="button" data-act="literal" class="underline hover:text-stone-900 cursor-pointer">改为直接填写</button>
+            </div>`;
+        } else {
+          const ph = kept ? "已设置（留空保持不变）" : (s.optional ? "未设置" : "输入密钥");
+          s.host.innerHTML = `
+            <input type="password" data-role="value" placeholder="${ph}" autocomplete="new-password"
+              class="w-full h-9 px-3 rounded-lg border border-stone-300" />
+            <div class="mt-1.5 flex gap-3 text-xs text-stone-500">
+              <button type="button" data-act="env" class="underline hover:text-stone-900 cursor-pointer">改用环境变量</button>
+              ${kept && s.optional ? '<button type="button" data-act="clear" class="underline text-red-600 cursor-pointer">清除</button>' : ""}
+            </div>`;
+        }
+        s.host.querySelectorAll("[data-act]").forEach((btn) => {
+          btn.addEventListener("click", () => {
+            const act = btn.dataset.act;
+            if (act === "env") {
+              s.mode = "env";
+              if (!s.env) s.env = s.defaultEnv;
+            }
+            if (act === "literal") s.mode = "literal";
+            if (act === "clear") s.cleared = true;
+            renderSecret(s);
+            markDirty();
+          });
+        });
+      }
+
+      function readSecret(name) {
+        const s = secrets[name];
+        if (s.mode === "env") {
+          return { mode: "env", env: (s.host.querySelector('[data-role="env"]')?.value || "").trim() };
+        }
+        const value = s.host.querySelector('[data-role="value"]')?.value || "";
+        if (value.trim()) return { mode: "literal", value, configured: false };
+        if (s.configured && !s.cleared) return { mode: "literal", value: "", configured: true };
+        return s.optional ? { mode: "unset" } : { mode: "literal", value: "", configured: false };
+      }
+
+      /* ---------- 反向 WS 与 HTTP POST 列表 ---------- */
+      function renderRws() {
+        const box = $("list-rws");
+        if (!rws.length) {
+          box.innerHTML = '<div class="text-xs text-stone-400">未启用（暂无目标）。</div>';
+          return;
+        }
+        box.innerHTML = rws.map((r, i) => `
+          <div class="rws-item grid sm:grid-cols-12 gap-2 items-center pt-3 border-t border-stone-100" data-i="${i}">
+            <input type="text" data-k="url" value="${esc(r.url)}" placeholder="ws://127.0.0.1:6700/onebot/v11/ws"
+              class="sm:col-span-6 h-9 px-3 rounded-lg border border-stone-300 font-mono text-xs" />
+            <select data-k="role" class="sm:col-span-3 h-9 px-2 rounded-lg border border-stone-300 bg-white text-xs">
+              <option value="universal"${r.role === "universal" ? " selected" : ""}>universal（通用）</option>
+              <option value="api"${r.role === "api" ? " selected" : ""}>api（仅动作）</option>
+              <option value="event"${r.role === "event" ? " selected" : ""}>event（仅事件）</option>
+            </select>
+            <input type="number" min="1" data-k="reconnect" value="${esc(r.reconnect_ms || 3000)}" title="重连间隔 ms"
+              class="sm:col-span-2 h-9 px-2.5 rounded-lg border border-stone-300 font-mono text-xs" />
+            <button type="button" data-del="rws" class="sm:col-span-1 text-xs text-red-600 hover:underline cursor-pointer text-right">删除</button>
+          </div>`).join("");
+      }
+
+      function renderPosts() {
+        const box = $("list-post");
+        if (!posts.length) {
+          box.innerHTML = '<div class="text-xs text-stone-400">未启用（暂无目标）。</div>';
+          return;
+        }
+        box.innerHTML = posts.map((p, i) => {
+          const isEnv = p.secret && p.secret.mode === "env";
+          const kept = p.secret && p.secret.mode === "literal" && p.secret.configured;
+          const ph = isEnv ? `env: ${p.secret.env}` : (kept ? "密钥已设置（留空不变）" : "签名密钥（可选）");
+          return `
+          <div class="post-item grid sm:grid-cols-12 gap-2 items-center pt-3 border-t border-stone-100" data-i="${i}">
+            <input type="text" data-k="url" value="${esc(p.url)}" placeholder="http://127.0.0.1:5701/"
+              class="sm:col-span-5 h-9 px-3 rounded-lg border border-stone-300 font-mono text-xs" />
+            <input type="password" data-k="secret" placeholder="${esc(ph)}" autocomplete="new-password"
+              class="sm:col-span-4 h-9 px-3 rounded-lg border border-stone-300 text-xs" />
+            <input type="number" min="1" data-k="timeout" value="${esc(p.timeout_ms || 5000)}" title="超时 ms"
+              class="sm:col-span-2 h-9 px-2.5 rounded-lg border border-stone-300 font-mono text-xs" />
+            <button type="button" data-del="post" class="sm:col-span-1 text-xs text-red-600 hover:underline cursor-pointer text-right">删除</button>
+          </div>`;
+        }).join("");
+      }
+
+      function syncLists() {
+        document.querySelectorAll(".rws-item").forEach((el) => {
+          const item = rws[Number(el.dataset.i)];
+          item.url = el.querySelector('[data-k="url"]').value.trim();
+          item.role = el.querySelector('[data-k="role"]').value;
+          item.reconnect_ms = Number(el.querySelector('[data-k="reconnect"]').value) || 3000;
+        });
+        document.querySelectorAll(".post-item").forEach((el) => {
+          const item = posts[Number(el.dataset.i)];
+          item.url = el.querySelector('[data-k="url"]').value.trim();
+          item.timeout_ms = Number(el.querySelector('[data-k="timeout"]').value) || 5000;
+          item.newSecret = el.querySelector('[data-k="secret"]').value;
+        });
+      }
+
+      document.addEventListener("click", (e) => {
+        const del = e.target.closest("[data-del]");
+        if (!del) return;
+        syncLists();
+        const idx = Number(del.closest("[data-i]").dataset.i);
+        if (del.dataset.del === "rws") { rws.splice(idx, 1); renderRws(); }
+        else { posts.splice(idx, 1); renderPosts(); }
+        markDirty();
+      });
+
+      $("btn-add-rws").addEventListener("click", () => {
+        syncLists();
+        rws.push({ url: "ws://127.0.0.1:6700/onebot/v11/ws", role: "universal", reconnect_ms: 3000 });
+        renderRws();
+        markDirty();
+      });
+
+      $("btn-add-post").addEventListener("click", () => {
+        syncLists();
+        posts.push({ url: "http://127.0.0.1:5701/", timeout_ms: 5000, secret: { mode: "unset" }, source_index: null });
+        renderPosts();
+        markDirty();
+      });
+
+      /* ---------- 表单可见性与回填 ---------- */
+      function syncVisibility() {
+        const source = $("f-source").value;
+        document.querySelectorAll("[data-qq-mode]").forEach((el) => {
+          el.hidden = el.dataset.qqMode !== source;
+        });
+        const shard = $("f-shard-mode").value;
+        $("wrap-shard-nums").hidden = shard === "auto";
+        $("wrap-shard-id").hidden = shard !== "single";
+        $("panel-http").hidden = !$("f-http-on").checked;
+        $("panel-fws").hidden = !$("f-fws-on").checked;
+        $("f-cmd-get-name").disabled = !$("f-cmd-get").checked;
+        $("f-cmd-reg-name").disabled = !$("f-cmd-reg").checked;
+      }
+
+      function fillSettings(c) {
+        $("f-appid").value = c.qq.app_id || "";
+        mountSecret("qq-secret", c.qq.secret);
+        $("f-source").value = c.qq.source || "gateway";
+        const intentSet = new Set(c.qq.intents || []);
+        document.querySelectorAll("[data-intent]").forEach((cb) => { cb.checked = intentSet.has(cb.dataset.intent); });
+        $("f-shard-mode").value = c.qq.shard_mode || "auto";
+        $("f-shard-count").value = c.qq.shard_count ?? 1;
+        $("f-shard-id").value = c.qq.shard_id ?? 0;
+        $("f-wh-bind").value = c.qq.webhook_bind || "127.0.0.1:8080";
+        $("f-wh-path").value = c.qq.webhook_path || "/qq/webhook";
+
+        $("f-self-id").value = c.self_id ?? 10000;
+        mountSecret("access-token", c.access_token);
+        $("f-format").value = c.message_format || "array";
+        $("f-heartbeat").value = c.heartbeat_ms ?? 15000;
+
+        $("f-http-on").checked = Boolean(c.http_enabled);
+        $("f-http-bind").value = c.http_bind || "127.0.0.1:5700";
+        $("f-fws-on").checked = Boolean(c.forward_ws_enabled);
+        $("f-fws-bind").value = c.forward_ws_bind || "";
+
+        rws = (c.reverse_ws || []).map((x) => ({ ...x }));
+        posts = (c.http_post || []).map((x) => ({ ...x, newSecret: "" }));
+        renderRws();
+        renderPosts();
+
+        $("f-id-mode").value = c.identity.mode || "hash";
+        $("f-salt").value = c.identity.salt || "qbridge";
+        $("f-bits").value = c.identity.bits ?? 52;
+        $("f-mapfile").value = c.identity.mapping_file || "data/mappings.toml";
+        $("f-cmd-get").checked = Boolean(c.identity.commands.get_openid);
+        $("f-cmd-get-name").value = c.identity.commands.get_openid_command || "/getopenid";
+        $("f-cmd-reg").checked = Boolean(c.identity.commands.register_mapping);
+        $("f-cmd-reg-name").value = c.identity.commands.register_mapping_command || "/registermapping";
+        $("f-admins").value = (c.identity.commands.admin_openids || []).join("\n");
+
+        $("f-web-on").checked = Boolean(c.web.enabled);
+        $("f-web-bind").value = c.web.bind || "127.0.0.1:5780";
+
+        $("f-storage").value = c.storage_path || "data/qbridge.sqlite";
+        $("f-body").value = c.limits.max_body_bytes;
+        $("f-ws").value = c.limits.max_ws_bytes;
+        $("f-queue").value = c.limits.queue_capacity;
+        $("f-rate").value = c.limits.rate_limit_ms;
+        $("f-c-inbound").value = c.cache.inbound_ttl_secs;
+        $("f-c-sent").value = c.cache.sent_ttl_secs;
+        $("f-c-profile").value = c.cache.profile_ttl_secs;
+        $("f-c-stream").value = c.cache.stream_ttl_secs;
+        $("f-c-cleanup").value = c.cache.cleanup_interval_secs;
+
+        syncVisibility();
+        setDirty(false);
+      }
+
+      function collectSettings() {
+        syncLists();
+        const base = configResp.config;
+        return {
+          self_id: Number($("f-self-id").value),
+          message_format: $("f-format").value,
+          heartbeat_ms: Number($("f-heartbeat").value),
+          access_token: readSecret("access-token"),
+          http_enabled: $("f-http-on").checked,
+          http_bind: $("f-http-bind").value.trim(),
+          forward_ws_enabled: $("f-fws-on").checked,
+          forward_ws_bind: $("f-fws-bind").value.trim(),
+          reverse_ws: rws.filter((x) => x.url).map((x) => ({ url: x.url, role: x.role, reconnect_ms: x.reconnect_ms || 3000 })),
+          http_post: posts.filter((x) => x.url).map((x) => {
+            let secret = x.secret || { mode: "unset" };
+            if (x.newSecret && x.newSecret.trim()) {
+              secret = { mode: "literal", value: x.newSecret, configured: false };
+            }
+            return { url: x.url, timeout_ms: x.timeout_ms || 5000, secret, source_index: x.source_index ?? null };
+          }),
+          qq: {
+            app_id: $("f-appid").value.trim(),
+            secret: readSecret("qq-secret"),
+            source: $("f-source").value,
+            intents: [...document.querySelectorAll("[data-intent]")].filter((cb) => cb.checked).map((cb) => cb.dataset.intent),
+            shard_mode: $("f-shard-mode").value,
+            shard_count: Number($("f-shard-count").value) || 1,
+            shard_id: Number($("f-shard-id").value) || 0,
+            webhook_bind: $("f-wh-bind").value.trim(),
+            webhook_path: $("f-wh-path").value.trim(),
+          },
+          storage_path: $("f-storage").value.trim(),
+          identity: {
+            mode: $("f-id-mode").value,
+            salt: $("f-salt").value,
+            bits: Number($("f-bits").value),
+            mapping_file: $("f-mapfile").value.trim(),
+            commands: {
+              get_openid: $("f-cmd-get").checked,
+              get_openid_command: $("f-cmd-get-name").value.trim(),
+              register_mapping: $("f-cmd-reg").checked,
+              register_mapping_command: $("f-cmd-reg-name").value.trim(),
+              admin_openids: $("f-admins").value.split(/[\n,]/).map((s) => s.trim()).filter(Boolean),
+            },
+          },
+          limits: {
+            max_body_bytes: Number($("f-body").value),
+            max_ws_bytes: Number($("f-ws").value),
+            queue_capacity: Number($("f-queue").value),
+            rate_limit_ms: Number($("f-rate").value),
+          },
+          cache: {
+            inbound_ttl_secs: Number($("f-c-inbound").value),
+            sent_ttl_secs: Number($("f-c-sent").value),
+            profile_ttl_secs: Number($("f-c-profile").value),
+            stream_ttl_secs: Number($("f-c-stream").value),
+            cleanup_interval_secs: Number($("f-c-cleanup").value),
+          },
+          web: {
+            enabled: $("f-web-on").checked,
+            bind: $("f-web-bind").value.trim() || base.web.bind,
+            token: base.web.token || { mode: "unset" },
+          },
+        };
+      }
+
+      function setDirty(v) {
+        dirty = v;
+        $("savebar").hidden = !v;
+        if (v) {
+          $("savebar-msg").textContent = "有未保存的配置修改";
+          $("savebar-msg").className = "text-xs text-stone-500";
+        }
+      }
+
+      function markDirty() { if (!dirty) setDirty(true); }
+
+      $("settings-root").addEventListener("input", (e) => {
+        if (e.target.closest("#map-form, #sys-pwd-form, #map-search")) return;
+        markDirty();
+      });
+      $("settings-root").addEventListener("change", (e) => {
+        if (e.target.closest("#map-form, #sys-pwd-form")) return;
+        syncVisibility();
+        markDirty();
+      });
+
+      $("btn-discard").addEventListener("click", () => fillSettings(configResp.config));
+
+      $("btn-validate").addEventListener("click", async () => {
+        try {
+          await api("/api/config/validate", { method: "POST", body: JSON.stringify(collectSettings()) });
+          toast("配置校验通过");
+        } catch (err) {
+          if (err instanceof Unauthorized) return toLogin("密码已失效，请重新登录。");
+          toast("校验失败：" + err.message, true);
+        }
+      });
+
+      $("btn-save").addEventListener("click", async () => {
+        const dto = collectSettings();
+        if (!dto.web.enabled && !confirm("关闭 Web 面板后将无法访问此页面，确定继续？")) return;
+        const btn = $("btn-save");
+        btn.disabled = true;
+        try {
+          const res = await api("/api/config", { method: "PUT", body: JSON.stringify(dto) });
+          setDirty(false);
+          if (!res.web_enabled) {
+            toast("已保存，Web 面板即将关闭");
+            return;
+          }
+          toast("配置已保存，正在重载");
+          await waitForReload();
+        } catch (err) {
+          if (err instanceof Unauthorized) return toLogin("密码已失效，请重新登录。");
+          $("savebar-msg").textContent = "保存失败：" + err.message;
+          $("savebar-msg").className = "text-xs text-red-600";
+        } finally {
+          btn.disabled = false;
+        }
+      });
+
+      async function waitForReload() {
+        for (let i = 0; i < 16; i++) {
+          await sleep(i === 0 ? 500 : 400);
+          try {
+            const s = await api("/api/status");
+            if (s.mode === "running" || s.last_error) break;
+          } catch (err) {
+            if (err instanceof Unauthorized) return toLogin("密码已更新，请重新登录。");
+          }
+        }
+        await loadAll();
+      }
+
+      /* ---------- 概览渲染 ---------- */
+      function renderOverview() {
+        const s = status;
+        const c = configResp.config;
+        $("side-version").textContent = "v" + s.version;
+        const running = s.mode === "running";
+
+        const dot = $("side-dot");
+        dot.className = "w-2 h-2 rounded-full " + (running ? (s.qq_online ? "bg-emerald-500" : "bg-amber-500") : "bg-stone-400");
+        $("side-status-text").textContent = running ? (s.qq_online ? "运行中 · QQ 在线" : "运行中 · 连接中") : "未运行";
+
+        $("ov-error").hidden = !s.last_error;
+        $("ov-error-text").textContent = s.last_error || "";
+
+        const enabledTransports = [];
+        if (c.http_enabled) enabledTransports.push(`HTTP (${c.http_bind})`);
+        if (c.forward_ws_enabled) enabledTransports.push(`正向 WS (${c.forward_ws_bind || c.http_bind || "127.0.0.1:5700"})`);
+        if (c.reverse_ws.length) enabledTransports.push(`反向 WS ×${c.reverse_ws.length}`);
+        if (c.http_post.length) enabledTransports.push(`HTTP POST ×${c.http_post.length}`);
+        $("ov-no-ob11").hidden = enabledTransports.length > 0;
+
+        const rows = [
+          ["服务状态", running ? '<span class="text-emerald-700 font-medium">运行中</span>' : '<span class="text-amber-700 font-medium">等待配置 / 恢复模式</span>'],
+          ["QQ 连接", running ? (s.qq_online ? '<span class="text-emerald-700 font-medium">已在线</span>' : '<span class="text-amber-700">重连中</span>') : '<span class="text-stone-400">未启动</span>'],
+          ["OneBot 接入", enabledTransports.length ? esc(enabledTransports.join(" · ")) : '<span class="text-stone-400">全部未启用</span>'],
+        ];
+        if (running) {
+          const botLabel = s.bot_nickname ? `${esc(s.bot_nickname)} (${esc(s.self_id)})` : esc(s.self_id);
+          rows.push(["机器人", botLabel]);
+          if (s.identity_stats && s.identity_stats.lookups) {
+            const rate = Math.round((s.identity_stats.cache_hits / s.identity_stats.lookups) * 100);
+            rows.push(["ID 查询统计", `${s.identity_stats.lookups} 次 · 缓存命中 ${rate}%`]);
+          }
+          const post = s.event_delivery && s.event_delivery.http_post;
+          if (post && (post.queued || post.queue_rejected || post.retry_exhausted)) {
+            rows.push(["HTTP POST 队列", `等待 ${post.queued} · 拒绝 ${post.queue_rejected} · 失败 ${post.retry_exhausted}`]);
+          }
+        }
+        rows.push(["配置文件", `<code class="font-mono text-xs text-stone-600">${esc(s.config_path)}</code>`]);
+
+        $("ov-list").innerHTML = rows.map(([k, v]) => `
+          <div class="px-6 py-3.5 grid sm:grid-cols-3 gap-2">
+            <dt class="text-stone-500">${k}</dt>
+            <dd class="sm:col-span-2 text-stone-900 break-all">${v}</dd>
+          </div>`).join("");
+      }
+
+      /* ---------- 映射管理 ---------- */
+      function renderMappings() {
+        $("map-file").textContent = mappings.mapping_file;
+        const bound = [
+          ...(mappings.groups || []).map((x) => ({ ...x, kind: "group" })),
+          ...(mappings.users || []).map((x) => ({ ...x, kind: "user" })),
+        ];
+        $("map-bound").innerHTML = bound.length
+          ? bound.map((x) => `
+            <tr>
+              <td class="py-2.5 pr-3 text-xs text-stone-600">${x.kind === "group" ? "群" : "用户"}</td>
+              <td class="py-2.5 pr-3 font-mono text-xs font-medium">${esc(x.id)}</td>
+              <td class="py-2.5 pr-3 font-mono text-xs text-stone-500 break-all">${esc(x.openid)}</td>
+              <td class="py-2.5 text-right">
+                <button type="button" data-unbind data-kind="${x.kind}" data-openid="${esc(x.openid)}"
+                  class="text-xs text-red-600 hover:underline cursor-pointer">解绑</button>
+              </td>
+            </tr>`).join("")
+          : '<tr><td colspan="4" class="py-6 text-center text-xs text-stone-400">暂无自定义映射</td></tr>';
+        renderKnown();
+      }
+
+      function renderKnown() {
+        const q = ($("map-search").value || "").trim().toLowerCase();
+        const all = mappings.known_identities || [];
+        const list = all.filter((x) => !q || x.openid.toLowerCase().includes(q) || String(x.entity_id).includes(q));
+        const emptyMsg = status.mode === "running"
+          ? (all.length ? "没有匹配的记录" : "收到消息后将自动显示见过的 OpenID")
+          : "服务运行后可见";
+        $("map-known").innerHTML = list.length
+          ? list.map((x) => {
+            const k = x.kind === "group" ? "group" : "user";
+            return `
+            <tr>
+              <td class="py-2.5 pr-3 text-xs text-stone-600">${k === "group" ? "群" : "用户"}</td>
+              <td class="py-2.5 pr-3 font-mono text-xs">${esc(x.entity_id)}</td>
+              <td class="py-2.5 pr-3 font-mono text-xs text-stone-500 break-all">${esc(x.openid)}</td>
+              <td class="py-2.5 text-right">
+                <button type="button" data-fill data-kind="${k}" data-openid="${esc(x.openid)}"
+                  class="text-xs text-stone-900 underline cursor-pointer">填入绑定</button>
+              </td>
+            </tr>`;
+          }).join("")
+          : `<tr><td colspan="4" class="py-6 text-center text-xs text-stone-400">${emptyMsg}</td></tr>`;
+      }
+
+      $("map-search").addEventListener("input", renderKnown);
+
+      document.querySelector('[data-page="mappings"]').addEventListener("click", async (e) => {
+        const fill = e.target.closest("[data-fill]");
+        if (fill) {
+          $("map-kind").value = fill.dataset.kind;
+          $("map-openid").value = fill.dataset.openid;
+          $("map-id").value = "";
+          $("map-id").focus();
+          return;
+        }
+        const unbind = e.target.closest("[data-unbind]");
+        if (unbind) {
+          if (!confirm("确定解除这条自定义映射吗？")) return;
+          try {
+            await api("/api/mappings", {
+              method: "DELETE",
+              body: JSON.stringify({ kind: unbind.dataset.kind, openid: unbind.dataset.openid }),
+            });
+            toast("已解除映射");
+            mappings = await api("/api/mappings");
+            renderMappings();
+          } catch (err) {
+            if (err instanceof Unauthorized) return toLogin();
+            toast(err.message, true);
+          }
+        }
+      });
+
+      $("map-form").addEventListener("submit", async (e) => {
+        e.preventDefault();
+        try {
+          await api("/api/mappings", {
+            method: "POST",
+            body: JSON.stringify({
+              kind: $("map-kind").value,
+              openid: $("map-openid").value.trim(),
+              id: Number($("map-id").value),
+            }),
+          });
+          $("map-openid").value = "";
+          $("map-id").value = "";
+          toast("绑定已生效");
+          mappings = await api("/api/mappings");
+          renderMappings();
+        } catch (err) {
+          if (err instanceof Unauthorized) return toLogin();
+          toast(err.message, true);
+        }
+      });
+
+      /* ---------- 独立修改密码（主页面） ---------- */
+      $("sys-pwd-form").addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const p1 = $("sys-new-pwd").value.trim();
+        const p2 = $("sys-confirm-pwd").value.trim();
+        if (p1 !== p2) { toast("两次输入的密码不一致", true); return; }
+        try {
+          await api("/api/auth/change-password", { method: "POST", body: JSON.stringify({ new_password: p1 }) });
+          token = p1;
+          sessionStorage.setItem(TOKEN_KEY, token);
+          $("sys-new-pwd").value = "";
+          $("sys-confirm-pwd").value = "";
+          toast("密码已更新");
+          await loadAll();
+        } catch (err) {
+          if (err instanceof Unauthorized) return toLogin();
+          toast(err.message, true);
+        }
+      });
+
+      /* ---------- 初始化向导（Step 1 改密码 -> Step 2 QQ 配置） ---------- */
+      function showInitStep(step) {
+        showView("init");
+        $("init-step-1").hidden = step !== 1;
+        $("init-step-2").hidden = step !== 2;
+
+        const s1 = $("step-ind-1");
+        const s2 = $("step-ind-2");
+        if (step === 1) {
+          s1.className = "flex items-center gap-2 font-medium text-stone-900";
+          s1.querySelector("span").className = "w-5 h-5 rounded-full flex items-center justify-center bg-stone-900 text-white text-[11px]";
+          s2.className = "flex items-center gap-2 text-stone-400";
+          s2.querySelector("span").className = "w-5 h-5 rounded-full flex items-center justify-center border border-stone-300 text-[11px]";
+          $("init-new-pwd").focus();
+        } else {
+          s1.className = "flex items-center gap-2 text-stone-500";
+          s1.querySelector("span").className = "w-5 h-5 rounded-full flex items-center justify-center bg-emerald-600 text-white text-[11px]";
+          s2.className = "flex items-center gap-2 font-medium text-stone-900";
+          s2.querySelector("span").className = "w-5 h-5 rounded-full flex items-center justify-center bg-stone-900 text-white text-[11px]";
+          $("init-wh-bind").value = configResp.config.qq.webhook_bind || "127.0.0.1:8080";
+          $("init-wh-path").value = configResp.config.qq.webhook_path || "/qq/webhook";
+          $("init-appid").focus();
+        }
+      }
+
+      $("init-secret-mode-btn").addEventListener("click", () => {
+        initSecretMode = initSecretMode === "literal" ? "env" : "literal";
+        const isEnv = initSecretMode === "env";
+        $("init-secret-val").hidden = isEnv;
+        $("init-secret-val").required = !isEnv;
+        $("init-secret-env").hidden = !isEnv;
+        $("init-secret-env").required = isEnv;
+        if (isEnv && !$("init-secret-env").value.trim()) {
+          $("init-secret-env").value = "QBRIDGE_QQ_SECRET";
+        }
+        $("init-secret-mode-btn").textContent = isEnv ? "改为直接填写" : "改用环境变量";
+      });
+
+      $("init-source").addEventListener("change", () => {
+        const isWebhook = $("init-source").value === "webhook";
+        $("init-gateway-box").hidden = isWebhook;
+        $("init-webhook-box").hidden = !isWebhook;
+      });
+
+      $("init-pwd-form").addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const p1 = $("init-new-pwd").value.trim();
+        const p2 = $("init-confirm-pwd").value.trim();
+        $("init-pwd-error").hidden = true;
+        if (p1.length < 6) {
+          $("init-pwd-error").textContent = "新密码长度至少为 6 位。";
+          $("init-pwd-error").hidden = false;
+          return;
+        }
+        if (p1 !== p2) {
+          $("init-pwd-error").textContent = "两次输入的密码不一致。";
+          $("init-pwd-error").hidden = false;
+          return;
+        }
+        const btn = $("init-pwd-submit");
+        btn.disabled = true;
+        try {
+          await api("/api/auth/change-password", { method: "POST", body: JSON.stringify({ new_password: p1 }) });
+          token = p1;
+          sessionStorage.setItem(TOKEN_KEY, token);
+          $("init-new-pwd").value = "";
+          $("init-confirm-pwd").value = "";
+          status.must_change_password = false;
+          toast("密码已修改，请继续配置 QQ 官方参数");
+          showInitStep(2);
+        } catch (err) {
+          if (err instanceof Unauthorized) return toLogin();
+          $("init-pwd-error").textContent = err.message;
+          $("init-pwd-error").hidden = false;
+        } finally {
+          btn.disabled = false;
+        }
+      });
+
+      $("init-qq-form").addEventListener("submit", async (e) => {
+        e.preventDefault();
+        $("init-qq-error").hidden = true;
+        const c = structuredClone(configResp.config);
+        c.http_enabled = false;
+        c.forward_ws_enabled = false;
+        c.reverse_ws = [];
+        c.http_post = [];
+        c.qq.app_id = $("init-appid").value.trim();
+        c.qq.secret = initSecretMode === "env"
+          ? { mode: "env", env: $("init-secret-env").value.trim() }
+          : { mode: "literal", value: $("init-secret-val").value, configured: false };
+        c.qq.source = $("init-source").value;
+        c.qq.intents = [...document.querySelectorAll("[data-init-intent]")].filter((cb) => cb.checked).map((cb) => cb.dataset.initIntent);
+        c.qq.webhook_bind = $("init-wh-bind").value.trim();
+        c.qq.webhook_path = $("init-wh-path").value.trim();
+        c.web.enabled = true;
+
+        const btn = $("init-qq-submit");
+        btn.disabled = true;
+        btn.textContent = "正在启动…";
+        try {
+          await api("/api/config", { method: "PUT", body: JSON.stringify(c) });
+          toast("初始化完成，正在启动 QBridge");
+          await waitForReload();
+          location.hash = "#overview";
+        } catch (err) {
+          if (err instanceof Unauthorized) return toLogin();
+          $("init-qq-error").textContent = err.message;
+          $("init-qq-error").hidden = false;
+        } finally {
+          btn.disabled = false;
+          btn.textContent = "保存并启动";
+        }
+      });
+
+      /* ---------- 路由与登录 ---------- */
+      function route() {
+        let page = location.hash.replace("#", "");
+        if (!PAGES.includes(page)) page = "overview";
+        document.querySelectorAll("[data-page]").forEach((el) => { el.hidden = el.dataset.page !== page; });
+        document.querySelectorAll(".nav-link").forEach((a) => {
+          const active = a.getAttribute("href") === "#" + page;
+          a.classList.toggle("bg-stone-100", active);
+          a.classList.toggle("text-stone-900", active);
+          a.classList.toggle("font-medium", active);
+        });
+      }
+
+      window.addEventListener("hashchange", route);
+
+      async function loadAll() {
+        const [s, c, m] = await Promise.all([api("/api/status"), api("/api/config"), api("/api/mappings")]);
+        status = s;
+        configResp = c;
+        mappings = m;
+
+        if (s.must_change_password) {
+          showInitStep(1);
+          return;
+        }
+        if (s.mode === "setup" && c.is_default && !s.config_exists) {
+          showInitStep(2);
+          return;
+        }
+        showView("app");
+        renderOverview();
+        renderMappings();
+        if (!dirty) fillSettings(c.config);
+        route();
+      }
+
+      async function toLogin(msg = "") {
+        token = "";
+        sessionStorage.removeItem(TOKEN_KEY);
+        $("login-error").hidden = !msg;
+        $("login-error").textContent = msg;
+        showView("login");
+        $("login-password").focus();
+        try {
+          const h = await (await fetch("/api/health")).json();
+          $("login-lead").textContent = h.must_change_password
+            ? "输入启动日志中的初始密码开始初始化。"
+            : "输入管理密码以继续。";
+        } catch (_) {
+          $("login-lead").textContent = "无法连接到 QBridge。";
+        }
+      }
+
+      $("login-form").addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const val = $("login-password").value.trim();
+        if (!val) return;
+        token = val;
+        try {
+          await loadAll();
+          sessionStorage.setItem(TOKEN_KEY, token);
+          $("login-password").value = "";
+        } catch (err) {
+          toLogin(err instanceof Unauthorized ? "密码不正确。" : err.message);
+        }
+      });
+
+      $("btn-refresh").addEventListener("click", async () => {
+        try { await loadAll(); toast("已刷新"); } catch (err) {
+          if (err instanceof Unauthorized) return toLogin();
+          toast(err.message, true);
+        }
+      });
+
+      $("btn-reload").addEventListener("click", async () => {
+        try {
+          await api("/api/restart", { method: "POST" });
+          toast("正在重新加载");
+          await waitForReload();
+        } catch (err) {
+          if (err instanceof Unauthorized) return toLogin();
+          toast(err.message, true);
+        }
+      });
+
+      $("btn-logout").addEventListener("click", () => toLogin());
+      $("init-logout").addEventListener("click", () => toLogin());
+
+      (async () => {
+        if (!token) return toLogin();
+        try { await loadAll(); } catch (_) { toLogin(); }
+      })();
+    })();
+  </script>
+</body>
+</html>

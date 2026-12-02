@@ -236,7 +236,7 @@ secret = "s"
         Err(Error::Invalid(message)) if message.contains("self_id")
     ));
 
-    let no_listener = Config::parse(
+    let no_transport = Config::parse(
         r#"
 self_id = 1
 
@@ -245,11 +245,13 @@ app_id = "1"
 secret = "s"
 "#,
     )
+    .unwrap()
+    .resolve()
     .unwrap();
-    assert!(matches!(
-        no_listener.resolve(),
-        Err(Error::Invalid(message)) if message.contains("OB11 transport")
-    ));
+    assert!(no_transport.http_bind.is_none());
+    assert!(no_transport.forward_ws_bind.is_none());
+    assert!(no_transport.reverse_ws.is_empty());
+    assert!(no_transport.http_post.is_empty());
 
     let bad_queue = Config::parse(
         r#"
@@ -546,4 +548,53 @@ admin_openids = ["ADMIN_OPENID_1", "ADMIN-2"]
             "expected invalid config for:\n{invalid}"
         );
     }
+}
+
+#[test]
+fn example_config_and_starter_template_disable_all_ob11_transports() {
+    let example = Config::parse(include_str!("../../../qbridge.example.toml")).unwrap();
+    assert!(example.http.is_none());
+    assert!(example.forward_ws.is_none());
+    assert!(example.reverse_ws.is_empty());
+    assert!(example.http_post.is_empty());
+
+    let starter = Config::starter_template("127.0.0.1:5780".parse().unwrap());
+    assert!(starter.http.is_none());
+    assert!(starter.forward_ws.is_none());
+    assert!(starter.reverse_ws.is_empty());
+    assert!(starter.http_post.is_empty());
+    assert!(starter.web.as_ref().unwrap().enabled);
+}
+
+#[test]
+fn serializes_and_saves_config_with_web_and_env_secrets() {
+    let dir = std::env::temp_dir().join(format!("qbridge-config-save-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("qbridge.toml");
+
+    let mut cfg = Config::starter_template("127.0.0.1:5780".parse().unwrap());
+    cfg.access_token = Some(qbridge::config::Secret::Env(qbridge::config::EnvRef {
+        env: "QBRIDGE_TOKEN".into(),
+    }));
+    cfg.qq.app_id = "102030405".into();
+    cfg.qq.secret = qbridge::config::Secret::Literal("qq-secret".into());
+    cfg.http_post.push(qbridge::config::HttpPostConfig {
+        url: "http://127.0.0.1:8081/".into(),
+        timeout_ms: 5000,
+        secret: Some(qbridge::config::Secret::Env(qbridge::config::EnvRef {
+            env: "QBRIDGE_POST_SECRET".into(),
+        })),
+    });
+    cfg.web = Some(qbridge::config::WebConfig {
+        enabled: true,
+        bind: "127.0.0.1:5780".parse().unwrap(),
+        token: Some(qbridge::config::Secret::Literal("my-web-pass".into())),
+    });
+
+    cfg.save(&path).unwrap();
+    let reloaded = Config::load(&path).unwrap();
+    assert_eq!(reloaded.qq.app_id, "102030405");
+    assert!(reloaded.web.as_ref().unwrap().enabled);
+    assert_eq!(reloaded.http_post.len(), 1);
+    let _ = std::fs::remove_dir_all(dir);
 }

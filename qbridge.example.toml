@@ -3,7 +3,7 @@
 #
 # OB11 通用设置和四种传输分别配置：
 #   HTTP、HTTP POST、正向 WebSocket、反向 WebSocket
-# 至少启用一种传输。只用反向 WebSocket 或 HTTP POST 时可省略两个监听段。
+# 默认四种 OB11 传输均禁用；按需取消下方对应段落的注释，或在 Web 管理面板中手动开启。
 
 # ---- OB11 通用设置，必须放在任何表之前 ----
 self_id = 10000
@@ -11,28 +11,26 @@ access_token = { env = "QBRIDGE_TOKEN" }   # 留空或删除表示不鉴权
 message_format = "array"                   # array | string
 heartbeat_ms = 15000                       # 0 表示关闭
 
-# ---- HTTP API ----
-# 使用其他下游传输时可删除整个 [http] 段。
-[http]
-bind = "127.0.0.1:5700"
-
-# ---- 正向 WebSocket ----
-# 需要正向 WS 就保留本段；整段注释掉即关闭。
-# bind 省略时与 [http] 共用监听地址；没有 [http] 时默认 127.0.0.1:5700。
-[forward_ws]
+# ---- HTTP API（默认禁用）----
+# [http]
 # bind = "127.0.0.1:5700"
 
-# ---- 反向 WebSocket；可以配置多条 ----
-[[reverse_ws]]
-url = "ws://127.0.0.1:6700/onebot/v11/ws"
-role = "universal"                         # universal | api | event
-reconnect_ms = 3000
+# ---- 正向 WebSocket（默认禁用）----
+# bind 省略时与 [http] 共用监听地址；没有 [http] 时默认 127.0.0.1:5700。
+# [forward_ws]
+# bind = "127.0.0.1:5700"
 
-# ---- HTTP POST 上报；可以配置多条 ----
-[[http_post]]
-url = "http://127.0.0.1:5701/"
-secret = { env = "QBRIDGE_POST_SECRET" }   # 可删除以关闭 X-Signature
-timeout_ms = 5000
+# ---- 反向 WebSocket（默认禁用，可以配置多条）----
+# [[reverse_ws]]
+# url = "ws://127.0.0.1:6700/onebot/v11/ws"
+# role = "universal"                         # universal | api | event
+# reconnect_ms = 3000
+
+# ---- HTTP POST 上报（默认禁用，可以配置多条）----
+# [[http_post]]
+# url = "http://127.0.0.1:5701/"
+# secret = { env = "QBRIDGE_POST_SECRET" }   # 可删除以关闭 X-Signature
+# timeout_ms = 5000
 
 # ---- QQ 官方账号 ----
 [qq]
@@ -82,3 +80,11 @@ sent_ttl_secs = 3600                       # 机器人发出消息缓存时长�
 profile_ttl_secs = 600                     # 群成员资料缓存时长（秒）
 stream_ttl_secs = 300                      # 单聊流式消息会话空闲超时（秒）
 cleanup_interval_secs = 60                 # 定期清理过期缓存间隔（秒）
+
+# ---- Web 管理面板（可选）----
+# 配置文件不存在时，QBridge 会自动进入 Web 初始化模式（监听 QBRIDGE_WEB_BIND 或 127.0.0.1:5780）。
+# 省略整个 [web] 段时默认关闭（可用环境变量 QBRIDGE_WEB_ENABLED=true 开启）。
+# [web]
+# enabled = true
+# bind = "127.0.0.1:5780"
+# token = { env = "QBRIDGE_WEB_TOKEN" }

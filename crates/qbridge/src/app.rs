@@ -1,11 +1,12 @@
-//! 应用组装、事件泵与进程内重启。
+//! 应用组装、事件泵、Web 初始化模式与进程内重启。
 
 use crate::{
     bridge::Bridge,
-    config::ResolvedConfig,
+    config::{Config, ResolvedConfig, ResolvedWeb},
     error::ActionError,
     server::{self, ActionOutcome, CallContext, Handler, Hub, HubOptions, reverse::ReverseConfig},
-    store::Store,
+    store::{CustomMappings, Store},
+    web::{self, RuntimeState, WebState},
 };
 use async_trait::async_trait;
 use futures_util::StreamExt;
@@ -18,7 +19,8 @@ use qbridge_qq::{
 };
 use serde_json::Value;
 use std::{
-    path::PathBuf,
+    net::SocketAddr,
+    path::{Path, PathBuf},
     sync::{Arc, atomic::AtomicBool},
     time::Duration,
 };
@@ -34,7 +36,15 @@ pub struct Endpoints {
     pub token_url: Option<String>,
 }
 
-/// 加载配置并运行，直到收到退出信号。`set_restart` 会在进程内重新组装。
+/// 启动选项（测试可覆盖 Web 监听地址与初始密码，避免污染进程环境变量）。
+#[derive(Debug, Clone, Default)]
+pub struct StartupOptions {
+    pub endpoints: Endpoints,
+    pub web_bind_override: Option<SocketAddr>,
+    pub web_token_override: Option<String>,
+}
+
+/// 加载配置并运行，直到收到退出信号。配置文件缺失或无效时自动进入 Web 初始化模式。
 pub async fn run(config_path: PathBuf) -> Result<(), AppError> {
     run_with_endpoints(config_path, Endpoints::default()).await
 }
@@ -43,16 +53,15 @@ pub async fn run_with_endpoints(
     config_path: PathBuf,
     endpoints: Endpoints,
 ) -> Result<(), AppError> {
-    loop {
-        let config = crate::config::Config::load(&config_path)?.resolve()?;
-        match run_once(&config, &endpoints, None).await? {
-            Outcome::Stop => return Ok(()),
-            Outcome::Restart(delay) => {
-                tracing::info!(delay_ms = delay, "restarting QBridge in process");
-                tokio::time::sleep(Duration::from_millis(delay)).await;
-            }
-        }
-    }
+    run_with_options(
+        config_path,
+        StartupOptions {
+            endpoints,
+            ..StartupOptions::default()
+        },
+        None,
+    )
+    .await
 }
 
 /// 可由调用方取消的运行入口，用于端到端测试或嵌入其它运行时。
@@ -61,17 +70,353 @@ pub async fn run_until(
     endpoints: Endpoints,
     stop: CancellationToken,
 ) -> Result<(), AppError> {
-    loop {
-        if stop.is_cancelled() {
-            return Ok(());
+    run_with_options(
+        config_path,
+        StartupOptions {
+            endpoints,
+            ..StartupOptions::default()
+        },
+        Some(stop),
+    )
+    .await
+}
+
+pub async fn run_with_options(
+    config_path: PathBuf,
+    options: StartupOptions,
+    stop: Option<CancellationToken>,
+) -> Result<(), AppError> {
+    let (reload_tx, mut reload_rx) = mpsc::channel::<u64>(4);
+    let mut web_manager = WebManager::new(
+        config_path.clone(),
+        options.web_bind_override,
+        options.web_token_override,
+        reload_tx,
+    );
+    let mut last_error: Option<String> = None;
+
+    let result = loop {
+        if stop.as_ref().is_some_and(CancellationToken::is_cancelled) {
+            break Ok(());
         }
-        let config = crate::config::Config::load(&config_path)?.resolve()?;
-        match run_once(&config, &endpoints, Some(&stop)).await? {
-            Outcome::Stop => return Ok(()),
-            Outcome::Restart(delay) => {
-                tokio::time::sleep(Duration::from_millis(delay)).await;
+        while reload_rx.try_recv().is_ok() {}
+
+        match load_resolved(&config_path) {
+            Ok(config) => {
+                let web_enabled = config.web.enabled;
+                if web_enabled {
+                    let mut web_cfg = config.web.clone();
+                    if let Some(bind) = web_manager.bind_override {
+                        web_cfg.bind = bind;
+                    }
+                    if let Err(error) = web_manager
+                        .ensure(
+                            Some(web_cfg),
+                            false,
+                            RuntimeState::Setup { last_error: None },
+                        )
+                        .await
+                    {
+                        break Err(error);
+                    }
+                } else {
+                    web_manager.stop().await;
+                }
+
+                match run_once(
+                    &config,
+                    &options.endpoints,
+                    stop.as_ref(),
+                    &web_manager,
+                    &mut reload_rx,
+                )
+                .await
+                {
+                    Ok(Outcome::Stop) => break Ok(()),
+                    Ok(Outcome::Restart(delay)) => {
+                        last_error = None;
+                        tracing::info!(delay_ms = delay, "restarting QBridge in process");
+                        if sleep_or_stop(Duration::from_millis(delay), stop.as_ref()).await {
+                            break Ok(());
+                        }
+                    }
+                    Err(error) => {
+                        if web_enabled {
+                            tracing::warn!(
+                                reason = %error,
+                                "QBridge runtime failed; entering Web recovery mode"
+                            );
+                            last_error = Some(error.to_string());
+                            web_manager
+                                .set_runtime(RuntimeState::Setup {
+                                    last_error: last_error.clone(),
+                                })
+                                .await;
+                            match wait_for_setup_reload(&mut reload_rx, stop.as_ref()).await {
+                                Outcome::Stop => break Ok(()),
+                                Outcome::Restart(delay) => {
+                                    if sleep_or_stop(Duration::from_millis(delay), stop.as_ref())
+                                        .await
+                                    {
+                                        break Ok(());
+                                    }
+                                }
+                            }
+                        } else {
+                            break Err(error);
+                        }
+                    }
+                }
+            }
+            Err(load_error) => {
+                let (init_mode, setup_error) = match &load_error {
+                    ConfigLoadError::Missing => (true, None),
+                    ConfigLoadError::Other(message) => (false, Some(message.clone())),
+                };
+                if let Some(message) = &setup_error {
+                    tracing::warn!(
+                        reason = %message,
+                        "configuration invalid; starting Web setup mode"
+                    );
+                } else {
+                    tracing::info!(
+                        config_path = %config_path.display(),
+                        "configuration file not found; starting Web initialization mode"
+                    );
+                }
+                let bind = web_manager
+                    .bind_override
+                    .unwrap_or_else(crate::config::default_web_bind);
+                let setup_web = ResolvedWeb {
+                    enabled: true,
+                    bind,
+                    token: crate::config::env_web_token(),
+                };
+                if let Err(error) = web_manager
+                    .ensure(
+                        Some(setup_web),
+                        init_mode,
+                        RuntimeState::Setup {
+                            last_error: setup_error.or(last_error.take()),
+                        },
+                    )
+                    .await
+                {
+                    break Err(error);
+                }
+                match wait_for_setup_reload(&mut reload_rx, stop.as_ref()).await {
+                    Outcome::Stop => break Ok(()),
+                    Outcome::Restart(delay) => {
+                        if sleep_or_stop(Duration::from_millis(delay), stop.as_ref()).await {
+                            break Ok(());
+                        }
+                    }
+                }
             }
         }
+    };
+
+    web_manager.stop().await;
+    result
+}
+
+enum ConfigLoadError {
+    Missing,
+    Other(String),
+}
+
+fn load_resolved(config_path: &Path) -> Result<ResolvedConfig, ConfigLoadError> {
+    let config = match Config::load(config_path) {
+        Ok(config) => config,
+        Err(crate::config::Error::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Err(ConfigLoadError::Missing);
+        }
+        Err(error) => return Err(ConfigLoadError::Other(error.to_string())),
+    };
+    let resolved = config
+        .resolve()
+        .map_err(|error| ConfigLoadError::Other(error.to_string()))?;
+    CustomMappings::load(&resolved.mapping_file, resolved.self_id)
+        .map_err(|error| ConfigLoadError::Other(error.to_string()))?;
+    Ok(resolved)
+}
+
+struct ActiveWeb {
+    bind: SocketAddr,
+    state: WebState,
+    cancel: CancellationToken,
+    task: tokio::task::JoinHandle<()>,
+}
+
+struct WebManager {
+    config_path: PathBuf,
+    fallback_token: String,
+    bind_override: Option<SocketAddr>,
+    token_override: Option<String>,
+    reload_tx: mpsc::Sender<u64>,
+    active: Option<ActiveWeb>,
+}
+
+impl WebManager {
+    fn new(
+        config_path: PathBuf,
+        bind_override: Option<SocketAddr>,
+        token_override: Option<String>,
+        reload_tx: mpsc::Sender<u64>,
+    ) -> Self {
+        Self {
+            config_path,
+            fallback_token: web::generate_token(),
+            bind_override,
+            token_override,
+            reload_tx,
+            active: None,
+        }
+    }
+
+    async fn ensure(
+        &mut self,
+        desired: Option<ResolvedWeb>,
+        init_mode: bool,
+        runtime: RuntimeState,
+    ) -> Result<(), AppError> {
+        let Some(web_cfg) = desired else {
+            self.stop().await;
+            return Ok(());
+        };
+        let (configured_token, auto_generated) = if let Some(token) = web_cfg.token {
+            (Some(token), false)
+        } else if let Some(token) = &self.token_override {
+            (Some(token.clone()), false)
+        } else if let Some(token) = crate::config::env_web_token() {
+            (Some(token), false)
+        } else {
+            (None, true)
+        };
+
+        if let Some(active) = &self.active
+            && active.bind == web_cfg.bind
+        {
+            if !init_mode && let Some(token) = configured_token {
+                active.state.set_token(token).await;
+                active.state.set_must_change_password(false);
+                active.state.set_persist_session_token(false);
+            }
+            active.state.set_runtime(runtime).await;
+            return Ok(());
+        }
+
+        let (prev_token, prev_must_change) = match &self.active {
+            Some(active) => (
+                Some(active.state.token().await),
+                Some(active.state.must_change_password()),
+            ),
+            None => (None, None),
+        };
+        self.stop().await;
+
+        let token = if init_mode {
+            prev_token
+                .or(configured_token)
+                .unwrap_or_else(|| self.fallback_token.clone())
+        } else {
+            configured_token
+                .or(prev_token)
+                .unwrap_or_else(|| self.fallback_token.clone())
+        };
+        let must_change_password = prev_must_change.unwrap_or(init_mode);
+        let persist_session_token = init_mode || auto_generated;
+
+        let listener = TcpListener::bind(web_cfg.bind).await?;
+        let actual_bind = listener.local_addr()?;
+        print_web_banner(
+            actual_bind,
+            init_mode,
+            auto_generated.then_some(token.as_str()),
+        );
+        let state = WebState::new(
+            self.config_path.clone(),
+            actual_bind,
+            token,
+            must_change_password,
+            persist_session_token,
+            runtime,
+            self.reload_tx.clone(),
+        );
+        let cancel = CancellationToken::new();
+        let task = tokio::spawn({
+            let state = state.clone();
+            let cancel = cancel.clone();
+            async move {
+                if let Err(error) = web::serve_listener(state, listener, cancel).await {
+                    tracing::warn!(reason = %error, "QBridge Web UI server stopped with error");
+                }
+            }
+        });
+        self.active = Some(ActiveWeb {
+            bind: web_cfg.bind,
+            state,
+            cancel,
+            task,
+        });
+        Ok(())
+    }
+
+    async fn set_runtime(&self, runtime: RuntimeState) {
+        if let Some(active) = &self.active {
+            active.state.set_runtime(runtime).await;
+        }
+    }
+
+    async fn stop(&mut self) {
+        if let Some(active) = self.active.take() {
+            active.cancel.cancel();
+            let _ = tokio::time::timeout(Duration::from_secs(5), active.task).await;
+        }
+    }
+}
+
+fn print_web_banner(bind: SocketAddr, init_mode: bool, auto_generated_token: Option<&str>) {
+    println!("============================================================");
+    println!("QBridge Web UI listening at http://{bind}");
+    if init_mode {
+        println!("  Mode:             initialization (no configuration file found)");
+        if let Some(token) = auto_generated_token {
+            println!("  Initial Password: {token}");
+        } else {
+            println!("  Initial Password: (configured via environment)");
+        }
+        println!("  Notice:           Change the password on first login to continue.");
+    } else {
+        println!("  Mode:  management");
+        if let Some(token) = auto_generated_token {
+            println!("  Token: {token}");
+        } else {
+            println!("  Token: (configured via config/environment)");
+        }
+    }
+    println!("============================================================");
+}
+
+async fn wait_for_setup_reload(
+    reload_rx: &mut mpsc::Receiver<u64>,
+    stop: Option<&CancellationToken>,
+) -> Outcome {
+    tokio::select! {
+        _ = shutdown_signal() => Outcome::Stop,
+        _ = wait_for_stop(stop) => Outcome::Stop,
+        delay = reload_rx.recv() => Outcome::Restart(delay.unwrap_or(0)),
+    }
+}
+
+async fn sleep_or_stop(duration: Duration, stop: Option<&CancellationToken>) -> bool {
+    if duration.is_zero() {
+        return stop.is_some_and(CancellationToken::is_cancelled);
+    }
+    tokio::select! {
+        _ = tokio::time::sleep(duration) => false,
+        _ = shutdown_signal() => true,
+        _ = wait_for_stop(stop) => true,
     }
 }
 
@@ -139,13 +484,15 @@ async fn run_once(
     config: &ResolvedConfig,
     endpoints: &Endpoints,
     stop: Option<&CancellationToken>,
+    web_manager: &WebManager,
+    web_reload_rx: &mut mpsc::Receiver<u64>,
 ) -> Result<Outcome, AppError> {
     let store = Store::open_with_identity(
         &config.storage_path,
         &config.qq.app_id,
         config.identity.clone(),
     )?;
-    let custom_mappings = crate::store::CustomMappings::load(&config.mapping_file, config.self_id)?;
+    let custom_mappings = CustomMappings::load(&config.mapping_file, config.self_id)?;
     store.apply_custom_mappings(&custom_mappings).await?;
     let qq = Arc::new(match (&endpoints.api_base, &endpoints.token_url) {
         (Some(api_base), Some(token_url)) => {
@@ -285,17 +632,28 @@ async fn run_once(
             }
         }
     });
+    web_manager
+        .set_runtime(RuntimeState::Running {
+            bridge: bridge.clone(),
+            hub: hub.clone(),
+            mapping_file: config.mapping_file.clone(),
+        })
+        .await;
     hub.publish_lifecycle(LifecycleType::Enable);
 
     let outcome = tokio::select! {
         _ = shutdown_signal() => Ok(Outcome::Stop),
         _ = wait_for_stop(stop) => Ok(Outcome::Stop),
         delay = restart_rx.recv() => Ok(Outcome::Restart(delay.unwrap_or(0))),
+        delay = web_reload_rx.recv() => Ok(Outcome::Restart(delay.unwrap_or(0))),
         _ = source_end_rx.recv() => Err("QQ event source terminated unexpectedly".to_string()),
         failure = http_failure_rx.recv(), if !http_tasks.is_empty() => Err(failure
             .unwrap_or_else(|| "OB11 HTTP server stopped unexpectedly".to_string())),
     };
 
+    web_manager
+        .set_runtime(RuntimeState::Setup { last_error: None })
+        .await;
     hub.publish_lifecycle(LifecycleType::Disable);
     tokio::time::sleep(Duration::from_millis(100)).await;
     cancel.cancel();

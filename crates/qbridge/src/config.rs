@@ -10,10 +10,11 @@ use crate::{
 };
 use qbridge_ob11::MessageFormat;
 use qbridge_qq::{Intents, ShardConfig};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::{
     net::SocketAddr,
     path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
     time::Duration,
 };
 use url::Url;
@@ -24,34 +25,37 @@ pub enum Error {
     Io(#[from] std::io::Error),
     #[error("invalid configuration: {0}")]
     Toml(#[from] toml::de::Error),
+    #[error("cannot serialize configuration: {0}")]
+    TomlSer(#[from] toml::ser::Error),
     #[error("environment variable {0} is not set")]
     MissingEnv(String),
     #[error("{0}")]
     Invalid(String),
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
     /// OB11 通用设置，不属于任何一种传输。
     pub self_id: i64,
     #[serde(default)]
-    pub access_token: Option<Secret>,
-    #[serde(default)]
     pub message_format: MessageFormatConfig,
     #[serde(default = "default_heartbeat_ms")]
     pub heartbeat_ms: u64,
+    /// `Secret::Env` 会序列化为 TOML 表，放在标量字段之后避免 ValueAfterTable。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access_token: Option<Secret>,
     /// 下游 HTTP API；省略该段表示不启用 HTTP API。
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub http: Option<HttpConfig>,
     /// 正向 WebSocket；省略整段表示不启用。
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub forward_ws: Option<ForwardWsConfig>,
     /// 反向 WebSocket，可以配置多条。
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reverse_ws: Vec<ReverseWsConfig>,
     /// HTTP POST 上报，可以配置多条。
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub http_post: Vec<HttpPostConfig>,
     pub qq: QqConfig,
     #[serde(default)]
@@ -62,25 +66,27 @@ pub struct Config {
     pub limits: Limits,
     #[serde(default)]
     pub cache: CacheConfig,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub web: Option<WebConfig>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct QqConfig {
     pub app_id: String,
-    pub secret: Secret,
     #[serde(default)]
     pub source: QqSource,
     #[serde(default = "default_intents")]
     pub intents: Vec<IntentName>,
     #[serde(default)]
     pub shards: ShardSetting,
-    #[serde(default)]
+    pub secret: Secret,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub webhook: Option<WebhookConfig>,
 }
 
 /// Gateway 分片配置：`"auto"`、总分片数 `N` 或单分片 `[id, count]`。
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(untagged)]
 pub enum ShardSetting {
     Mode(ShardMode),
@@ -94,14 +100,14 @@ impl Default for ShardSetting {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ShardMode {
     #[default]
     Auto,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum QqSource {
     #[default]
@@ -109,7 +115,7 @@ pub enum QqSource {
     Webhook,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum IntentName {
     GroupAndC2c,
@@ -125,14 +131,14 @@ fn default_intents() -> Vec<IntentName> {
     ]
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct WebhookConfig {
     pub bind: SocketAddr,
     pub path: String,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct IdentityConfig {
     #[serde(default)]
@@ -159,7 +165,7 @@ impl Default for IdentityConfig {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct IdentityCommandsConfig {
     #[serde(default)]
@@ -186,7 +192,7 @@ impl Default for IdentityCommandsConfig {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum IdentityMode {
     Sequence,
@@ -214,7 +220,7 @@ fn default_register_mapping_command() -> String {
     "/registermapping".into()
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct StorageConfig {
     #[serde(default = "default_storage_path")]
@@ -233,7 +239,7 @@ fn default_storage_path() -> PathBuf {
     PathBuf::from("data/qbridge.sqlite")
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum MessageFormatConfig {
     #[default]
@@ -245,7 +251,7 @@ fn default_heartbeat_ms() -> u64 {
     15_000
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct HttpConfig {
     #[serde(default = "default_http_bind")]
@@ -264,15 +270,15 @@ fn default_http_bind() -> SocketAddr {
     SocketAddr::from(([127, 0, 0, 1], 5700))
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ForwardWsConfig {
     /// 可选独立监听地址；省略时与 HTTP API 共用地址，没有 HTTP API 时默认 127.0.0.1:5700。
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bind: Option<SocketAddr>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReverseWsConfig {
     pub url: String,
@@ -282,7 +288,7 @@ pub struct ReverseWsConfig {
     pub reconnect_ms: u64,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ReverseRole {
     #[default]
@@ -295,21 +301,21 @@ fn default_reconnect_ms() -> u64 {
     3000
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct HttpPostConfig {
     pub url: String,
-    #[serde(default)]
-    pub secret: Option<Secret>,
     #[serde(default = "default_timeout_ms")]
     pub timeout_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret: Option<Secret>,
 }
 
 fn default_timeout_ms() -> u64 {
     5000
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Limits {
     #[serde(default = "default_body_limit")]
@@ -345,7 +351,7 @@ fn default_rate_limit_ms() -> u64 {
     500
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct CacheConfig {
     #[serde(default = "default_inbound_ttl_secs")]
@@ -392,8 +398,49 @@ fn default_cleanup_interval_secs() -> u64 {
     60
 }
 
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct WebConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_web_bind")]
+    pub bind: SocketAddr,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token: Option<Secret>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+pub fn env_web_bind() -> Option<SocketAddr> {
+    std::env::var("QBRIDGE_WEB_BIND")
+        .ok()
+        .and_then(|value| value.trim().parse().ok())
+}
+
+pub fn default_web_bind() -> SocketAddr {
+    env_web_bind().unwrap_or_else(|| SocketAddr::from(([127, 0, 0, 1], 5780)))
+}
+
+pub fn env_web_enabled() -> Option<bool> {
+    let raw = std::env::var("QBRIDGE_WEB_ENABLED").ok()?;
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Some(true),
+        "0" | "false" | "no" | "off" => Some(false),
+        _ => None,
+    }
+}
+
+pub fn env_web_token() -> Option<String> {
+    std::env::var("QBRIDGE_WEB_TOKEN")
+        .ok()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+}
+
 /// 字符串或 `{ env = "NAME" }`。
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(untagged)]
 pub enum Secret {
     Literal(String),
@@ -406,7 +453,7 @@ impl std::fmt::Debug for Secret {
     }
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct EnvRef {
     pub env: String,
@@ -442,6 +489,14 @@ pub struct ResolvedConfig {
     pub http_post: Vec<ResolvedHttpPost>,
     pub limits: ResolvedLimits,
     pub cache: ResolvedCache,
+    pub web: ResolvedWeb,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedWeb {
+    pub enabled: bool,
+    pub bind: SocketAddr,
+    pub token: Option<String>,
 }
 
 pub struct ResolvedQq {
@@ -532,6 +587,73 @@ impl Config {
 
     pub fn parse(text: &str) -> Result<Self, Error> {
         Ok(toml::from_str(text)?)
+    }
+
+    /// 供无配置文件首次初始化使用的默认模板（OB11 四种传输方式默认全部禁用）。
+    pub fn starter_template(web_bind: SocketAddr) -> Self {
+        let webhook_ip = if web_bind.ip().is_unspecified() {
+            [0, 0, 0, 0]
+        } else {
+            [127, 0, 0, 1]
+        };
+        Self {
+            self_id: 10_000,
+            message_format: MessageFormatConfig::Array,
+            heartbeat_ms: default_heartbeat_ms(),
+            access_token: None,
+            http: None,
+            forward_ws: None,
+            reverse_ws: Vec::new(),
+            http_post: Vec::new(),
+            qq: QqConfig {
+                app_id: String::new(),
+                source: QqSource::Gateway,
+                intents: default_intents(),
+                shards: ShardSetting::default(),
+                secret: Secret::Literal(String::new()),
+                webhook: Some(WebhookConfig {
+                    bind: SocketAddr::from((webhook_ip, 8080)),
+                    path: "/qq/webhook".into(),
+                }),
+            },
+            storage: StorageConfig::default(),
+            identity: IdentityConfig::default(),
+            limits: Limits::default(),
+            cache: CacheConfig::default(),
+            web: Some(WebConfig {
+                enabled: true,
+                bind: web_bind,
+                token: None,
+            }),
+        }
+    }
+
+    pub fn to_toml_string(&self) -> Result<String, Error> {
+        Ok(toml::to_string_pretty(self)?)
+    }
+
+    /// 原子写入配置文件（同目录临时文件 + rename）。
+    pub fn save(&self, path: &Path) -> Result<(), Error> {
+        if let Some(parent) = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+        let content = self.to_toml_string()?;
+        static NEXT_TMP: AtomicU64 = AtomicU64::new(1);
+        let id = NEXT_TMP.fetch_add(1, Ordering::Relaxed);
+        let file_name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("qbridge.toml");
+        let tmp_path = path.with_file_name(format!(".{file_name}.{}.{id}.tmp", std::process::id()));
+        std::fs::write(&tmp_path, content)?;
+        if let Err(error) = std::fs::rename(&tmp_path, path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(Error::Io(error));
+        }
+        Ok(())
     }
 
     pub fn resolve(&self) -> Result<ResolvedConfig, Error> {
@@ -639,15 +761,6 @@ impl Config {
                 "cache TTLs and cleanup_interval_secs must be positive".into(),
             ));
         }
-        if self.http.is_none()
-            && self.forward_ws.is_none()
-            && self.reverse_ws.is_empty()
-            && self.http_post.is_empty()
-        {
-            return Err(Error::Invalid(
-                "at least one OB11 transport (http, forward_ws, reverse_ws, or http_post) must be configured".into(),
-            ));
-        }
         let mut reverse_ws = Vec::new();
         for target in &self.reverse_ws {
             let url = Url::parse(&target.url)
@@ -696,6 +809,21 @@ impl Config {
                 timeout: Duration::from_millis(target.timeout_ms),
             });
         }
+        let web = match &self.web {
+            Some(web) => ResolvedWeb {
+                enabled: web.enabled,
+                bind: web.bind,
+                token: match &web.token {
+                    Some(secret) => Some(secret.resolve("web.token")?),
+                    None => env_web_token(),
+                },
+            },
+            None => ResolvedWeb {
+                enabled: env_web_enabled().unwrap_or(false),
+                bind: default_web_bind(),
+                token: env_web_token(),
+            },
+        };
         Ok(ResolvedConfig {
             qq: ResolvedQq {
                 app_id: app_id.to_owned(),
@@ -746,6 +874,7 @@ impl Config {
                 stream_ttl_secs: self.cache.stream_ttl_secs,
                 cleanup_interval: Duration::from_secs(self.cache.cleanup_interval_secs),
             },
+            web,
         })
     }
 }
