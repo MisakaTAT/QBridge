@@ -174,9 +174,11 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          mkdir -p docker-context/amd64 docker-context/arm64
-          tar -xzf "artifacts/qbridge-${GITHUB_REF_NAME}-x86_64-unknown-linux-musl.tar.gz" -C docker-context/amd64 qbridge
-          tar -xzf "artifacts/qbridge-${GITHUB_REF_NAME}-aarch64-unknown-linux-musl.tar.gz" -C docker-context/arm64 qbridge
+          mkdir -p docker-context/amd64 docker-context/arm64 tmp/amd64 tmp/arm64
+          tar -xzf "artifacts/qbridge-${GITHUB_REF_NAME}-x86_64-unknown-linux-musl.tar.gz" -C tmp/amd64
+          tar -xzf "artifacts/qbridge-${GITHUB_REF_NAME}-aarch64-unknown-linux-musl.tar.gz" -C tmp/arm64
+          cp tmp/amd64/qbridge docker-context/amd64/qbridge
+          cp tmp/arm64/qbridge docker-context/arm64/qbridge
           cp qbridge.example.toml docker-context/qbridge.example.toml
           chmod +x docker-context/amd64/qbridge docker-context/arm64/qbridge
           docker-context/amd64/qbridge --version
