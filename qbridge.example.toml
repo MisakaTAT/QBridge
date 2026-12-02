@@ -6,54 +6,55 @@
 # 默认四种 OB11 传输均禁用；按需取消下方对应段落的注释，或在 Web 管理面板中手动开启。
 
 # ---- OB11 通用设置，必须放在任何表之前 ----
-self_id = 10000
-access_token = { env = "QBRIDGE_TOKEN" }   # 留空或删除表示不鉴权
-message_format = "array"                   # array | string
-heartbeat_ms = 15000                       # 0 表示关闭
+self_id = 10000                            # 机器人虚拟 QQ 号（正整数），上报给下游 OB11 的 self_id
+access_token = { env = "QBRIDGE_TOKEN" }   # OB11 鉴权密钥；留空或删除表示不鉴权
+message_format = "array"                   # 事件消息格式：array（消息段数组）| string（CQ 码字符串）
+heartbeat_ms = 15000                       # 心跳事件间隔（毫秒）；0 表示关闭
 
 # ---- HTTP API（默认禁用）----
 # [http]
-# bind = "127.0.0.1:5700"
+# bind = "127.0.0.1:5700"                  # HTTP API 监听地址；容器部署需改为 0.0.0.0:5700
 
 # ---- 正向 WebSocket（默认禁用）----
+# 提供 /（通用）、/api（仅动作）、/event（仅事件）端点。
 # bind 省略时与 [http] 共用监听地址；没有 [http] 时默认 127.0.0.1:5700。
 # [forward_ws]
-# bind = "127.0.0.1:5700"
+# bind = "127.0.0.1:5700"                  # 可选独立监听地址；容器部署需改为 0.0.0.0:5700
 
 # ---- 反向 WebSocket（默认禁用，可以配置多条）----
 # [[reverse_ws]]
-# url = "ws://127.0.0.1:6700/onebot/v11/ws"
-# role = "universal"                         # universal | api | event
-# reconnect_ms = 3000
+# url = "ws://127.0.0.1:6700/onebot/v11/ws" # 下游反向 WS 地址（ws:// 或 wss://）
+# role = "universal"                        # 连接角色：universal（通用）| api（仅动作）| event（仅事件）
+# reconnect_ms = 3000                       # 断线重连间隔（毫秒）
 
 # ---- HTTP POST 上报（默认禁用，可以配置多条）----
 # [[http_post]]
-# url = "http://127.0.0.1:5701/"
-# secret = { env = "QBRIDGE_POST_SECRET" }   # 可删除以关闭 X-Signature
-# timeout_ms = 5000
+# url = "http://127.0.0.1:5701/"           # 事件上报地址（http:// 或 https://）
+# secret = { env = "QBRIDGE_POST_SECRET" } # HMAC-SHA1 签名密钥；可删除以关闭 X-Signature
+# timeout_ms = 5000                        # 单次上报请求超时时间（毫秒）
 
 # ---- QQ 官方账号 ----
 [qq]
-app_id = "123456"
-secret = { env = "QBRIDGE_QQ_SECRET" }
-source = "gateway"                         # gateway | webhook
-intents = ["group_and_c2c", "group_member", "interaction"] # 仅 gateway 使用
+app_id = "123456"                          # QQ 开放平台机器人 AppID
+secret = { env = "QBRIDGE_QQ_SECRET" }     # QQ 开放平台机器人 AppSecret
+source = "gateway"                         # 事件接收方式：gateway（WebSocket）| webhook（HTTP 回调）
+intents = ["group_and_c2c", "group_member", "interaction"] # 仅 gateway 使用；可选：group_and_c2c、group_member、interaction
 # 仅 gateway 使用："auto"（通过 /gateway/bot 自动分片）、总分片数 N 或单分片 [id, count]
 shards = "auto"
 
 # source = "webhook" 时必须配置。
 [qq.webhook]
-bind = "127.0.0.1:8080"
-path = "/qq/webhook"
+bind = "127.0.0.1:8080"                    # Webhook 监听地址；容器部署需改为 0.0.0.0:8080
+path = "/qq/webhook"                       # Webhook 回调路径，必须以 / 开头且不超过 128 字节
 
 # ---- 本地 ID ----
 # hash: 由 OpenID 确定性生成，删库重建后保持不变；sequence: 按首次出现顺序自增
 # 修改 mode / salt / bits 后，请删除 [storage].path 指向的数据库并重建。
 # 同一个数据库混用 hash 和 sequence 会导致 ID 不一致或碰撞。
 [identity]
-mode = "hash"
-salt = "qbridge"
-bits = 52
+mode = "hash"                              # 自动 ID 生成方式：hash | sequence
+salt = "qbridge"                           # 哈希盐值（非空），仅 hash 模式使用
+bits = 52                                  # 哈希 ID 位宽（1~63）；默认 52 以兼容 JS 安全整数
 mapping_file = "data/mappings.toml"        # 自定义群号/QQ号独立持久化文件；手动修改后需重启（或 set_restart）生效
 
 # 内置身份映射指令（默认均关闭，可按需开启并自定义命令名；指令回复均为英文）
@@ -61,21 +62,24 @@ mapping_file = "data/mappings.toml"        # 自定义群号/QQ号独立持久�
 # 非管理员（含 admin_openids 为空时）默认全部拒绝，开启 allow_self_mapping 后仅允许查询、绑定或解绑自己。
 [identity.commands]
 get_openid = false                         # 群聊：群 / me / @成员；私聊：当前用户（已绑定映射时同时输出真实号码）
-get_openid_command = "/getopenid"
+get_openid_command = "/getopenid"          # 查询 OpenID 指令名（不能含空格，不能与绑定指令重名）
 register_mapping = false                   # 群聊：<群号> / me <QQ号> / @成员 <QQ号> / unbind [me|@成员]；私聊：<QQ号> / unbind
-register_mapping_command = "/registermapping"
+register_mapping_command = "/registermapping" # 绑定/解绑映射指令名（不能含空格）
 allow_self_mapping = false                 # 允许非管理员自助查询、绑定或解绑自己（仍不能操作群或他人）
-admin_openids = []
+admin_openids = []                         # 管理员 OpenID 列表（支持 member_openid、user_openid、union_openid）
 
+# ---- 存储 ----
 [storage]
-path = "data/qbridge.sqlite"
+path = "data/qbridge.sqlite"               # SQLite 数据库路径，保存身份映射、消息缓存与 Gateway 会话
 
+# ---- 限流与体积上限 ----
 [limits]
-max_body_bytes = 1048576
-max_ws_bytes = 1048576
-queue_capacity = 256
-rate_limit_ms = 500
+max_body_bytes = 1048576                   # HTTP API 请求体大小上限（字节，默认 1 MiB）
+max_ws_bytes = 1048576                     # WebSocket 单帧大小上限（字节，默认 1 MiB）
+queue_capacity = 256                       # 事件广播、HTTP POST 与异步/限速动作队列容量
+rate_limit_ms = 500                        # _rate_limited 动作执行间隔（毫秒）
 
+# ---- 缓存策略 ----
 [cache]
 inbound_ttl_secs = 3600                    # 入站消息缓存时长（秒），不改变 QQ 被动回复窗口
 sent_ttl_secs = 3600                       # 机器人发出消息缓存时长（秒）
@@ -87,6 +91,6 @@ cleanup_interval_secs = 60                 # 定期清理过期缓存间隔（�
 # 配置文件不存在时，QBridge 会自动进入 Web 初始化模式（监听 QBRIDGE_WEB_BIND 或 127.0.0.1:5780）。
 # 省略整个 [web] 段时默认关闭（可用环境变量 QBRIDGE_WEB_ENABLED=true 开启）。
 # [web]
-# enabled = true
-# bind = "127.0.0.1:5780"
-# token = { env = "QBRIDGE_WEB_TOKEN" }
+# enabled = true                           # 是否启用 Web 管理面板
+# bind = "127.0.0.1:5780"                  # 面板监听地址；容器部署需改为 0.0.0.0:5780
+# token = { env = "QBRIDGE_WEB_TOKEN" }    # 面板密码；省略时读取 QBRIDGE_WEB_TOKEN，均未设置则随机生成
