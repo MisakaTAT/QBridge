@@ -1,0 +1,48 @@
+
+services:
+  qbridge:
+    image: qbridge:local
+    build:
+      context: .
+      dockerfile: Dockerfile
+
+    container_name: qbridge
+    restart: unless-stopped
+    init: true
+
+    environment:
+      TZ: Asia/Shanghai
+      RUST_LOG: info
+
+    env_file:
+      - .env
+
+    ports:
+      # OneBot HTTP API / 正向 WebSocket
+      - "5700:5700"
+
+      # 使用 QQ Webhook 模式时取消注释
+      # - "8080:8080"
+
+    volumes:
+      # 配置文件
+      - ./qbridge.toml:/app/qbridge.toml:ro
+
+      # SQLite 持久化数据
+      - ./data:/app/data
+
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+    networks:
+      - qbridge
+
+networks:
+  qbridge:
+    driver: bridge
