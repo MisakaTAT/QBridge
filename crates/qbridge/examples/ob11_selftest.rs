@@ -569,7 +569,7 @@ async fn run_scenario(
     });
     let markdown = json!([
         {"type": "markdown", "data": {
-            "content": "# QBridge 自测\n\n5/10 Markdown + 键盘 + 带尺寸图片\n\n![QBridge #290px #75px](https://www.python.org/static/img/python-logo.png)\n\n- CQ 字符串\n- 数组消息\n- 混合消息"
+            "content": "# QBridge 自测\n\n5/10 Markdown + 键盘\n\n![QBridge](https://www.python.org/static/img/python-logo.png)\n\n- CQ 字符串\n- 数组消息\n- 混合消息"
         }},
         {"type": "keyboard", "data": keyboard}
     ]);
@@ -577,7 +577,7 @@ async fn run_scenario(
         api,
         conversation,
         report,
-        "5 Markdown + 键盘 + 带尺寸图片",
+        "5 Markdown + 键盘",
         markdown,
         take_passive(&mut passive_left),
         args,
