@@ -93,8 +93,8 @@ impl Default for HubOptions {
         Self {
             message_format: MessageFormat::Array,
             access_token: None,
-            max_body_bytes: 1024 * 1024,
-            max_ws_bytes: 1024 * 1024,
+            max_body_bytes: 64 * 1024 * 1024,
+            max_ws_bytes: 64 * 1024 * 1024,
             queue_capacity: 256,
             rate_limit: Duration::from_millis(500),
             heartbeat_ms: 15_000,

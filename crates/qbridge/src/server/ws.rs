@@ -27,25 +27,33 @@ impl Ws {
     pub async fn next_text(&mut self) -> Option<String> {
         loop {
             let binary = match self {
-                Self::Forward(socket) => match socket.recv().await?.ok()? {
-                    AxumMessage::Text(text) => return Some(text.to_string()),
-                    AxumMessage::Binary(bytes) => bytes,
-                    AxumMessage::Close(_) => return None,
-                    AxumMessage::Ping(payload) => {
+                Self::Forward(socket) => match socket.recv().await? {
+                    Ok(AxumMessage::Text(text)) => return Some(text.to_string()),
+                    Ok(AxumMessage::Binary(bytes)) => bytes,
+                    Ok(AxumMessage::Close(_)) => return None,
+                    Ok(AxumMessage::Ping(payload)) => {
                         let _ = socket.send(AxumMessage::Pong(payload)).await;
                         continue;
                     }
-                    AxumMessage::Pong(_) => continue,
+                    Ok(AxumMessage::Pong(_)) => continue,
+                    Err(error) => {
+                        tracing::warn!(error = %error, "OB11 forward WebSocket read failed");
+                        return None;
+                    }
                 },
-                Self::Reverse(socket) => match socket.next().await?.ok()? {
-                    Message::Text(text) => return Some(text.to_string()),
-                    Message::Binary(bytes) => bytes,
-                    Message::Close(_) => return None,
-                    Message::Ping(payload) => {
+                Self::Reverse(socket) => match socket.next().await? {
+                    Ok(Message::Text(text)) => return Some(text.to_string()),
+                    Ok(Message::Binary(bytes)) => bytes,
+                    Ok(Message::Close(_)) => return None,
+                    Ok(Message::Ping(payload)) => {
                         let _ = socket.send(Message::Pong(payload)).await;
                         continue;
                     }
-                    _ => continue,
+                    Ok(_) => continue,
+                    Err(error) => {
+                        tracing::warn!(error = %error, "OB11 reverse WebSocket read failed");
+                        return None;
+                    }
                 },
             };
             match String::from_utf8(binary.into()) {

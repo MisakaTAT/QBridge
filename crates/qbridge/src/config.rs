@@ -343,7 +343,7 @@ impl Default for Limits {
 }
 
 fn default_body_limit() -> usize {
-    1024 * 1024
+    64 * 1024 * 1024
 }
 
 fn default_queue_capacity() -> usize {

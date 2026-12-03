@@ -11,9 +11,7 @@ use tokio::time::timeout;
 use tokio_tungstenite::{WebSocketStream, tungstenite::Message};
 
 fn hub() -> Arc<Hub> {
-    let mut options = hub_options();
-    options.max_ws_bytes = 2 * 1024 * 1024;
-    Hub::new(Arc::new(StubHandler::new(10_000)), options)
+    Hub::new(Arc::new(StubHandler::new(10_000)), hub_options())
 }
 
 async fn check_binary_action<S: AsyncRead + AsyncWrite + Unpin>(mut socket: WebSocketStream<S>) {

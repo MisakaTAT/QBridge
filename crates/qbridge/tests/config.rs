@@ -104,7 +104,8 @@ secret = "s"
         resolved.forward_ws_bind.unwrap().to_string(),
         "127.0.0.1:5700"
     );
-    assert_eq!(resolved.limits.max_body_bytes, 1_048_576);
+    assert_eq!(resolved.limits.max_body_bytes, 64 * 1024 * 1024);
+    assert_eq!(resolved.limits.max_ws_bytes, 64 * 1024 * 1024);
     assert!(resolved.reverse_ws.is_empty());
     assert!(resolved.http_post.is_empty());
     assert_eq!(config.message_format, MessageFormatConfig::Array);

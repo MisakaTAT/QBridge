@@ -74,8 +74,8 @@ path = "data/qbridge.sqlite"               # SQLite 数据库路径，保存身�
 
 # ---- 限流与体积上限 ----
 [limits]
-max_body_bytes = 1048576                   # HTTP API 请求体大小上限（字节，默认 1 MiB）
-max_ws_bytes = 1048576                     # WebSocket 单帧大小上限（字节，默认 1 MiB）
+max_body_bytes = 67108864                  # HTTP API 请求体大小上限（字节，默认 64 MiB）
+max_ws_bytes = 67108864                    # WebSocket 消息与单帧大小上限（字节，默认 64 MiB）
 queue_capacity = 256                       # 事件广播、HTTP POST 与异步/限速动作队列容量
 rate_limit_ms = 500                        # _rate_limited 动作执行间隔（毫秒）
 
