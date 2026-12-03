@@ -3,7 +3,7 @@
 use crate::{
     bridge::Bridge,
     error::{ActionError, NotFoundKind, UnsupportedKind},
-    store::IdentityKind,
+    store::{IdentityKind, ProfileUpdate},
 };
 use chrono::{DateTime, SecondsFormat};
 use qbridge_ob11::action::{
@@ -39,10 +39,7 @@ pub async fn member(bridge: &Bridge, request: GetGroupMemberInfo) -> Result<Valu
     bridge
         .store
         .save_profile(
-            member_id,
-            info.username.as_deref().unwrap_or_default(),
-            "",
-            "",
+            profile_update_from_member(member_id, &info),
             bridge.cache.profile_ttl_secs,
             crate::bridge::unix_now(),
         )
@@ -84,14 +81,8 @@ pub async fn members(bridge: &Bridge, request: GetGroupMemberList) -> Result<Val
     let profiles = raw
         .iter()
         .filter_map(|member| {
-            ids.get(&member.member_openid).map(|id| {
-                (
-                    *id,
-                    member.username.clone().unwrap_or_default(),
-                    String::new(),
-                    String::new(),
-                )
-            })
+            ids.get(&member.member_openid)
+                .map(|id| profile_update_from_member(*id, member))
         })
         .collect::<Vec<_>>();
     bridge
@@ -188,6 +179,20 @@ pub async fn ban(bridge: &Bridge, request: SetGroupBan, now: i64) -> Result<Valu
     };
     bridge.qq.set_member_mute(&group, &[operation]).await?;
     Ok(Value::Null)
+}
+
+fn profile_update_from_member(entity_id: i64, member: &qbridge_qq::Member) -> ProfileUpdate {
+    ProfileUpdate {
+        entity_id,
+        display_name: member.username.clone(),
+        card: None,
+        avatar_url: None,
+        qq_id: None,
+        member_openid: Some(member.member_openid.clone()),
+        union_openid: member.union_openid.clone(),
+        member_role: member.member_role.clone(),
+        is_bot: member.bot,
+    }
 }
 
 pub(super) async fn group_openid(

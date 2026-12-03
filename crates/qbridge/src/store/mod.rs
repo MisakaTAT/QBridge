@@ -461,6 +461,121 @@ pub(super) fn database(error: impl std::fmt::Display) -> Error {
     Error::Database(error.to_string())
 }
 
+fn non_empty(value: Option<String>) -> Option<String> {
+    value.filter(|value| !value.is_empty())
+}
+
+fn row_to_profile(row: &rusqlite::Row<'_>) -> rusqlite::Result<Profile> {
+    let is_bot: Option<i64> = row.get(8)?;
+    Ok(Profile {
+        entity_id: row.get(0)?,
+        display_name: row.get(1)?,
+        card: row.get(2)?,
+        avatar_url: row.get(3)?,
+        qq_id: non_empty(row.get(4)?),
+        member_openid: non_empty(row.get(5)?),
+        union_openid: non_empty(row.get(6)?),
+        member_role: non_empty(row.get(7)?),
+        is_bot: is_bot.map(|value| value != 0),
+        updated_at: row.get(9)?,
+    })
+}
+
+fn upsert_profile(
+    connection: &Connection,
+    app_id: &str,
+    profile: &ProfileUpdate,
+    ttl: i64,
+    now: i64,
+) -> Result<(), Error> {
+    let display_name = profile.display_name.as_deref().unwrap_or_default();
+    let card = profile.card.as_deref().unwrap_or_default();
+    let avatar_url = profile.avatar_url.as_deref().unwrap_or_default();
+    let qq_id = profile.qq_id.as_deref().filter(|value| !value.is_empty());
+    let member_openid = profile
+        .member_openid
+        .as_deref()
+        .filter(|value| !value.is_empty());
+    let union_openid = profile
+        .union_openid
+        .as_deref()
+        .filter(|value| !value.is_empty());
+    let member_role = profile
+        .member_role
+        .as_deref()
+        .filter(|value| !value.is_empty());
+    let is_bot = profile.is_bot.map(i64::from);
+    let expires_at = now.saturating_add(ttl);
+    connection
+        .execute(
+            "INSERT INTO profile_cache(
+                app_id, entity_id, display_name, card, avatar_url,
+                qq_id, member_openid, union_openid, member_role, is_bot,
+                updated_at, expires_at
+            )
+            VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+            ON CONFLICT(app_id, entity_id) DO UPDATE SET
+                display_name = CASE
+                    WHEN excluded.display_name != '' THEN excluded.display_name
+                    WHEN profile_cache.expires_at > excluded.updated_at THEN profile_cache.display_name
+                    ELSE ''
+                END,
+                card = CASE
+                    WHEN excluded.card != '' THEN excluded.card
+                    WHEN profile_cache.expires_at > excluded.updated_at THEN profile_cache.card
+                    ELSE ''
+                END,
+                avatar_url = CASE
+                    WHEN excluded.avatar_url != '' THEN excluded.avatar_url
+                    WHEN profile_cache.expires_at > excluded.updated_at THEN profile_cache.avatar_url
+                    ELSE ''
+                END,
+                qq_id = CASE
+                    WHEN excluded.qq_id IS NOT NULL AND excluded.qq_id != '' THEN excluded.qq_id
+                    WHEN profile_cache.expires_at > excluded.updated_at THEN profile_cache.qq_id
+                    ELSE NULL
+                END,
+                member_openid = CASE
+                    WHEN excluded.member_openid IS NOT NULL AND excluded.member_openid != '' THEN excluded.member_openid
+                    WHEN profile_cache.expires_at > excluded.updated_at THEN profile_cache.member_openid
+                    ELSE NULL
+                END,
+                union_openid = CASE
+                    WHEN excluded.union_openid IS NOT NULL AND excluded.union_openid != '' THEN excluded.union_openid
+                    WHEN profile_cache.expires_at > excluded.updated_at THEN profile_cache.union_openid
+                    ELSE NULL
+                END,
+                member_role = CASE
+                    WHEN excluded.member_role IS NOT NULL AND excluded.member_role != '' THEN excluded.member_role
+                    WHEN profile_cache.expires_at > excluded.updated_at THEN profile_cache.member_role
+                    ELSE NULL
+                END,
+                is_bot = CASE
+                    WHEN excluded.is_bot IS NOT NULL THEN excluded.is_bot
+                    WHEN profile_cache.expires_at > excluded.updated_at THEN profile_cache.is_bot
+                    ELSE NULL
+                END,
+                updated_at = excluded.updated_at,
+                expires_at = excluded.expires_at",
+            params![
+                app_id,
+                profile.entity_id,
+                display_name,
+                card,
+                avatar_url,
+                qq_id,
+                member_openid,
+                union_openid,
+                member_role,
+                is_bot,
+                now,
+                expires_at,
+            ],
+        )
+        .map_err(database)?;
+    Ok(())
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IdentityKind {
     User,
@@ -609,7 +724,52 @@ pub struct Profile {
     pub display_name: String,
     pub card: String,
     pub avatar_url: String,
+    pub qq_id: Option<String>,
+    pub member_openid: Option<String>,
+    pub union_openid: Option<String>,
+    pub member_role: Option<String>,
+    pub is_bot: Option<bool>,
     pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProfileUpdate {
+    pub entity_id: i64,
+    pub display_name: Option<String>,
+    pub card: Option<String>,
+    pub avatar_url: Option<String>,
+    pub qq_id: Option<String>,
+    pub member_openid: Option<String>,
+    pub union_openid: Option<String>,
+    pub member_role: Option<String>,
+    pub is_bot: Option<bool>,
+}
+
+impl ProfileUpdate {
+    pub fn has_any(&self) -> bool {
+        self.display_name
+            .as_deref()
+            .is_some_and(|value| !value.is_empty())
+            || self.card.as_deref().is_some_and(|value| !value.is_empty())
+            || self
+                .avatar_url
+                .as_deref()
+                .is_some_and(|value| !value.is_empty())
+            || self.qq_id.as_deref().is_some_and(|value| !value.is_empty())
+            || self
+                .member_openid
+                .as_deref()
+                .is_some_and(|value| !value.is_empty())
+            || self
+                .union_openid
+                .as_deref()
+                .is_some_and(|value| !value.is_empty())
+            || self
+                .member_role
+                .as_deref()
+                .is_some_and(|value| !value.is_empty())
+            || self.is_bot.is_some()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1372,22 +1532,15 @@ impl Store {
         let profiles = self
             .call(move |connection| {
                 let sql = format!(
-                    "SELECT entity_id, display_name, card, avatar_url, updated_at FROM profile_cache \
+                    "SELECT entity_id, display_name, card, avatar_url, qq_id, member_openid, \
+                     union_openid, member_role, is_bot, updated_at FROM profile_cache \
                      WHERE app_id=?1 AND expires_at>?2 AND entity_id IN ({placeholders})"
                 );
                 let mut values = vec![SqlValue::Text(app_id), SqlValue::Integer(now)];
                 values.extend(ids.into_iter().map(SqlValue::Integer));
                 let mut statement = connection.prepare(&sql).map_err(database)?;
                 let rows = statement
-                    .query_map(params_from_iter(values), |row| {
-                        Ok(Profile {
-                            entity_id: row.get(0)?,
-                            display_name: row.get(1)?,
-                            card: row.get(2)?,
-                            avatar_url: row.get(3)?,
-                            updated_at: row.get(4)?,
-                        })
-                    })
+                    .query_map(params_from_iter(values), row_to_profile)
                     .map_err(database)?;
                 rows.collect::<Result<Vec<_>, _>>().map_err(database)
             })
@@ -1408,30 +1561,25 @@ impl Store {
 
     pub async fn save_profiles(
         &self,
-        profiles: &[(i64, String, String, String)],
+        profiles: &[ProfileUpdate],
         ttl: i64,
         now: i64,
     ) -> Result<(), Error> {
+        let profiles = profiles
+            .iter()
+            .filter(|profile| profile.has_any())
+            .cloned()
+            .collect::<Vec<_>>();
         if profiles.is_empty() {
             return Ok(());
         }
         let app_id = self.app_id.to_string();
-        let profiles = profiles.to_vec();
         self.call(move |connection| {
             let transaction = connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(database)?;
-            for (entity_id, display_name, card, avatar_url) in profiles {
-                transaction
-                    .execute(
-                        "INSERT INTO profile_cache(app_id, entity_id, display_name, card, avatar_url, updated_at, expires_at) \
-                         VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7) \
-                         ON CONFLICT(app_id, entity_id) DO UPDATE SET display_name=excluded.display_name, \
-                         card=excluded.card, avatar_url=excluded.avatar_url, updated_at=excluded.updated_at, \
-                         expires_at=excluded.expires_at",
-                        params![app_id, entity_id, display_name, card, avatar_url, now, now + ttl],
-                    )
-                    .map_err(database)?;
+            for profile in profiles {
+                upsert_profile(&transaction, &app_id, &profile, ttl, now)?;
             }
             transaction.commit().map_err(database)
         })
@@ -1440,28 +1588,16 @@ impl Store {
 
     pub async fn save_profile(
         &self,
-        entity_id: i64,
-        display_name: &str,
-        card: &str,
-        avatar_url: &str,
+        profile: ProfileUpdate,
         ttl: i64,
         now: i64,
     ) -> Result<(), Error> {
+        if !profile.has_any() {
+            return Ok(());
+        }
         let app_id = self.app_id.to_string();
-        let display_name = display_name.to_owned();
-        let card = card.to_owned();
-        let avatar_url = avatar_url.to_owned();
         self.call(move |connection| {
-            connection
-                .execute(
-                    "INSERT INTO profile_cache(app_id, entity_id, display_name, card, avatar_url, updated_at, expires_at) \
-                     VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7) \
-                     ON CONFLICT(app_id, entity_id) DO UPDATE SET display_name=excluded.display_name, \
-                     card=excluded.card, avatar_url=excluded.avatar_url, updated_at=excluded.updated_at, \
-                     expires_at=excluded.expires_at",
-                    params![app_id, entity_id, display_name, card, avatar_url, now, now + ttl],
-                )
-                .map_err(database)?;
+            upsert_profile(connection, &app_id, &profile, ttl, now)?;
             Ok(())
         })
         .await
@@ -1473,18 +1609,11 @@ impl Store {
             .call(move |connection| {
                 connection
                     .query_row(
-                        "SELECT entity_id, display_name, card, avatar_url, updated_at FROM profile_cache \
+                        "SELECT entity_id, display_name, card, avatar_url, qq_id, member_openid, \
+                         union_openid, member_role, is_bot, updated_at FROM profile_cache \
                          WHERE app_id=?1 AND entity_id=?2 AND expires_at>?3",
                         params![app_id, entity_id, now],
-                        |row| {
-                            Ok(Profile {
-                                entity_id: row.get(0)?,
-                                display_name: row.get(1)?,
-                                card: row.get(2)?,
-                                avatar_url: row.get(3)?,
-                                updated_at: row.get(4)?,
-                            })
-                        },
+                        row_to_profile,
                     )
                     .optional()
                     .map_err(database)

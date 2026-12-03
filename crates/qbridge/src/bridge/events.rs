@@ -9,7 +9,7 @@ use super::notices::{
 };
 use crate::{
     bridge::Bridge,
-    store::{Conversation, IdentityKind},
+    store::{Conversation, IdentityKind, ProfileUpdate},
 };
 use chrono::DateTime;
 use qbridge_ob11::{
@@ -202,24 +202,14 @@ async fn translate_c2c(
         serde_json::to_value(&message).unwrap_or(Value::Null),
     );
     let nickname = message.author.display_nickname().map(str::to_owned);
-    let avatar = message
-        .author
-        .avatar
-        .as_deref()
-        .filter(|avatar| !avatar.is_empty());
-    if nickname.is_some() || avatar.is_some() {
-        let _ = bridge
-            .store
-            .save_profile(
-                user_id,
-                nickname.as_deref().unwrap_or_default(),
-                "",
-                avatar.unwrap_or_default(),
-                bridge.cache.profile_ttl_secs,
-                time,
-            )
-            .await;
-    }
+    let _ = bridge
+        .store
+        .save_profile(
+            profile_update_from_author(user_id, &message.author, None),
+            bridge.cache.profile_ttl_secs,
+            time,
+        )
+        .await;
     save_message_event(
         bridge,
         conversation,
@@ -282,24 +272,7 @@ async fn translate_group(
     );
     let nickname = message.author.display_nickname().map(str::to_owned);
     let card = message.author.group_card().map(str::to_owned);
-    let avatar = message
-        .author
-        .avatar
-        .as_deref()
-        .filter(|avatar| !avatar.is_empty());
-    if nickname.is_some() || card.is_some() || avatar.is_some() {
-        let _ = bridge
-            .store
-            .save_profile(
-                user_id,
-                nickname.as_deref().unwrap_or_default(),
-                card.as_deref().unwrap_or_default(),
-                avatar.unwrap_or_default(),
-                bridge.cache.profile_ttl_secs,
-                time,
-            )
-            .await;
-    }
+    cache_group_profiles(bridge, user_id, member_openid, &message, time).await;
     save_message_event(
         bridge,
         conversation,
@@ -655,6 +628,94 @@ fn normalize_unix_timestamp(value: i64) -> i64 {
     } else {
         value
     }
+}
+
+fn non_empty_str(value: Option<&str>) -> Option<String> {
+    value.filter(|value| !value.is_empty()).map(str::to_owned)
+}
+
+fn profile_update_from_author(
+    entity_id: i64,
+    author: &Author,
+    fallback_member_openid: Option<&str>,
+) -> ProfileUpdate {
+    ProfileUpdate {
+        entity_id,
+        display_name: author.display_nickname().map(str::to_owned),
+        card: author.group_card().map(str::to_owned),
+        avatar_url: non_empty_str(author.avatar.as_deref()),
+        qq_id: non_empty_str(author.id.as_deref()),
+        member_openid: non_empty_str(author.member_openid.as_deref().or(fallback_member_openid)),
+        union_openid: non_empty_str(author.union_openid.as_deref()),
+        member_role: non_empty_str(author.member_role.as_deref()),
+        is_bot: author.bot,
+    }
+}
+
+async fn cache_group_profiles(
+    bridge: &Bridge,
+    author_id: i64,
+    author_openid: &str,
+    message: &GroupMessage,
+    time: i64,
+) {
+    let mut profiles = Vec::with_capacity(1 + message.mentions.len());
+    if !message.mentions.is_empty() {
+        let bot_id = bridge.state.bot_id().await;
+        let mut valid_mentions = Vec::new();
+        for mention in &message.mentions {
+            if mention.extra.get("is_you").and_then(Value::as_bool) == Some(true)
+                || mention
+                    .extra
+                    .get("scope")
+                    .and_then(Value::as_str)
+                    .is_some_and(|scope| scope.eq_ignore_ascii_case("all"))
+            {
+                continue;
+            }
+            let Some(openid) = mention.mention_openid() else {
+                continue;
+            };
+            if bot_id.as_deref() == Some(openid)
+                || openid.eq_ignore_ascii_case("all")
+                || openid.eq_ignore_ascii_case("everyone")
+                || qbridge_qq::MemberOpenId::new(openid).is_err()
+            {
+                continue;
+            }
+            valid_mentions.push((openid.to_owned(), mention));
+        }
+        if !valid_mentions.is_empty() {
+            let openids = valid_mentions
+                .iter()
+                .map(|(openid, _)| openid.clone())
+                .collect::<Vec<_>>();
+            if let Ok(ids) = bridge
+                .store
+                .identity_batch(IdentityKind::Member, &openids)
+                .await
+            {
+                for (openid, mention) in valid_mentions {
+                    if let Some(&entity_id) = ids.get(&openid) {
+                        profiles.push(profile_update_from_author(
+                            entity_id,
+                            mention,
+                            Some(&openid),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    profiles.push(profile_update_from_author(
+        author_id,
+        &message.author,
+        Some(author_openid),
+    ));
+    let _ = bridge
+        .store
+        .save_profiles(&profiles, bridge.cache.profile_ttl_secs, time)
+        .await;
 }
 
 pub(super) fn parse_time(timestamp: Option<&str>) -> Result<i64, &'static str> {

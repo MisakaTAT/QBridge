@@ -4,7 +4,7 @@ use super::Error;
 use rusqlite::{Connection, TransactionBehavior, params};
 use serde_json::Value;
 
-const SCHEMA_VERSION: i64 = 20261202;
+const SCHEMA_VERSION: i64 = 20261203;
 
 fn database(error: impl std::fmt::Display) -> Error {
     Error::Database(error.to_string())
@@ -73,9 +73,14 @@ fn initialize(connection: &mut Connection) -> Result<(), Error> {
              CREATE TABLE profile_cache (
                 app_id TEXT NOT NULL,
                 entity_id INTEGER NOT NULL,
-                display_name TEXT,
-                card TEXT,
-                avatar_url TEXT,
+                display_name TEXT NOT NULL DEFAULT '',
+                card TEXT NOT NULL DEFAULT '',
+                avatar_url TEXT NOT NULL DEFAULT '',
+                qq_id TEXT,
+                member_openid TEXT,
+                union_openid TEXT,
+                member_role TEXT,
+                is_bot INTEGER CHECK(is_bot IS NULL OR is_bot IN (0, 1)),
                 updated_at INTEGER NOT NULL,
                 expires_at INTEGER NOT NULL,
                 PRIMARY KEY(app_id, entity_id)

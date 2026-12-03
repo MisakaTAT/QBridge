@@ -4,7 +4,7 @@ use common::*;
 use qbridge::{
     bridge::Bridge,
     error::{ActionError, NotFoundKind, UnsupportedKind},
-    store::{Conversation, IdentityKind},
+    store::{Conversation, IdentityKind, ProfileUpdate},
 };
 use qbridge_ob11::Call;
 use serde_json::{Map, Value, json};
@@ -477,7 +477,16 @@ async fn exposes_group_requests_blacklist_lists_and_profile_links() {
     assert_eq!(groups[0]["group_id"], group);
     assert_eq!(groups[0]["group_name"], "Group");
     store
-        .save_profile(user, "User Name", "Remark", "", 600, now())
+        .save_profile(
+            ProfileUpdate {
+                entity_id: user,
+                display_name: Some("User Name".into()),
+                card: Some("Remark".into()),
+                ..ProfileUpdate::default()
+            },
+            600,
+            now(),
+        )
         .await
         .unwrap();
     let friends = run(&bridge, "get_friend_list", json!({})).await.unwrap();

@@ -611,14 +611,113 @@ async fn caches_profiles_with_expiry() {
     let store = memory_store();
     let entity = store.identity(IdentityKind::User, "profile").await.unwrap();
     store
-        .save_profile(entity, "Alice", "Card", "https://a", 10, 100)
+        .save_profile(
+            ProfileUpdate {
+                entity_id: entity,
+                display_name: Some("Alice".into()),
+                card: Some("Card".into()),
+                avatar_url: Some("https://a".into()),
+                ..ProfileUpdate::default()
+            },
+            10,
+            100,
+        )
         .await
         .unwrap();
     let profile = store.profile(entity, 105).await.unwrap().unwrap();
     assert_eq!(profile.display_name, "Alice");
+    assert_eq!(profile.card, "Card");
+    assert_eq!(profile.avatar_url, "https://a");
     assert!(store.profile(entity, 111).await.unwrap().is_none());
     store.clean_expired(111).await.unwrap();
     assert!(store.profile(entity, 112).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn caches_all_group_user_fields_and_preserves_missing_fields_on_partial_update() {
+    let store = memory_store();
+    let entity = store
+        .identity(IdentityKind::Member, "MEM_FULL")
+        .await
+        .unwrap();
+    store
+        .save_profile(
+            ProfileUpdate {
+                entity_id: entity,
+                display_name: Some("Alice".into()),
+                card: Some("群管Alice".into()),
+                avatar_url: Some("https://example.com/alice.png".into()),
+                qq_id: Some("QQ_ID_1".into()),
+                member_openid: Some("MEM_FULL".into()),
+                union_openid: Some("UNION_1".into()),
+                member_role: Some("admin".into()),
+                is_bot: Some(false),
+            },
+            100,
+            1_000,
+        )
+        .await
+        .unwrap();
+
+    let saved = store.profile(entity, 1_050).await.unwrap().unwrap();
+    assert_eq!(saved.display_name, "Alice");
+    assert_eq!(saved.card, "群管Alice");
+    assert_eq!(saved.avatar_url, "https://example.com/alice.png");
+    assert_eq!(saved.qq_id.as_deref(), Some("QQ_ID_1"));
+    assert_eq!(saved.member_openid.as_deref(), Some("MEM_FULL"));
+    assert_eq!(saved.union_openid.as_deref(), Some("UNION_1"));
+    assert_eq!(saved.member_role.as_deref(), Some("admin"));
+    assert_eq!(saved.is_bot, Some(false));
+    assert_eq!(saved.updated_at, 1_000);
+
+    // 有效期内增量更新：有值字段覆盖并续期，未提供字段保留。
+    store
+        .save_profile(
+            ProfileUpdate {
+                entity_id: entity,
+                display_name: Some("AliceRenamed".into()),
+                member_role: Some("owner".into()),
+                ..ProfileUpdate::default()
+            },
+            100,
+            1_080,
+        )
+        .await
+        .unwrap();
+    let merged = store.profile(entity, 1_150).await.unwrap().unwrap();
+    assert_eq!(merged.display_name, "AliceRenamed");
+    assert_eq!(merged.card, "群管Alice");
+    assert_eq!(merged.avatar_url, "https://example.com/alice.png");
+    assert_eq!(merged.qq_id.as_deref(), Some("QQ_ID_1"));
+    assert_eq!(merged.member_openid.as_deref(), Some("MEM_FULL"));
+    assert_eq!(merged.union_openid.as_deref(), Some("UNION_1"));
+    assert_eq!(merged.member_role.as_deref(), Some("owner"));
+    assert_eq!(merged.is_bot, Some(false));
+    assert_eq!(merged.updated_at, 1_080);
+
+    // 过期后的局部更新不应复活已过期的旧字段。
+    store
+        .save_profile(
+            ProfileUpdate {
+                entity_id: entity,
+                display_name: Some("FreshAlice".into()),
+                ..ProfileUpdate::default()
+            },
+            100,
+            1_200,
+        )
+        .await
+        .unwrap();
+    let fresh = store.profile(entity, 1_250).await.unwrap().unwrap();
+    assert_eq!(fresh.display_name, "FreshAlice");
+    assert_eq!(fresh.card, "");
+    assert_eq!(fresh.avatar_url, "");
+    assert_eq!(fresh.qq_id, None);
+    assert_eq!(fresh.member_openid, None);
+    assert_eq!(fresh.union_openid, None);
+    assert_eq!(fresh.member_role, None);
+    assert_eq!(fresh.is_bot, None);
+    assert_eq!(fresh.updated_at, 1_200);
 }
 
 #[tokio::test]
@@ -652,8 +751,17 @@ async fn reads_profiles_in_batch_and_reports_identity_stats() {
     store
         .save_profiles(
             &[
-                (one, "One".into(), "Card1".into(), String::new()),
-                (two, "Two".into(), String::new(), String::new()),
+                ProfileUpdate {
+                    entity_id: one,
+                    display_name: Some("One".into()),
+                    card: Some("Card1".into()),
+                    ..ProfileUpdate::default()
+                },
+                ProfileUpdate {
+                    entity_id: two,
+                    display_name: Some("Two".into()),
+                    ..ProfileUpdate::default()
+                },
             ],
             600,
             100,

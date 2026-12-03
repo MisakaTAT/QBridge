@@ -3,7 +3,7 @@
 use crate::{
     bridge::Bridge,
     error::{ActionError, NotFoundKind},
-    store::IdentityKind,
+    store::{IdentityKind, ProfileUpdate},
 };
 use qbridge_ob11::action::{GetStrangerInfo, MessageRef};
 use serde_json::{Value, json};
@@ -117,19 +117,19 @@ pub async fn stranger_info(
     let info = bridge.qq.user_info(&user).await?;
     let nickname = info.display_name().unwrap_or_default().to_owned();
     let avatar = info.avatar.clone().unwrap_or_default();
-    if !nickname.is_empty() || !avatar.is_empty() {
-        bridge
-            .store
-            .save_profile(
-                request.user_id,
-                &nickname,
-                "",
-                &avatar,
-                bridge.cache.profile_ttl_secs,
-                now,
-            )
-            .await?;
-    }
+    bridge
+        .store
+        .save_profile(
+            ProfileUpdate {
+                entity_id: request.user_id,
+                display_name: (!nickname.is_empty()).then(|| nickname.clone()),
+                avatar_url: (!avatar.is_empty()).then(|| avatar.clone()),
+                ..ProfileUpdate::default()
+            },
+            bridge.cache.profile_ttl_secs,
+            now,
+        )
+        .await?;
     Ok(json!({
         "user_id": request.user_id,
         "nickname": nickname,

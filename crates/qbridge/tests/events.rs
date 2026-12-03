@@ -650,6 +650,141 @@ async fn translates_group_add_robot_with_integer_unix_timestamp() {
     assert_eq!(value["qq"]["event_type"], "GROUP_ADD_ROBOT");
 }
 
+#[tokio::test]
+async fn group_message_caches_all_group_user_fields_for_author_and_mentions() {
+    let service = service().await;
+    let store = memory_store();
+    let bridge = service.bridge(store.clone());
+    bridge.state().set_bot_id("BOT_OPENID").await;
+
+    let envelope = Envelope::from_json(&json!({
+        "t": "GROUP_MESSAGE_CREATE",
+        "d": {
+            "id": "G-FULL-1",
+            "content": "<@MENTION_MEMBER> hi <@all>",
+            "timestamp": "2099-01-01T00:00:00Z",
+            "group_openid": "GROUP_FULL",
+            "author": {
+                "id": "AUTHOR_ID",
+                "username": "Alice",
+                "avatar": "https://example.com/alice.png",
+                "bot": false,
+                "union_openid": "AUTHOR_UNION",
+                "member_openid": "AUTHOR_MEMBER",
+                "member_role": "owner",
+                "member_nickname": "群主Alice"
+            },
+            "mentions": [
+                {
+                    "id": "BOT_OPENID",
+                    "username": "QBridgeBot",
+                    "bot": true,
+                    "member_openid": "BOT_OPENID",
+                    "is_you": true,
+                    "scope": "single"
+                },
+                {
+                    "scope": "all"
+                },
+                {
+                    "id": "MENTION_ID",
+                    "username": "Bob",
+                    "avatar": "https://example.com/bob.png",
+                    "bot": false,
+                    "union_openid": "MENTION_UNION",
+                    "member_openid": "MENTION_MEMBER",
+                    "member_role": "admin",
+                    "member_nickname": "管理Bob",
+                    "is_you": false,
+                    "scope": "single"
+                }
+            ]
+        }
+    }))
+    .unwrap();
+    let _ = bridge.translate(envelope).await.unwrap();
+
+    let author_id = store
+        .identity(IdentityKind::Member, "AUTHOR_MEMBER")
+        .await
+        .unwrap();
+    let author_profile = store
+        .profile(author_id, 4_070_908_800)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(author_profile.display_name, "Alice");
+    assert_eq!(author_profile.card, "群主Alice");
+    assert_eq!(author_profile.avatar_url, "https://example.com/alice.png");
+    assert_eq!(author_profile.qq_id.as_deref(), Some("AUTHOR_ID"));
+    assert_eq!(
+        author_profile.member_openid.as_deref(),
+        Some("AUTHOR_MEMBER")
+    );
+    assert_eq!(author_profile.union_openid.as_deref(), Some("AUTHOR_UNION"));
+    assert_eq!(author_profile.member_role.as_deref(), Some("owner"));
+    assert_eq!(author_profile.is_bot, Some(false));
+
+    let mention_id = store
+        .identity(IdentityKind::Member, "MENTION_MEMBER")
+        .await
+        .unwrap();
+    let mention_profile = store
+        .profile(mention_id, 4_070_908_800)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(mention_profile.display_name, "Bob");
+    assert_eq!(mention_profile.card, "管理Bob");
+    assert_eq!(mention_profile.avatar_url, "https://example.com/bob.png");
+    assert_eq!(mention_profile.qq_id.as_deref(), Some("MENTION_ID"));
+    assert_eq!(
+        mention_profile.member_openid.as_deref(),
+        Some("MENTION_MEMBER")
+    );
+    assert_eq!(
+        mention_profile.union_openid.as_deref(),
+        Some("MENTION_UNION")
+    );
+    assert_eq!(mention_profile.member_role.as_deref(), Some("admin"));
+    assert_eq!(mention_profile.is_bot, Some(false));
+
+    // 确认机器人自己与 @all 没有被写入 identity。
+    let exported = store.export_identities().await.unwrap();
+    assert!(!exported.iter().any(|item| item.external_id == "BOT_OPENID"));
+    assert!(!exported.iter().any(|item| item.external_id == "all"));
+
+    // 后续新消息立即覆盖更新字段并保留未返回的字段。
+    let followup = Envelope::from_json(&json!({
+        "t": "GROUP_MESSAGE_CREATE",
+        "d": {
+            "id": "G-FULL-2",
+            "content": "renamed",
+            "timestamp": "2099-01-01T00:01:00Z",
+            "group_openid": "GROUP_FULL",
+            "author": {
+                "member_openid": "AUTHOR_MEMBER",
+                "username": "Alice2",
+                "member_nickname": "新名片"
+            }
+        }
+    }))
+    .unwrap();
+    let _ = bridge.translate(followup).await.unwrap();
+    let updated = store
+        .profile(author_id, 4_070_908_860)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(updated.display_name, "Alice2");
+    assert_eq!(updated.card, "新名片");
+    assert_eq!(updated.avatar_url, "https://example.com/alice.png");
+    assert_eq!(updated.qq_id.as_deref(), Some("AUTHOR_ID"));
+    assert_eq!(updated.union_openid.as_deref(), Some("AUTHOR_UNION"));
+    assert_eq!(updated.member_role.as_deref(), Some("owner"));
+    assert_eq!(updated.is_bot, Some(false));
+}
+
 trait SceneGroup {
     fn scene_group_id(&self) -> i64;
 }
