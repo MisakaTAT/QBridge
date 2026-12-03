@@ -272,8 +272,8 @@ impl Node {
             (Some(id), None) => Ok(Self::Reference(int32(Some(id), "node id")?)),
             (None, Some(content)) => {
                 let content = Message::from_value(content, false)?;
-                let user_id = author(&mut data, &["user_id", "uin"])?;
-                let nickname = author(&mut data, &["nickname", "name"])?;
+                let user_id = author(&mut data, &["user_id", "uin"]);
+                let nickname = author(&mut data, &["nickname", "name"]);
                 Ok(Self::Custom {
                     user_id,
                     nickname,
@@ -322,18 +322,15 @@ fn int32(value: Option<Value>, field: &str) -> Result<i32, MessageError> {
     i32::try_from(value).map_err(|error| invalid(format!("{field}: {error}")))
 }
 
-/// 取第一个存在的作者字段，并移除所有别名。
-fn author(data: &mut Map<String, Value>, keys: &[&str]) -> Result<Option<String>, MessageError> {
+/// 取第一个可用的作者字段，并移除所有别名。
+fn author(data: &mut Map<String, Value>, keys: &[&str]) -> Option<String> {
     let mut found = None;
     for key in keys {
         if let Some(value) = data.remove(*key)
             && found.is_none()
         {
-            found = Some(
-                scalar_text(&value)
-                    .ok_or_else(|| invalid(format!("node {key} must be a string or number")))?,
-            );
+            found = scalar_text(&value);
         }
     }
-    Ok(found)
+    found
 }

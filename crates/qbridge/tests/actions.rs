@@ -335,10 +335,11 @@ async fn sends_forward_extension_actions() {
         "send_group_forward_msg",
         json!({
             "group_id": group,
-            "messages": [{
-                "type": "node",
-                "data": {"user_id": "1", "nickname": "A", "content": [{"type": "text", "data": {"text": "hi"}}]}
-            }],
+            "messages": [
+                {"type": "node", "data": {"user_id": "1", "nickname": "A", "content": "hi"}},
+                {"content": [{"type": "node", "data": {"uin": 2, "name": "B", "content": "bye"}}]},
+                {"user_id": null, "nickname": {}, "content": "ok"}
+            ],
             "summary": "end"
         }),
     )
@@ -348,8 +349,27 @@ async fn sends_forward_extension_actions() {
     let request = service.fake.requests().remove(0);
     assert_eq!(request.body["msg_type"], 2);
     let content = request.body["markdown"]["content"].as_str().unwrap();
-    assert!(content.contains("**A"));
-    assert!(content.contains("end"));
+    assert_eq!(
+        content,
+        "# 合并转发\n\nhi\n\n-----\n\nbye\n\n-----\n\nok\n\nend"
+    );
+    let sent = run(
+        &bridge,
+        "get_msg",
+        json!({"message_id": result["message_id"]}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        sent["message"],
+        json!([
+            {"type": "node", "data": {"content": [{"type": "text", "data": {"text": "hi"}}]}},
+            {"type": "node", "data": {"content": [{"type": "node", "data": {
+                "content": [{"type": "text", "data": {"text": "bye"}}]
+            }}]}},
+            {"type": "node", "data": {"content": [{"type": "text", "data": {"text": "ok"}}]}}
+        ])
+    );
 }
 
 #[tokio::test]

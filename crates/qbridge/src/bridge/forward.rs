@@ -6,10 +6,28 @@ use crate::{
     store::Store,
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
-use futures_util::future::BoxFuture;
 use qbridge_ob11::{Media, Message, Node, Segment};
 use serde_json::Value;
 use std::{collections::HashMap, net::IpAddr, time::Duration};
+
+/// 在发送和缓存之前丢弃自定义节点的作者字段。
+pub(super) fn discard_authors(node: &mut Node) {
+    if let Node::Custom {
+        user_id,
+        nickname,
+        content,
+        ..
+    } = node
+    {
+        *user_id = None;
+        *nickname = None;
+        for segment in &mut content.0 {
+            if let Segment::Node(child) = segment {
+                discard_authors(child);
+            }
+        }
+    }
+}
 
 /// 渲染节点集合。`options` 来自发送参数中的 `source`/`prompt`/`news`/`summary`。
 pub async fn render(
@@ -27,6 +45,7 @@ pub async fn render(
         store,
         now,
         output: String::new(),
+        has_body: false,
         image_sizes: HashMap::new(),
     };
     let title = options
@@ -46,7 +65,7 @@ pub async fn render(
         renderer.push(&format!("{}\n", escape(news)));
     }
     for node in nodes {
-        renderer.render_node(node, 0).await?;
+        renderer.render_node(node).await?;
     }
     if let Some(summary) = options
         .summary
@@ -177,6 +196,7 @@ struct Renderer<'a> {
     store: &'a Store,
     now: i64,
     output: String,
+    has_body: bool,
     image_sizes: HashMap<String, Option<(u32, u32)>>,
 }
 
@@ -185,113 +205,93 @@ impl Renderer<'_> {
         self.output.push_str(text);
     }
 
-    fn lines(&mut self, text: &str, depth: usize) {
-        for part in text.split_inclusive('\n') {
-            if self.output.ends_with('\n') {
-                self.push(&"> ".repeat(depth));
+    fn push_block(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        if !self.output.ends_with('\n') {
+            self.push("\n");
+        }
+        self.push("\n");
+        if self.has_body {
+            self.push("-----\n\n");
+        }
+        self.push(text);
+        self.has_body = true;
+    }
+
+    async fn render_node(&mut self, node: &Node) -> Result<(), ActionError> {
+        match node {
+            Node::Custom { content, .. } => self.render_message(content).await,
+            Node::Reference(id) => {
+                let mut event = self
+                    .store
+                    .message(*id, self.now)
+                    .await?
+                    .ok_or(ActionError::NotFound(NotFoundKind::MessageNotCached))?;
+                let message = event.get_mut("message").ok_or_else(|| {
+                    ActionError::BadParam("cached forward node has no message".into())
+                })?;
+                let content = Message::from_value(message.take(), false)
+                    .map_err(|error| ActionError::BadParam(error.to_string()))?;
+                self.render_message(&content).await
             }
-            self.push(part);
         }
     }
 
-    fn render_node<'a>(
-        &'a mut self,
-        node: &'a Node,
-        depth: usize,
-    ) -> BoxFuture<'a, Result<(), ActionError>> {
-        Box::pin(async move {
-            let (title, content) = match node {
-                Node::Reference(id) => {
-                    let event = self
-                        .store
-                        .message(*id, self.now)
-                        .await?
-                        .ok_or(ActionError::NotFound(NotFoundKind::MessageNotCached))?;
-                    let sender = event.get("sender").cloned().unwrap_or(Value::Null);
-                    let message = event.get("message").cloned().ok_or_else(|| {
-                        ActionError::BadParam("cached forward node has no message".into())
-                    })?;
-                    (cached_author(&sender), message)
+    async fn render_message(&mut self, message: &Message) -> Result<(), ActionError> {
+        let before = self.output.len();
+        let mut block = String::new();
+        for segment in &message.0 {
+            match segment {
+                Segment::Node(node) => {
+                    self.push_block(&block);
+                    block.clear();
+                    Box::pin(self.render_node(node)).await?;
                 }
-                Node::Custom {
-                    user_id,
-                    nickname,
-                    content,
-                    ..
-                } => (
-                    author_title(nickname.as_deref(), user_id.as_deref()),
-                    content.to_value(),
-                ),
-            };
-            let content = Message::from_value(content, false)
-                .map_err(|error| ActionError::BadParam(error.to_string()))?;
-            if content.0.is_empty() {
-                return Err(ActionError::BadParam(
-                    "forward node content must not be empty".into(),
-                ));
-            }
-            if !self.output.ends_with('\n') {
-                self.push("\n");
-            }
-            self.push("\n");
-            self.lines(&format!("**{title}**\n"), depth + 1);
-            let before = self.output.len();
-            self.render_message(content, depth + 1).await?;
-            if self.output.len() == before {
-                return Err(ActionError::BadParam(
-                    "forward node content must not be empty".into(),
-                ));
-            }
-            Ok(())
-        })
-    }
-
-    fn render_message<'a>(
-        &'a mut self,
-        message: Message,
-        depth: usize,
-    ) -> BoxFuture<'a, Result<(), ActionError>> {
-        Box::pin(async move {
-            for segment in message.0 {
-                match segment {
-                    Segment::Node(node) => self.render_node(&node, depth).await?,
-                    Segment::Text(text) => self.lines(&escape(&text), depth),
-                    Segment::Image(media) => {
-                        let url = forward_image_url(&media)?;
-                        let url = url
-                            .replace('\\', "%5C")
-                            .replace('(', "%28")
-                            .replace(')', "%29");
-                        if !self.output.ends_with('\n') {
-                            self.push("\n");
-                        }
-                        let dimensions = if let (Some(width), Some(height)) = (
-                            media.extra.get("width").and_then(Value::as_u64),
-                            media.extra.get("height").and_then(Value::as_u64),
-                        ) {
-                            Some((width as u32, height as u32))
-                        } else if let Some(dimensions) = self.image_sizes.get(&url) {
-                            *dimensions
-                        } else {
-                            let dimensions = image_dimensions(&url).await;
-                            self.image_sizes.insert(url.clone(), dimensions);
-                            dimensions
-                        };
-                        self.lines(&format!("{}\n", image_markdown(&url, dimensions)), depth);
+                Segment::Text(text) => block.push_str(&escape(text)),
+                Segment::Image(media) => {
+                    let url = forward_image_url(media)?;
+                    let url = url
+                        .replace('\\', "%5C")
+                        .replace('(', "%28")
+                        .replace(')', "%29");
+                    if !block.is_empty() && !block.ends_with('\n') {
+                        block.push('\n');
                     }
-                    Segment::Other { .. }
-                    | Segment::At(_)
-                    | Segment::Reply(_)
-                    | Segment::Face(_)
-                    | Segment::Record(_)
-                    | Segment::Video(_)
-                    | Segment::File(_) => {
-                        return Err(ActionError::Unsupported(UnsupportedKind::Segment));
-                    }
+                    let dimensions = if let (Some(width), Some(height)) = (
+                        media.extra.get("width").and_then(Value::as_u64),
+                        media.extra.get("height").and_then(Value::as_u64),
+                    ) {
+                        Some((width as u32, height as u32))
+                    } else if let Some(dimensions) = self.image_sizes.get(&url) {
+                        *dimensions
+                    } else {
+                        let dimensions = image_dimensions(&url).await;
+                        self.image_sizes.insert(url.clone(), dimensions);
+                        dimensions
+                    };
+                    block.push_str(&image_markdown(&url, dimensions));
+                    block.push('\n');
+                }
+                Segment::Other { .. }
+                | Segment::At(_)
+                | Segment::Reply(_)
+                | Segment::Face(_)
+                | Segment::Record(_)
+                | Segment::Video(_)
+                | Segment::File(_) => {
+                    return Err(ActionError::Unsupported(UnsupportedKind::Segment));
                 }
             }
-            Ok(())
-        })
+        }
+        self.push_block(&block);
+        if self.output.len() == before {
+            return Err(ActionError::BadParam(
+                "forward node content must not be empty".into(),
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -358,33 +358,6 @@ fn forward_image_url(media: &qbridge_ob11::Media) -> Result<String, ActionError>
         return Ok(url.to_owned());
     }
     Err(ActionError::Unsupported(UnsupportedKind::ForwardMedia))
-}
-
-fn cached_author(sender: &Value) -> String {
-    let name = sender
-        .get("nickname")
-        .and_then(Value::as_str)
-        .or_else(|| sender.get("card").and_then(Value::as_str));
-    let id = sender.get("user_id").and_then(|value| {
-        value
-            .as_i64()
-            .map(|id| id.to_string())
-            .or_else(|| value.as_u64().map(|id| id.to_string()))
-            .or_else(|| value.as_str().map(str::to_owned))
-    });
-    author_title(name, id.as_deref())
-}
-
-fn author_title(name: Option<&str>, id: Option<&str>) -> String {
-    let name = name
-        .map(single_line)
-        .filter(|name| !name.trim().is_empty())
-        .unwrap_or_else(|| "消息".into());
-    let title = match id.filter(|id| !id.is_empty()) {
-        Some(id) => format!("{name} ({id})"),
-        None => name,
-    };
-    escape(&title)
 }
 
 fn single_line(value: &str) -> String {

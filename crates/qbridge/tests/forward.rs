@@ -61,6 +61,7 @@ async fn renders_custom_and_cached_nodes_with_markdown() {
             Message(vec![
                 Segment::Text("hello *world*".into()),
                 Segment::Node(custom("Carol", "8", Message::text("nested"))),
+                Segment::Text("Bob 7\n> end".into()),
             ]),
         ),
     ];
@@ -71,16 +72,13 @@ async fn renders_custom_and_cached_nodes_with_markdown() {
         summary: Some("end".into()),
     };
     let output = forward::render(&store, &nodes, &options, 20).await.unwrap();
-    assert!(output.starts_with("# History\n"));
-    assert!(output.contains("see below\n"));
-    assert!(output.contains("news\n"));
-    assert!(output.contains("**Alice \\(42\\)**"));
-    assert!(output.contains("cached \\[text\\]"));
-    assert!(output.contains("**Bob \\(7\\)**"));
-    assert!(output.contains("hello \\*world\\*"));
-    assert!(output.contains("**Carol \\(8\\)**"));
-    assert!(output.contains("nested"));
-    assert!(output.ends_with("\n\nend"));
+    assert_eq!(
+        output,
+        concat!(
+            "# History\nsee below\nnews\n\ncached \\[text\\]\n\n-----\n\n",
+            "hello \\*world\\*\n\n-----\n\nnested\n\n-----\n\nBob 7\n&gt; end\n\nend"
+        )
+    );
 }
 
 #[tokio::test]
@@ -89,13 +87,13 @@ async fn renders_public_image_urls_and_rejects_local_or_base64_images() {
     let node = |file: &str| custom("A", "1", Message(vec![Segment::Image(media(file))]));
     let output = forward::render(
         &store,
-        &[node("https://example.com/a(1).png")],
+        &[node("http://127.0.0.1/a(1).png")],
         &ForwardOptions::default(),
         20,
     )
     .await
     .unwrap();
-    assert!(output.contains("![图片](https://example.com/a%281%29.png)"));
+    assert!(output.contains("![图片](http://127.0.0.1/a%281%29.png)"));
 
     for file in ["base64://QUJD", "file:///tmp/a.png"] {
         let error = forward::render(&store, &[node(file)], &ForwardOptions::default(), 20)

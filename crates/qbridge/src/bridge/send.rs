@@ -49,12 +49,16 @@ async fn prepare_actions(
     now: i64,
 ) -> Result<Message, ActionError> {
     let mut kept = Vec::new();
-    for segment in message.0 {
-        match &segment {
+    for mut segment in message.0 {
+        match &mut segment {
             Segment::Other { kind, data } if kind == "set_group" => {
                 run_group_code(bridge, target, data, now).await?;
             }
             Segment::Other { kind, .. } if kind == "member" => {}
+            Segment::Node(node) => {
+                forward::discard_authors(node);
+                kept.push(segment);
+            }
             _ => kept.push(segment),
         }
     }
