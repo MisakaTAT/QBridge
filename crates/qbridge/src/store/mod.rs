@@ -60,6 +60,8 @@ pub enum Error {
     IdExhausted,
     #[error("cached message content is invalid")]
     InvalidContent,
+    #[error("cached message JSON: {0}")]
+    Json(#[from] serde_json::Error),
 }
 
 fn unix_now() -> i64 {
@@ -160,10 +162,14 @@ pub enum UnregisterOutcome {
     },
 }
 
-fn patch_cached_message_target(scope: &str, content: &str, target_id: i64) -> Option<String> {
-    let mut value: Value = serde_json::from_str(content).ok()?;
+fn patch_cached_message_target(
+    scope: &str,
+    content: &str,
+    target_id: i64,
+) -> Result<String, Error> {
+    let mut value: Value = serde_json::from_str(content)?;
     let Value::Object(object) = &mut value else {
-        return None;
+        return Err(Error::InvalidContent);
     };
     if scope == "group" {
         if object.contains_key("group_id") {
@@ -179,7 +185,7 @@ fn patch_cached_message_target(scope: &str, content: &str, target_id: i64) -> Op
             sender.insert("user_id".into(), Value::from(target_id));
         }
     }
-    serde_json::to_string(&value).ok()
+    Ok(serde_json::to_string(&value)?)
 }
 
 fn migrate_messages(
@@ -203,8 +209,7 @@ fn migrate_messages(
         }
     }
     for (msg_id, content) in rows_to_patch {
-        let updated_content =
-            patch_cached_message_target(scope, &content, target_id).unwrap_or(content);
+        let updated_content = patch_cached_message_target(scope, &content, target_id)?;
         let updated = transaction
             .execute(
                 "UPDATE OR IGNORE message SET target=?1, content=?2 WHERE id=?3",
@@ -457,8 +462,18 @@ fn reconcile_kind_mappings(
     Ok(())
 }
 
-pub(super) fn database(error: impl std::fmt::Display) -> Error {
-    Error::Database(error.to_string())
+fn database(error: rusqlite::Error) -> Error {
+    let detail = match error {
+        // A trigger can echo arbitrary row contents through RAISE().
+        rusqlite::Error::SqliteFailure(code, _)
+            if code.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_TRIGGER =>
+        {
+            code.to_string()
+        }
+        rusqlite::Error::SqlInputError { msg, .. } => msg,
+        other => other.to_string(),
+    };
+    Error::Database(detail)
 }
 
 fn non_empty(value: Option<String>) -> Option<String> {
@@ -846,7 +861,7 @@ impl Store {
                 .parent()
                 .filter(|parent| !parent.as_os_str().is_empty())
         {
-            std::fs::create_dir_all(parent).map_err(database)?;
+            std::fs::create_dir_all(parent).map_err(|error| Error::Database(error.to_string()))?;
         }
         let mut connection = Connection::open(path).map_err(database)?;
         connection
@@ -896,7 +911,7 @@ impl Store {
             operation(&mut connection)
         })
         .await
-        .map_err(database)?
+        .map_err(|error| Error::Database(error.to_string()))?
     }
 
     /// 取得或分配实体 ID。`User` 和 `Member` 共享同一个 user entity。
@@ -1786,7 +1801,7 @@ impl Store {
             return Err(Error::InvalidContent);
         };
         object.insert("message_id".into(), Value::from(id));
-        let serialized = serde_json::to_string(&value).map_err(database)?;
+        let serialized = serde_json::to_string(&value)?;
         self.call(move |connection| {
             let updated = connection
                 .execute(
@@ -1814,9 +1829,7 @@ impl Store {
                 )
                 .optional()
                 .map_err(database)?;
-            content
-                .map(|content| serde_json::from_str(&content).map_err(|_| Error::InvalidContent))
-                .transpose()
+            Ok(content.as_deref().map(serde_json::from_str).transpose()?)
         })
         .await
     }
@@ -2079,8 +2092,7 @@ impl Store {
                 .map_err(database)?;
             for row in rows {
                 let content = row.map_err(database)?;
-                let value: Value =
-                    serde_json::from_str(&content).map_err(|_| Error::InvalidContent)?;
+                let value: Value = serde_json::from_str(&content)?;
                 if let Some(url) = schema::image_in(&value, &file) {
                     return Ok(Some(url));
                 }

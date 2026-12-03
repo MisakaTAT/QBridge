@@ -775,7 +775,6 @@ async fn executes_set_group_and_strips_member_codes() {
     let bridge = service.bridge(store);
     service.fake.respond(200, json!({}));
     service.fake.respond(200, json!({"id": "M1"}));
-    service.fake.respond(200, json!({"id": "M2"}));
     let result = run(
         &bridge,
         "send_group_msg",
@@ -806,6 +805,30 @@ async fn executes_set_group_and_strips_member_codes() {
     .unwrap();
     assert_eq!(pure["message_id"], 0);
     assert_eq!(service.fake.requests().len(), 3);
+    let send_code = |fields: &str, text: &str| {
+        run(
+            &bridge,
+            "send_group_msg",
+            json!({
+                "group_id": group, "message": format!("[CQ:set_group,action=ban,user_id={user},{fields}]{text}")
+            }),
+        )
+    };
+    for field in ["duration=bad", "group_id=bad"] {
+        assert!(matches!(
+            send_code(field, "text").await,
+            Err(ActionError::BadParam(_))
+        ));
+    }
+    assert_eq!(service.fake.take_requests().len(), 3);
+    for text in ["", "text"] {
+        service.fake.respond(403, json!({}));
+        assert!(matches!(
+            send_code("duration=60", text).await,
+            Err(ActionError::Platform(qbridge_qq::Error::Auth(_)))
+        ));
+        assert_eq!(service.fake.take_requests().len(), 1);
+    }
 }
 
 #[tokio::test]
@@ -926,6 +949,23 @@ async fn stream_updates_cached_message_and_preserves_reference() {
         .await
         .unwrap();
     assert_eq!(quote.reference.as_deref(), Some("STREAM-REF"));
+    let chunk = |part: &str| {
+        run(
+            &bridge,
+            "send_private_msg",
+            json!({
+                "user_id": user, "message": format!("[CQ:stream,type={part}]x")
+            }),
+        )
+    };
+    service.fake.respond(200, json!({"id": "S2"}));
+    chunk("start").await.unwrap();
+    store.clean_expired(i64::MAX).await.unwrap();
+    for part in ["mid", "finish"] {
+        service.fake.respond(200, json!({"id":"S2"}));
+        assert_eq!(chunk(part).await, Err(ActionError::SendOutcomeUnknown));
+    }
+    assert_eq!(service.fake.requests().last().unwrap().body["index"], 2);
 }
 
 #[tokio::test]

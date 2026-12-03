@@ -49,7 +49,11 @@ fn pairs() -> Vec<(ActionError, i64, &'static str)> {
         (ActionError::QueueFull, 102, "QUEUE_FULL"),
         (ActionError::ShuttingDown, 103, "SHUTTING_DOWN"),
         (ActionError::IdExhausted, 106, "MESSAGE_ID_EXHAUSTED"),
-        (ActionError::Storage, 110, "STORAGE_ERROR"),
+        (
+            ActionError::Storage("database error".into()),
+            110,
+            "STORAGE_ERROR",
+        ),
         (
             ActionError::ReplyContext(ReplyContextKind::Unavailable),
             111,

@@ -176,7 +176,7 @@ async fn translate_c2c(
     bridge: &Bridge,
     event_id: Option<&str>,
     message: C2cMessage,
-) -> Result<Option<Event>, &'static str> {
+) -> Result<Option<Event>, String> {
     if super::commands::try_handle_c2c(bridge, &message).await {
         return Ok(None);
     }
@@ -189,7 +189,7 @@ async fn translate_c2c(
         .store
         .identity(IdentityKind::User, openid)
         .await
-        .map_err(|_| "cannot map the C2C sender")?;
+        .map_err(|error| format!("cannot map the C2C sender: {error}"))?;
     let conversation = Conversation::Private(user_id);
     let content = build_message(&message.content, &message.attachments)?;
     let reference = scene_reference(&message.message_scene);
@@ -202,14 +202,17 @@ async fn translate_c2c(
         serde_json::to_value(&message).unwrap_or(Value::Null),
     );
     let nickname = message.author.display_nickname().map(str::to_owned);
-    let _ = bridge
+    if let Err(error) = bridge
         .store
         .save_profile(
             profile_update_from_author(user_id, &message.author, None),
             bridge.cache.profile_ttl_secs,
             time,
         )
-        .await;
+        .await
+    {
+        tracing::warn!(reason = %error, "QQ sender profile was not cached");
+    }
     save_message_event(
         bridge,
         conversation,
@@ -237,7 +240,7 @@ async fn translate_group(
     event_id: Option<&str>,
     event_type: &'static str,
     message: GroupMessage,
-) -> Result<Option<Event>, &'static str> {
+) -> Result<Option<Event>, String> {
     if super::commands::try_handle_group(bridge, &message).await {
         return Ok(None);
     }
@@ -251,12 +254,12 @@ async fn translate_group(
         .store
         .identity(IdentityKind::Group, group_openid)
         .await
-        .map_err(|_| "cannot map the group")?;
+        .map_err(|error| format!("cannot map the group: {error}"))?;
     let user_id = bridge
         .store
         .identity(IdentityKind::Member, member_openid)
         .await
-        .map_err(|_| "cannot map the group member")?;
+        .map_err(|error| format!("cannot map the group member: {error}"))?;
     let conversation = Conversation::Group(group_id);
     let is_at_event = event_type == "GROUP_AT_MESSAGE_CREATE";
     let (content, to_me) =
@@ -309,7 +312,7 @@ async fn save_message_event(
     qq: Map<String, Value>,
     to_me: bool,
     scene: MessageScene,
-) -> Result<Option<Event>, &'static str> {
+) -> Result<Option<Event>, String> {
     let mut event = Event {
         time,
         self_id: bridge.self_id,
@@ -342,7 +345,7 @@ async fn save_message_event(
             tracing::debug!("duplicate QQ message was ignored");
             return Ok(None);
         }
-        Err(_) => return Err("cannot cache the QQ message"),
+        Err(error) => return Err(format!("cannot cache the QQ message: {error}")),
     };
     if let EventKind::Message(message) = &mut event.kind {
         message.message_id = id;
@@ -365,7 +368,7 @@ async fn build_group_message(
     content: &str,
     attachments: &[Attachment],
     is_at_event: bool,
-) -> Result<(Message, bool), &'static str> {
+) -> Result<(Message, bool), String> {
     let bot_id = bridge.state.bot_id().await;
     let mut segments = Vec::new();
     let mut to_me = is_at_event;
@@ -395,7 +398,7 @@ async fn build_group_message(
                         .store
                         .identity(IdentityKind::Member, id)
                         .await
-                        .map_err(|_| "cannot map a mentioned group member")?;
+                        .map_err(|error| format!("cannot map a mentioned group member: {error}"))?;
                     trim_leading_space = false;
                     segments.push(Segment::At(AtTarget::User(user_id)));
                 } else {
@@ -690,19 +693,24 @@ async fn cache_group_profiles(
                 .iter()
                 .map(|(openid, _)| openid.clone())
                 .collect::<Vec<_>>();
-            if let Ok(ids) = bridge
+            match bridge
                 .store
                 .identity_batch(IdentityKind::Member, &openids)
                 .await
             {
-                for (openid, mention) in valid_mentions {
-                    if let Some(&entity_id) = ids.get(&openid) {
-                        profiles.push(profile_update_from_author(
-                            entity_id,
-                            mention,
-                            Some(&openid),
-                        ));
+                Ok(ids) => {
+                    for (openid, mention) in valid_mentions {
+                        if let Some(&entity_id) = ids.get(&openid) {
+                            profiles.push(profile_update_from_author(
+                                entity_id,
+                                mention,
+                                Some(&openid),
+                            ));
+                        }
                     }
+                }
+                Err(error) => {
+                    tracing::warn!(reason = %error, "QQ mentioned member profiles could not be mapped")
                 }
             }
         }
@@ -712,13 +720,16 @@ async fn cache_group_profiles(
         &message.author,
         Some(author_openid),
     ));
-    let _ = bridge
+    if let Err(error) = bridge
         .store
         .save_profiles(&profiles, bridge.cache.profile_ttl_secs, time)
-        .await;
+        .await
+    {
+        tracing::warn!(reason = %error, "QQ group member profiles were not cached");
+    }
 }
 
-pub(super) fn parse_time(timestamp: Option<&str>) -> Result<i64, &'static str> {
+pub(super) fn parse_time(timestamp: Option<&str>) -> Result<i64, String> {
     let timestamp = timestamp
         .map(str::trim)
         .filter(|value| !value.is_empty())
@@ -728,17 +739,17 @@ pub(super) fn parse_time(timestamp: Option<&str>) -> Result<i64, &'static str> {
     }
     DateTime::parse_from_rfc3339(timestamp)
         .map(|time| time.timestamp())
-        .map_err(|_| "QQ event timestamp is invalid")
+        .map_err(|error| format!("QQ event timestamp is invalid: {error}"))
 }
 
-pub(super) fn parse_time_value(timestamp: Option<&Value>) -> Result<i64, &'static str> {
+pub(super) fn parse_time_value(timestamp: Option<&Value>) -> Result<i64, String> {
     match timestamp {
         Some(Value::String(text)) => parse_time(Some(text)),
         Some(Value::Number(number)) => number
             .as_i64()
             .map(normalize_unix_timestamp)
-            .ok_or("QQ event timestamp is invalid"),
-        Some(_) => Err("QQ event timestamp is invalid"),
-        None => Err("QQ event omitted its timestamp"),
+            .ok_or_else(|| "QQ event timestamp is invalid".into()),
+        Some(_) => Err("QQ event timestamp is invalid".into()),
+        None => Err("QQ event omitted its timestamp".into()),
     }
 }

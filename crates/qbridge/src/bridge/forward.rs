@@ -96,9 +96,9 @@ async fn prepare_image(bridge: &Bridge, media: &mut Media) -> Result<(), ActionE
         return Ok(());
     }
     let (data, file_name) = if let Some(encoded) = file.strip_prefix("base64://") {
-        let data = STANDARD
-            .decode(encoded)
-            .map_err(|_| ActionError::BadParam("invalid forward image base64".into()))?;
+        let data = STANDARD.decode(encoded).map_err(|error| {
+            ActionError::BadParam(format!("invalid forward image base64: {error}"))
+        })?;
         (data, "forward.png".to_owned())
     } else {
         let path = if let Some(rest) = file.strip_prefix("file://") {
@@ -111,9 +111,9 @@ async fn prepare_image(bridge: &Bridge, media: &mut Media) -> Result<(), ActionE
             .and_then(|name| name.to_str())
             .unwrap_or("forward.png")
             .to_owned();
-        let data = tokio::fs::read(&path)
-            .await
-            .map_err(|_| ActionError::BadParam("cannot read forward image".into()))?;
+        let data = tokio::fs::read(&path).await.map_err(|error| {
+            ActionError::BadParam(format!("cannot read forward image: {error}"))
+        })?;
         (data, file_name)
     };
     let content_type = content_type(&file_name);

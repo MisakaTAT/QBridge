@@ -6,6 +6,7 @@
 #![forbid(unsafe_code)]
 
 pub mod client;
+pub mod diagnostics;
 pub mod dispatch;
 pub mod error;
 pub mod gateway;

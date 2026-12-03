@@ -23,13 +23,15 @@ pub fn opt_int<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<i64>
 /// OB11 规定为 int32 的整数，例如 `message_id`。
 pub fn int32<'de, D: Deserializer<'de>>(deserializer: D) -> Result<i32, D::Error> {
     let value = int(deserializer)?;
-    i32::try_from(value).map_err(|_| D::Error::custom("integer out of int32 range"))
+    i32::try_from(value)
+        .map_err(|error| D::Error::custom(format!("integer out of int32 range: {error}")))
 }
 
 /// 非负整数，例如时长和延迟。
 pub fn uint<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u64, D::Error> {
     let value = int(deserializer)?;
-    u64::try_from(value).map_err(|_| D::Error::custom("expected a non-negative integer"))
+    u64::try_from(value)
+        .map_err(|error| D::Error::custom(format!("expected a non-negative integer: {error}")))
 }
 
 /// 布尔值，接受 JSON 布尔或字符串 `true` / `false` / `1` / `0`。
@@ -46,10 +48,7 @@ pub fn boolean<'de, D: Deserializer<'de>>(deserializer: D) -> Result<bool, D::Er
 pub fn object<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Map<String, Value>, D::Error> {
     match Value::deserialize(deserializer)? {
         Value::Object(object) => Ok(object),
-        Value::String(text) => match serde_json::from_str(&text) {
-            Ok(Value::Object(object)) => Ok(object),
-            _ => Err(D::Error::custom("expected an object")),
-        },
+        Value::String(text) => serde_json::from_str(&text).map_err(D::Error::custom),
         _ => Err(D::Error::custom("expected an object")),
     }
 }
@@ -63,10 +62,13 @@ pub(crate) fn scalar_text(value: &Value) -> Option<String> {
     }
 }
 
-pub(crate) fn parse_int(value: Value) -> Result<i64, &'static str> {
+pub(crate) fn parse_int(value: Value) -> Result<i64, String> {
     match value {
-        Value::Number(number) => number.as_i64().ok_or("expected an integer"),
-        Value::String(text) => text.trim().parse().map_err(|_| "expected an integer"),
-        _ => Err("expected an integer"),
+        Value::Number(number) => number.as_i64().ok_or_else(|| "expected an integer".into()),
+        Value::String(text) => text
+            .trim()
+            .parse()
+            .map_err(|error| format!("expected an integer: {error}")),
+        _ => Err("expected an integer".into()),
     }
 }

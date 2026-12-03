@@ -542,7 +542,7 @@ fn media_source(kind: MediaKind, file: &str) -> Result<(MediaSource, String), Ac
     if let Some(encoded) = file.strip_prefix("base64://") {
         let bytes = STANDARD
             .decode(encoded)
-            .map_err(|_| ActionError::BadParam("invalid media base64".into()))?;
+            .map_err(|error| ActionError::BadParam(format!("invalid media base64: {error}")))?;
         if bytes.is_empty() || bytes.len() > qbridge_qq::limits::DIRECT_MEDIA_MAX_BYTES {
             return Err(ActionError::BadParam(
                 "direct media must contain 1 byte to 5 MiB".into(),
@@ -553,9 +553,8 @@ fn media_source(kind: MediaKind, file: &str) -> Result<(MediaSource, String), Ac
             kind.default_name().into(),
         ));
     }
-    let url = Url::parse(file).map_err(|_| {
-        ActionError::BadParam("media file must be an HTTP(S) URL, file URI or base64 URI".into())
-    })?;
+    let url = Url::parse(file)
+        .map_err(|error| ActionError::BadParam(format!("invalid media URL: {error}")))?;
     if !url.username().is_empty() || url.password().is_some() || url.fragment().is_some() {
         return Err(ActionError::BadParam(
             "media URL must not contain credentials or a fragment".into(),
@@ -591,7 +590,7 @@ fn integer_field(data: &Map<String, Value>, key: &str) -> Result<i64, ActionErro
             .ok_or_else(|| ActionError::BadParam(format!("{key} must be an integer"))),
         Some(Value::String(text)) => text
             .parse()
-            .map_err(|_| ActionError::BadParam(format!("{key} must be an integer"))),
+            .map_err(|error| ActionError::BadParam(format!("{key} must be an integer: {error}"))),
         _ => Err(ActionError::BadParam(format!("{key} is required"))),
     }
 }
@@ -602,7 +601,7 @@ fn parse_ark(data: &Map<String, Value>) -> Result<Ark, ActionError> {
         Some(Value::Object(object)) => object,
         Some(Value::String(text)) => {
             owned = serde_json::from_str::<Map<String, Value>>(text)
-                .map_err(|_| ActionError::BadParam("ark JSON is invalid".into()))?;
+                .map_err(|error| ActionError::BadParam(format!("ark JSON is invalid: {error}")))?;
             &owned
         }
         Some(_) => return Err(ActionError::BadParam("ark must be an object".into())),
@@ -617,9 +616,9 @@ fn parse_ark(data: &Map<String, Value>) -> Result<Ark, ActionError> {
     let kv: Vec<ArkKv> = match source.get("kv") {
         None | Some(Value::Null) => Vec::new(),
         Some(Value::Array(items)) => serde_json::from_value(Value::Array(items.clone()))
-            .map_err(|_| ActionError::BadParam("invalid ark kv entries".into()))?,
+            .map_err(|error| ActionError::BadParam(format!("invalid ark kv entries: {error}")))?,
         Some(Value::String(text)) => serde_json::from_str(text)
-            .map_err(|_| ActionError::BadParam("invalid ark kv JSON".into()))?,
+            .map_err(|error| ActionError::BadParam(format!("invalid ark kv JSON: {error}")))?,
         Some(_) => return Err(ActionError::BadParam("ark kv must be an array".into())),
     };
     for entry in &kv {
@@ -666,9 +665,9 @@ fn parse_input_notify(data: &Map<String, Value>) -> Result<(u8, u16), ActionErro
             Some(Value::Number(number)) => number.as_u64().ok_or_else(|| {
                 ActionError::BadParam(format!("input_notify {key} must be a positive integer"))
             }),
-            Some(Value::String(text)) => text.parse().map_err(|_| {
-                ActionError::BadParam(format!("input_notify {key} must be a positive integer"))
-            }),
+            Some(Value::String(text)) => text
+                .parse()
+                .map_err(|error| ActionError::BadParam(format!("input_notify {key}: {error}"))),
             Some(_) => Err(ActionError::BadParam(format!(
                 "input_notify {key} must be a positive integer"
             ))),
@@ -677,10 +676,12 @@ fn parse_input_notify(data: &Map<String, Value>) -> Result<(u8, u16), ActionErro
     let input_type = parse("type", 1)?;
     let input_second = parse("second", 60)?;
     Ok((
-        u8::try_from(input_type)
-            .map_err(|_| ActionError::BadParam("input_notify type is out of range".into()))?,
-        u16::try_from(input_second)
-            .map_err(|_| ActionError::BadParam("input_notify second is out of range".into()))?,
+        u8::try_from(input_type).map_err(|error| {
+            ActionError::BadParam(format!("input_notify type is out of range: {error}"))
+        })?,
+        u16::try_from(input_second).map_err(|error| {
+            ActionError::BadParam(format!("input_notify second is out of range: {error}"))
+        })?,
     ))
 }
 
@@ -703,8 +704,9 @@ fn parse_markdown(data: &Map<String, Value>) -> Result<Markdown, ActionError> {
             .get("params")
             .cloned()
             .ok_or_else(|| ActionError::BadParam("markdown template requires params".into()))?;
-        let params: Vec<MarkdownParam> = serde_json::from_value(params)
-            .map_err(|_| ActionError::BadParam("markdown.params must be an array".into()))?;
+        let params: Vec<MarkdownParam> = serde_json::from_value(params).map_err(|error| {
+            ActionError::BadParam(format!("markdown.params must be an array: {error}"))
+        })?;
         if params.is_empty() {
             return Err(ActionError::BadParam(
                 "markdown template requires at least one param".into(),
@@ -741,7 +743,7 @@ fn parse_markdown(data: &Map<String, Value>) -> Result<Markdown, ActionError> {
 
 fn parse_keyboard(data: &Map<String, Value>) -> Result<Keyboard, ActionError> {
     let keyboard: Keyboard = serde_json::from_value(Value::Object(data.clone()))
-        .map_err(|_| ActionError::BadParam("invalid keyboard segment".into()))?;
+        .map_err(|error| ActionError::BadParam(format!("invalid keyboard segment: {error}")))?;
     match (&keyboard.id, &keyboard.content) {
         (Some(id), None) => {
             if id.trim().is_empty() {

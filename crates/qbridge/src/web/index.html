@@ -753,7 +753,11 @@
         let data = null;
         try { data = text ? JSON.parse(text) : null; } catch (_) {}
         if (res.status === 401) throw new Unauthorized();
-        if (!res.ok) throw new Error((data && data.error) || text || "HTTP " + res.status);
+        if (!res.ok) {
+          const error = new Error((data && data.error) || text || "HTTP " + res.status);
+          error.saved = data?.saved === true;
+          throw error;
+        }
         return data;
       }
 
@@ -1097,6 +1101,10 @@
           await waitForReload();
         } catch (err) {
           if (err instanceof Unauthorized) return toLogin("密码已失效，请重新登录。");
+          if (err.saved) {
+            setDirty(false);
+            return toast(err.message, true);
+          }
           $("savebar-msg").textContent = "保存失败：" + err.message;
           $("savebar-msg").className = "text-xs text-red-600";
         } finally {
@@ -1114,7 +1122,7 @@
             if (err instanceof Unauthorized) return toLogin("密码已更新，请重新登录。");
           }
         }
-        await loadAll();
+        try { await loadAll(); } catch (err) { loadError(err); }
       }
 
       /* ---------- 概览渲染 ---------- */
@@ -1128,8 +1136,9 @@
         dot.className = "w-2 h-2 rounded-full " + (running ? (s.qq_online ? "bg-emerald-500" : "bg-amber-500") : "bg-stone-400");
         $("side-status-text").textContent = running ? (s.qq_online ? "运行中 · QQ 在线" : "运行中 · 连接中") : "未运行";
 
-        $("ov-error").hidden = !s.last_error;
-        $("ov-error-text").textContent = s.last_error || "";
+        const problem = s.last_error || configResp.parse_error;
+        $("ov-error").hidden = !problem;
+        $("ov-error-text").textContent = problem || "";
 
         const enabledTransports = [];
         if (c.http_enabled) enabledTransports.push(`HTTP (${c.http_bind})`);
@@ -1187,6 +1196,7 @@
       }
 
       function renderKnown() {
+        if (!mappings) return;
         const q = ($("map-search").value || "").trim().toLowerCase();
         const all = mappings.known_identities || [];
         const list = all.filter((x) => !q || x.openid.toLowerCase().includes(q) || String(x.entity_id).includes(q));
@@ -1399,7 +1409,7 @@
       /* ---------- 路由与登录 ---------- */
       function route() {
         let page = location.hash.replace("#", "");
-        if (!PAGES.includes(page)) page = "overview";
+        if (!configResp || !PAGES.includes(page)) page = "overview";
         document.querySelectorAll("[data-page]").forEach((el) => { el.hidden = el.dataset.page !== page; });
         document.querySelectorAll(".nav-link").forEach((a) => {
           const active = a.getAttribute("href") === "#" + page;
@@ -1412,10 +1422,10 @@
       window.addEventListener("hashchange", route);
 
       async function loadAll() {
-        const [s, c, m] = await Promise.all([api("/api/status"), api("/api/config"), api("/api/mappings")]);
+        const [s, c] = await Promise.all([api("/api/status"), api("/api/config")]);
+        sessionStorage.setItem(TOKEN_KEY, token);
         status = s;
         configResp = c;
-        mappings = m;
 
         if (s.must_change_password) {
           showInitStep(1);
@@ -1427,13 +1437,23 @@
         }
         showView("app");
         renderOverview();
-        renderMappings();
+        try {
+          mappings = await api("/api/mappings");
+          renderMappings();
+        } catch (err) {
+          if (err instanceof Unauthorized) throw err;
+          mappings = null;
+          $("map-file").textContent = "—";
+          const row = `<tr><td colspan="4" class="py-3 text-red-600">${esc(err.message)}</td></tr>`;
+          $("map-bound").innerHTML = $("map-known").innerHTML = row;
+        }
         if (!dirty) fillSettings(c.config);
         route();
       }
 
       async function toLogin(msg = "") {
         token = "";
+        configResp = null;
         sessionStorage.removeItem(TOKEN_KEY);
         $("login-error").hidden = !msg;
         $("login-error").textContent = msg;
@@ -1449,6 +1469,15 @@
         }
       }
 
+      function loadError(err) {
+        if (err instanceof Unauthorized) return toLogin("管理密码无效，请重新登录。");
+        showView("app");
+        location.hash = "#overview";
+        route();
+        $("ov-error").hidden = false;
+        $("ov-error-text").textContent = err.message;
+      }
+
       $("login-form").addEventListener("submit", async (e) => {
         e.preventDefault();
         const val = $("login-password").value.trim();
@@ -1456,18 +1485,14 @@
         token = val;
         try {
           await loadAll();
-          sessionStorage.setItem(TOKEN_KEY, token);
           $("login-password").value = "";
         } catch (err) {
-          toLogin(err instanceof Unauthorized ? "密码不正确。" : err.message);
+          loadError(err);
         }
       });
 
       $("btn-refresh").addEventListener("click", async () => {
-        try { await loadAll(); toast("已刷新"); } catch (err) {
-          if (err instanceof Unauthorized) return toLogin();
-          toast(err.message, true);
-        }
+        try { await loadAll(); toast("已刷新"); } catch (err) { loadError(err); }
       });
 
       $("btn-reload").addEventListener("click", async () => {
@@ -1486,7 +1511,7 @@
 
       (async () => {
         if (!token) return toLogin();
-        try { await loadAll(); } catch (_) { toLogin(); }
+        try { await loadAll(); } catch (err) { loadError(err); }
       })();
     })();
   </script>

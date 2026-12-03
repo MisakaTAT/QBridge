@@ -107,18 +107,16 @@ async fn enforces_auth_and_http_status_contract() {
             .status(),
         406
     );
-    assert_eq!(
-        client
-            .post(format!("{server_url}/get_login_info"))
-            .bearer_auth("TOKEN")
-            .header("content-type", "application/json")
-            .body("{")
-            .send()
-            .await
-            .unwrap()
-            .status(),
-        400
-    );
+    let malformed = client
+        .post(format!("{server_url}/get_login_info"))
+        .bearer_auth("TOKEN")
+        .header("content-type", "application/json")
+        .body("{")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(malformed.status(), 400);
+    assert!(malformed.text().await.unwrap().contains("line 1 column 1"));
     assert_eq!(
         client
             .put(format!("{server_url}/get_login_info"))

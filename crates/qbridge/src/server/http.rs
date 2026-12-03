@@ -125,7 +125,14 @@ async fn http_action(
             if content_type == "application/json" {
                 match serde_json::from_slice::<Value>(&body) {
                     Ok(Value::Object(body)) => params.extend(body),
-                    _ => return StatusCode::BAD_REQUEST.into_response(),
+                    Ok(_) => return StatusCode::BAD_REQUEST.into_response(),
+                    Err(error) => {
+                        return (
+                            StatusCode::BAD_REQUEST,
+                            Json(failure(ActionError::BadParam(error.to_string()))),
+                        )
+                            .into_response();
+                    }
                 }
             } else if content_type == "application/x-www-form-urlencoded" {
                 let mut form = Map::new();

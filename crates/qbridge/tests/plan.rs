@@ -140,6 +140,14 @@ fn rejects_display_changing_media_options_but_ignores_fetch_options() {
 
 #[test]
 fn parses_media_sources() {
+    for (file, reason) in [
+        ("private-path", "relative URL without a base"),
+        ("base64://A===", "offset"),
+    ] {
+        let message = Message(vec![Segment::Image(media(file))]);
+        let error = plan_message(message, json!({})).unwrap_err().message();
+        assert!(error.contains(reason) && !error.contains(file), "{error}");
+    }
     let local = std::env::temp_dir().join("qbridge-plan-image.png");
     let local_url = url::Url::from_file_path(&local).unwrap().to_string();
     let cases = [

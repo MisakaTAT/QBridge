@@ -5,9 +5,9 @@
 
 use crate::{
     client::{Client, Intents},
+    diagnostics,
     dispatch::Envelope,
     error::Error,
-    redact,
 };
 use async_trait::async_trait;
 use futures_util::{SinkExt, Stream, StreamExt, future::BoxFuture};
@@ -35,6 +35,8 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_IDENTIFY_DELAY: Duration = Duration::from_secs(5);
 
 mod checkpoint;
+#[cfg(test)]
+mod tests;
 use checkpoint::CheckpointWriter;
 pub use checkpoint::GatewayAcknowledgement;
 
@@ -205,11 +207,14 @@ pub fn connect(
 
 enum Failure {
     Fatal(Error),
-    Reconnect { reason: &'static str, ready: bool },
+    Reconnect { reason: String, ready: bool },
 }
 
-fn reconnect(reason: &'static str, ready: bool) -> Failure {
-    Failure::Reconnect { reason, ready }
+fn reconnect(reason: impl Into<String>, ready: bool) -> Failure {
+    Failure::Reconnect {
+        reason: reason.into(),
+        ready,
+    }
 }
 
 struct DiscoveredGateway {
@@ -240,7 +245,7 @@ async fn discover_gateway(client: &Client) -> Result<DiscoveredGateway, Failure>
             let raw_url = client
                 .gateway_url()
                 .await
-                .map_err(|error| client_failure(error, "gateway discovery failed"))?;
+                .map_err(|error| client_failure(error, "GET /gateway"))?;
             let url = validate_gateway_url(&raw_url).map_err(Failure::Fatal)?;
             Ok(DiscoveredGateway {
                 url,
@@ -248,7 +253,7 @@ async fn discover_gateway(client: &Client) -> Result<DiscoveredGateway, Failure>
                 max_concurrency: 1,
             })
         }
-        Err(error) => Err(client_failure(error, "gateway discovery failed")),
+        Err(error) => Err(client_failure(error, "GET /gateway/bot")),
     }
 }
 
@@ -375,7 +380,7 @@ async fn run(
 ) {
     if let Err(error) = resolve_shards(config.shard, 1) {
         tracing::warn!(
-            reason = %redact::text(&error.to_string()),
+            reason = %error.log_detail(),
             "QQ Gateway terminated by invalid shard configuration"
         );
         online.store(false, Ordering::Release);
@@ -391,7 +396,7 @@ async fn run(
             Ok(discovered) => break discovered,
             Err(Failure::Fatal(error)) => {
                 tracing::warn!(
-                    reason = %redact::text(&error.to_string()),
+                    reason = %error.log_detail(),
                     "QQ Gateway terminated by a non-recoverable error"
                 );
                 online.store(false, Ordering::Release);
@@ -408,7 +413,7 @@ async fn run(
         Ok(shards) => shards,
         Err(error) => {
             tracing::warn!(
-                reason = %redact::text(&error.to_string()),
+                reason = %error.log_detail(),
                 "QQ Gateway terminated by invalid shard configuration"
             );
             online.store(false, Ordering::Release);
@@ -446,6 +451,9 @@ async fn run(
         });
     }
     while let Some(result) = tasks.join_next().await {
+        if let Err(error) = &result {
+            tracing::warn!(reason = %error, "QQ Gateway shard task failed");
+        }
         if matches!(result, Ok(true) | Err(_)) {
             cancel.cancel();
         }
@@ -488,7 +496,7 @@ async fn run_shard(
             tracing::warn!(
                 shard_id = shard.id,
                 shard_count = shard.count,
-                reason = %redact::text(&error.to_string()),
+                reason = %error.log_detail(),
                 "cannot load persisted Gateway session; starting without Resume"
             );
             None
@@ -528,7 +536,7 @@ async fn run_shard(
                 tracing::warn!(
                     shard_id = shard.id,
                     shard_count = shard.count,
-                    reason = %redact::text(&error.to_string()),
+                    reason = %error.log_detail(),
                     "QQ Gateway terminated by a non-recoverable error"
                 );
                 fatal = true;
@@ -596,8 +604,16 @@ async fn run_once(
         tokio_tungstenite::connect_async_with_config(url.as_str(), Some(socket_config), false),
     )
     .await
-    .map_err(|_| reconnect("gateway connect timed out", false))?
-    .map_err(|_| reconnect("gateway handshake failed", false))?;
+    .map_err(|error| reconnect(format!("gateway connect timed out: {error}"), false))?
+    .map_err(|error| {
+        reconnect(
+            format!(
+                "gateway handshake failed: {}",
+                diagnostics::websocket(&error)
+            ),
+            false,
+        )
+    })?;
     tracing::info!(
         shard_id = shard.id,
         shard_count = shard.count,
@@ -613,12 +629,12 @@ async fn run_once(
                 Control::Text(text) => Message::Text(text.into()),
                 Control::Pong(data) => Message::Pong(data.into()),
             };
-            if sink.send(message).await.is_err() {
-                break;
-            }
+            sink.send(message)
+                .await
+                .map_err(|error| diagnostics::websocket(&error))?;
         }
+        Ok(())
     });
-
     let (fail_tx, mut fail_rx) = mpsc::channel::<&'static str>(1);
     let sequence = Arc::new(AtomicU64::new(session.as_ref().map(|s| s.seq).unwrap_or(0)));
     let ack_pending = Arc::new(AtomicBool::new(false));
@@ -637,10 +653,7 @@ async fn run_once(
             _ = cancel.cancelled() => break Ok(ready),
             _ = child.cancelled() => break Ok(ready),
             writer_result = &mut writer => {
-                match writer_result {
-                    Ok(()) => break Err(reconnect("gateway writer stopped", ready)),
-                    Err(_) => break Err(reconnect("gateway writer failed", ready)),
-                }
+                break Err(reconnect(writer_stopped(writer_result), ready));
             }
             reason = fail_rx.recv() => {
                 break Err(reconnect(reason.unwrap_or("heartbeat stopped"), ready));
@@ -654,13 +667,13 @@ async fn run_once(
                 };
                 let message = match incoming {
                     Ok(message) => message,
-                    Err(_) => break Err(reconnect("gateway receive failed", ready)),
+                    Err(error) => break Err(reconnect(format!("gateway receive failed: {}", diagnostics::websocket(&error)), ready)),
                 };
                 match message {
                     Message::Text(text) => {
                         let payload: Value = match serde_json::from_str(&text) {
                             Ok(payload) => payload,
-                            Err(_) => break Err(reconnect("gateway sent invalid JSON", ready)),
+                            Err(error) => break Err(reconnect(format!("gateway sent invalid JSON: {error}"), ready)),
                         };
                         match payload.get("op").and_then(Value::as_u64) {
                             Some(10) => {
@@ -710,7 +723,7 @@ async fn run_once(
                                     .await
                                     .is_err()
                                 {
-                                    break Err(reconnect("gateway writer unavailable", ready));
+                                    break Err(reconnect(writer_stopped((&mut writer).await), ready));
                                 }
                                 heartbeat = Some(spawn_heartbeat(
                                     interval,
@@ -732,7 +745,7 @@ async fn run_once(
                                     .await
                                     .is_err()
                                 {
-                                    break Err(reconnect("gateway writer unavailable", ready));
+                                    break Err(reconnect(writer_stopped((&mut writer).await), ready));
                                 }
                             }
                             Some(7) => break Err(reconnect("gateway requested reconnect", ready)),
@@ -818,7 +831,7 @@ async fn run_once(
                     }
                     Message::Ping(payload) => {
                         if control_tx.send(Control::Pong(payload.to_vec())).await.is_err() {
-                            break Err(reconnect("gateway writer unavailable", ready));
+                            break Err(reconnect(writer_stopped((&mut writer).await), ready));
                         }
                     }
                     Message::Close(frame) => {
@@ -857,6 +870,14 @@ async fn run_once(
     }
     writer.abort();
     result
+}
+
+fn writer_stopped(result: Result<Result<(), String>, tokio::task::JoinError>) -> String {
+    match result {
+        Ok(Ok(())) => "gateway writer control channel closed".into(),
+        Ok(Err(detail)) => format!("gateway write failed: {detail}"),
+        Err(error) => format!("gateway writer failed: {error}"),
+    }
 }
 
 fn spawn_heartbeat(
@@ -901,16 +922,17 @@ fn heartbeat_payload(sequence: u64) -> Value {
     })
 }
 
-fn client_failure(error: Error, reason: &'static str) -> Failure {
-    if error.is_auth() {
-        Failure::Fatal(error)
+fn client_failure(error: Error, operation: &'static str) -> Failure {
+    if let Error::Auth(detail) = error {
+        Failure::Fatal(Error::auth(format!("{operation}: {detail}")))
     } else {
-        reconnect(reason, false)
+        reconnect(format!("{operation}: {}", error.log_detail()), false)
     }
 }
 
 fn validate_gateway_url(raw: &str) -> Result<Url, Error> {
-    let url = Url::parse(raw).map_err(|_| Error::decode("invalid gateway URL"))?;
+    let url =
+        Url::parse(raw).map_err(|error| Error::decode(format!("invalid gateway URL: {error}")))?;
     let loopback = match url.host() {
         Some(url::Host::Domain(host)) => host.eq_ignore_ascii_case("localhost"),
         Some(url::Host::Ipv4(host)) => host.is_loopback(),

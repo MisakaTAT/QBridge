@@ -490,31 +490,44 @@ fn private_register_usage(command: &str) -> String {
     format!("Usage: {command} <user_id> or {command} unbind.")
 }
 
-async fn custom_mapped_id(bridge: &Bridge, kind: IdentityKind, openid: &str) -> Option<i64> {
-    let path = bridge.mapping_file.as_ref()?.clone();
+async fn custom_mapped_id(
+    bridge: &Bridge,
+    kind: IdentityKind,
+    openid: &str,
+) -> Result<Option<i64>, String> {
+    let Some(path) = bridge.mapping_file.clone() else {
+        return Ok(None);
+    };
     let self_id = bridge.self_id;
-    let openid = openid.to_owned();
-    tokio::task::spawn_blocking(move || {
-        let mappings = CustomMappings::load(&path, self_id).ok()?;
-        match kind {
-            IdentityKind::Group => mappings.groups.get(&openid).copied(),
-            IdentityKind::User | IdentityKind::Member => mappings.users.get(&openid).copied(),
-        }
+    let mappings = tokio::task::spawn_blocking(move || CustomMappings::load(&path, self_id))
+        .await
+        .map_err(|error| {
+            if error.is_cancelled() {
+                "mapping lookup task cancelled"
+            } else {
+                "mapping lookup task panicked"
+            }
+        })?
+        .map_err(|error| error.to_string())?;
+    Ok(match kind {
+        IdentityKind::Group => mappings.groups.get(openid).copied(),
+        IdentityKind::User | IdentityKind::Member => mappings.users.get(openid).copied(),
     })
-    .await
-    .ok()
-    .flatten()
 }
 
 fn format_openid_reply(
     openid_label: &str,
     openid: &str,
     id_label: &str,
-    mapped: Option<i64>,
+    mapped: Result<Option<i64>, String>,
 ) -> String {
     match mapped {
-        Some(id) => format!("{openid_label}: {openid}\n{id_label}: {id}"),
-        None => format!("{openid_label}: {openid}"),
+        Ok(Some(id)) => format!("{openid_label}: {openid}\n{id_label}: {id}"),
+        Ok(None) => format!("{openid_label}: {openid}"),
+        Err(reason) => {
+            tracing::warn!(%reason, "identity command mapping lookup failed");
+            "Lookup failed: could not read the mapping file.".into()
+        }
     }
 }
 
@@ -538,6 +551,10 @@ pub(super) async fn try_handle_c2c(bridge: &Bridge, message: &C2cMessage) -> boo
     if match_command(&tokens, &bridge.identity_commands).is_none() {
         return false;
     }
+    let Ok(user) = UserOpenId::new(user_openid) else {
+        tracing::warn!("identity command skipped: invalid C2C reply peer");
+        return true;
+    };
     let is_admin = bridge
         .identity_commands
         .is_authorized(user_openid, message.author.union_openid.as_deref());
@@ -564,9 +581,7 @@ pub(super) async fn try_handle_c2c(bridge: &Bridge, message: &C2cMessage) -> boo
             None => return false,
         }
     };
-    if let Ok(user) = UserOpenId::new(user_openid) {
-        send_passive_reply(bridge, &Peer::User(user), &message.id, reply).await;
-    }
+    send_passive_reply(bridge, &Peer::User(user), &message.id, reply).await;
     true
 }
 
@@ -583,6 +598,10 @@ pub(super) async fn try_handle_group(bridge: &Bridge, message: &GroupMessage) ->
     if match_command(&tokens, &bridge.identity_commands).is_none() {
         return false;
     }
+    let Ok(group) = GroupOpenId::new(&message.group_openid) else {
+        tracing::warn!("identity command skipped: invalid group reply peer");
+        return true;
+    };
     let event_mentions = extract_event_mentions(&message.mentions, bot_id.as_deref());
     let is_admin = bridge
         .identity_commands
@@ -659,9 +678,7 @@ pub(super) async fn try_handle_group(bridge: &Bridge, message: &GroupMessage) ->
             None => return false,
         }
     };
-    if let Ok(group) = GroupOpenId::new(&message.group_openid) {
-        send_passive_reply(bridge, &Peer::Group(group), &message.id, reply).await;
-    }
+    send_passive_reply(bridge, &Peer::Group(group), &message.id, reply).await;
     true
 }
 
@@ -754,6 +771,6 @@ async fn execute_unregister(bridge: &Bridge, kind: IdentityKind, openid: &str) -
 async fn send_passive_reply(bridge: &Bridge, peer: &Peer, msg_id: &str, content: String) {
     let body = OutgoingMessage::text(content).passive(msg_id, 1);
     if let Err(error) = bridge.qq.send_message(peer, &body).await {
-        tracing::warn!(reason = %error, "failed to send identity command reply");
+        tracing::warn!(reason = %error.log_detail(), "failed to send identity command reply");
     }
 }

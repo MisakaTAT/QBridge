@@ -12,16 +12,21 @@ pub enum Ws {
 
 impl Ws {
     pub async fn send_text(&mut self, text: &str) -> bool {
-        match self {
+        let result = match self {
             Self::Forward(socket) => socket
                 .send(AxumMessage::Text(text.to_owned().into()))
                 .await
-                .is_ok(),
+                .map_err(|error| error.to_string()),
             Self::Reverse(socket) => socket
                 .send(Message::Text(text.to_owned().into()))
                 .await
-                .is_ok(),
+                .map_err(|error| qbridge_qq::diagnostics::websocket(&error)),
+        };
+        if let Err(reason) = result {
+            tracing::warn!(reason, "OB11 WebSocket write failed");
+            return false;
         }
+        true
     }
 
     pub async fn next_text(&mut self) -> Option<String> {
@@ -32,12 +37,15 @@ impl Ws {
                     Ok(AxumMessage::Binary(bytes)) => bytes,
                     Ok(AxumMessage::Close(_)) => return None,
                     Ok(AxumMessage::Ping(payload)) => {
-                        let _ = socket.send(AxumMessage::Pong(payload)).await;
+                        if let Err(error) = socket.send(AxumMessage::Pong(payload)).await {
+                            tracing::warn!(reason = %error, "OB11 forward WebSocket pong failed");
+                            return None;
+                        }
                         continue;
                     }
                     Ok(AxumMessage::Pong(_)) => continue,
                     Err(error) => {
-                        tracing::warn!(error = %error, "OB11 forward WebSocket read failed");
+                        tracing::warn!(reason = %error, "OB11 forward WebSocket read failed");
                         return None;
                     }
                 },
@@ -46,19 +54,24 @@ impl Ws {
                     Ok(Message::Binary(bytes)) => bytes,
                     Ok(Message::Close(_)) => return None,
                     Ok(Message::Ping(payload)) => {
-                        let _ = socket.send(Message::Pong(payload)).await;
+                        if let Err(error) = socket.send(Message::Pong(payload)).await {
+                            tracing::warn!(reason = %qbridge_qq::diagnostics::websocket(&error), "OB11 reverse WebSocket pong failed");
+                            return None;
+                        }
                         continue;
                     }
                     Ok(_) => continue,
                     Err(error) => {
-                        tracing::warn!(error = %error, "OB11 reverse WebSocket read failed");
+                        tracing::warn!(reason = %qbridge_qq::diagnostics::websocket(&error), "OB11 reverse WebSocket read failed");
                         return None;
                     }
                 },
             };
             match String::from_utf8(binary.into()) {
                 Ok(text) => return Some(text),
-                Err(_) => tracing::warn!("OB11 WebSocket binary message is not valid UTF-8"),
+                Err(error) => {
+                    tracing::warn!(reason = %error, "OB11 WebSocket binary message is not valid UTF-8")
+                }
             }
         }
     }

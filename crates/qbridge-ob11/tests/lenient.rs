@@ -42,6 +42,8 @@ fn optional_integer_treats_null_and_missing_as_none() {
 
 #[test]
 fn rejects_invalid_integers() {
+    let cause = "abc".parse::<i64>().unwrap_err().to_string();
+    assert!(parse(json!({"int": "abc"})).unwrap_err().contains(&cause));
     assert!(parse(json!({"int": "abc"})).is_err());
     assert!(parse(json!({"int": 1.5})).is_err());
     assert!(parse(json!({"int": true})).is_err());
@@ -70,9 +72,15 @@ fn accepts_boolean_strings() {
 
 #[test]
 fn accepts_objects_and_json_object_strings() {
+    assert!(
+        parse(json!({"int": 1, "object": "{"}))
+            .unwrap_err()
+            .contains("line 1 column")
+    );
     let direct = parse(json!({"int": 1, "object": {"a": 1}})).unwrap();
     let text = parse(json!({"int": 1, "object": "{\"a\":1}"})).unwrap();
     assert_eq!(direct.object, text.object);
     assert!(parse(json!({"int": 1, "object": "[1]"})).is_err());
+    assert!(parse(json!({"int": 1, "object": "null"})).is_err());
     assert!(parse(json!({"int": 1, "object": 3})).is_err());
 }

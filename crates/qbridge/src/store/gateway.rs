@@ -8,25 +8,28 @@ impl Store {
     pub async fn gateway_session(&self, shard_id: u32) -> Result<Option<Session>, Error> {
         let shard_id = i64::from(shard_id);
         self.call(move |connection| {
-            let row: Option<(String, i64, i64, i64)> = connection
+            connection
                 .query_row(
-                    "SELECT session_id, seq, intents, shard_count FROM gateway_session WHERE shard_id=?1",
+                    "SELECT session_id, seq, intents, shard_count FROM gateway_session \
+                     WHERE shard_id=?1",
                     params![shard_id],
-                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                    |row| {
+                        let counter = |index| -> rusqlite::Result<u64> {
+                            let value: i64 = row.get(index)?;
+                            value
+                                .try_into()
+                                .map_err(|_| rusqlite::Error::IntegralValueOutOfRange(index, value))
+                        };
+                        Ok(Session {
+                            session_id: row.get(0)?,
+                            seq: counter(1)?,
+                            intents: counter(2)?,
+                            shard_count: row.get::<_, std::num::NonZeroU32>(3)?.get(),
+                        })
+                    },
                 )
                 .optional()
-                .map_err(database)?;
-            Ok(row.and_then(|(session_id, seq, intents, shard_count)| {
-                let seq = u64::try_from(seq).ok()?;
-                let intents = u64::try_from(intents).ok()?;
-                let shard_count = u32::try_from(shard_count).ok().filter(|count| *count > 0)?;
-                Some(Session {
-                    session_id,
-                    seq,
-                    intents,
-                    shard_count,
-                })
-            }))
+                .map_err(database)
         })
         .await
     }
@@ -38,8 +41,12 @@ impl Store {
     ) -> Result<(), Error> {
         let shard_id = i64::from(shard_id);
         let session_id = session.session_id.clone();
-        let seq = i64::try_from(session.seq).unwrap_or(i64::MAX);
-        let intents = i64::try_from(session.intents).unwrap_or(i64::MAX);
+        let counter = |value| {
+            i64::try_from(value)
+                .map_err(|error: std::num::TryFromIntError| Error::Database(error.to_string()))
+        };
+        let seq = counter(session.seq)?;
+        let intents = counter(session.intents)?;
         let shard_count = i64::from(session.shard_count.max(1));
         self.call(move |connection| {
             connection
@@ -75,20 +82,22 @@ impl Store {
 #[async_trait::async_trait]
 impl SessionStore for Store {
     async fn load(&self, shard_id: u32) -> Result<Option<Session>, qbridge_qq::Error> {
-        self.gateway_session(shard_id)
-            .await
-            .map_err(|_| qbridge_qq::Error::decode("cannot load Gateway session"))
+        self.gateway_session(shard_id).await.map_err(|error| {
+            qbridge_qq::Error::decode(format!("cannot load Gateway session: {error}"))
+        })
     }
 
     async fn save(&self, shard_id: u32, session: &Session) -> Result<(), qbridge_qq::Error> {
         self.save_gateway_session(shard_id, session)
             .await
-            .map_err(|_| qbridge_qq::Error::decode("cannot save Gateway session"))
+            .map_err(|error| {
+                qbridge_qq::Error::decode(format!("cannot save Gateway session: {error}"))
+            })
     }
 
     async fn clear(&self, shard_id: u32) -> Result<(), qbridge_qq::Error> {
-        self.clear_gateway_session(shard_id)
-            .await
-            .map_err(|_| qbridge_qq::Error::decode("cannot clear Gateway session"))
+        self.clear_gateway_session(shard_id).await.map_err(|error| {
+            qbridge_qq::Error::decode(format!("cannot clear Gateway session: {error}"))
+        })
     }
 }

@@ -67,15 +67,15 @@ async fn connect(
     config: &ReverseConfig,
 ) -> Result<
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
-    &'static str,
+    String,
 > {
     let mut request = config
         .url
         .as_str()
         .into_client_request()
-        .map_err(|_| "invalid reverse WebSocket URL")?;
-    let self_id =
-        HeaderValue::from_str(&hub.self_id().to_string()).map_err(|_| "invalid self_id header")?;
+        .map_err(|error| qbridge_qq::diagnostics::websocket(&error))?;
+    let self_id = HeaderValue::from_str(&hub.self_id().to_string())
+        .map_err(|error| format!("invalid self_id header: {error}"))?;
     request.headers_mut().insert("X-Self-ID", self_id);
     request.headers_mut().insert(
         "X-Client-Role",
@@ -84,11 +84,11 @@ async fn connect(
     request.headers_mut().insert(
         "User-Agent",
         HeaderValue::from_str(&format!("qbridge/{}", crate::VERSION))
-            .map_err(|_| "invalid User-Agent header")?,
+            .map_err(|error| format!("invalid User-Agent header: {error}"))?,
     );
     if let Some(token) = hub.access_token() {
         let mut authorization = HeaderValue::from_str(&format!("Bearer {token}"))
-            .map_err(|_| "invalid access_token header")?;
+            .map_err(|error| format!("invalid access_token header: {error}"))?;
         authorization.set_sensitive(true);
         request.headers_mut().insert("Authorization", authorization);
     }
@@ -100,8 +100,11 @@ async fn connect(
         tokio_tungstenite::connect_async_with_config(request, Some(socket_config), false),
     )
     .await
-    .map_err(|_| "reverse WebSocket connect timed out")?;
-    result
-        .map(|(socket, _)| socket)
-        .map_err(|_| "reverse WebSocket handshake failed")
+    .map_err(|error| format!("reverse WebSocket connect timed out: {error}"))?;
+    result.map(|(socket, _)| socket).map_err(|error| {
+        format!(
+            "reverse WebSocket handshake failed: {}",
+            qbridge_qq::diagnostics::websocket(&error)
+        )
+    })
 }

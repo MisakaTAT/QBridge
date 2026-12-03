@@ -303,6 +303,7 @@ async fn config_never_leaks_secrets_and_preserves_http_post_secrets_on_removal()
     let config_path = dir.join("qbridge.toml");
     let mapping_path = dir.join("mappings.toml");
     let storage_path = dir.join("qbridge.sqlite");
+    std::fs::write(&config_path, "[invalid").unwrap();
     let mut server = TestServer::start(
         config_path.clone(),
         "panel-secret",
@@ -313,6 +314,13 @@ async fn config_never_leaks_secrets_and_preserves_http_post_secrets_on_removal()
     .await;
     let client = reqwest::Client::new();
 
+    let listed = client
+        .get(server.url("/api/mappings"))
+        .bearer_auth("panel-secret")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(listed.status(), 500);
     let initial: Value = client
         .get(server.url("/api/config"))
         .bearer_auth("panel-secret")
@@ -391,6 +399,7 @@ async fn config_never_leaks_secrets_and_preserves_http_post_secrets_on_removal()
     );
     let second_item = updated["http_post"][1].clone();
     updated["http_post"] = json!([second_item]);
+    server.reload_rx.close();
     let save2 = client
         .put(server.url("/api/config"))
         .bearer_auth("panel-secret")
@@ -398,7 +407,10 @@ async fn config_never_leaks_secrets_and_preserves_http_post_secrets_on_removal()
         .send()
         .await
         .unwrap();
-    assert_eq!(save2.status(), 200);
+    assert_eq!(save2.status(), 503);
+    let body = save2.json::<Value>().await.unwrap();
+    assert_eq!(body["saved"], true);
+    assert_eq!(body["reloading"], false);
 
     let on_disk = Config::load(&config_path).unwrap().resolve().unwrap();
     assert!(!on_disk.qq.group_member_mentions);
@@ -578,18 +590,11 @@ async fn first_run_init_forces_password_change_starts_without_ob11_then_enables_
     assert!(result.is_ok(), "app exited with error: {result:?}");
 }
 
-#[tokio::test]
-async fn mappings_crud_in_running_mode() {
-    let dir = TempDir::new("mappings");
-    let config_path = dir.join("qbridge.toml");
-    let mapping_path = dir.join("mappings.toml");
-    let db_path = dir.join("qbridge.sqlite");
-
-    let store = Store::open(&db_path, "102030405").unwrap();
-    let seen_user_id = store
-        .identity(IdentityKind::Member, "USER_OPENID_SEEN")
-        .await
-        .unwrap();
+async fn running_server(
+    config_path: PathBuf,
+    mapping_path: PathBuf,
+    store: Store,
+) -> (TestServer, Arc<Hub>) {
     let qq = Arc::new(
         Client::with_endpoints(
             "102030405",
@@ -623,6 +628,22 @@ async fn mappings_crud_in_running_mode() {
         },
     )
     .await;
+    (server, hub)
+}
+
+#[tokio::test]
+async fn mappings_crud_in_running_mode() {
+    let dir = TempDir::new("mappings");
+    let config_path = dir.join("qbridge.toml");
+    let mapping_path = dir.join("mappings.toml");
+    let db_path = dir.join("qbridge.sqlite");
+
+    let store = Store::open(&db_path, "102030405").unwrap();
+    let seen_user_id = store
+        .identity(IdentityKind::Member, "USER_OPENID_SEEN")
+        .await
+        .unwrap();
+    let (server, hub) = running_server(config_path, mapping_path, store.clone()).await;
     let client = reqwest::Client::new();
 
     let add = client
@@ -684,6 +705,32 @@ async fn mappings_crud_in_running_mode() {
         .await
         .unwrap();
     assert_eq!(missing.status(), 404);
+
+    hub.shutdown();
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn mappings_propagates_identity_export_error() {
+    let dir = TempDir::new("identity-export");
+    let db_path = dir.join("store.sqlite");
+    drop(Store::open(&db_path, "102030405").unwrap());
+    rusqlite::Connection::open(&db_path)
+        .unwrap()
+        .execute("DROP TABLE identity", [])
+        .unwrap();
+    let store = Store::open(&db_path, "102030405").unwrap();
+    let (server, hub) =
+        running_server(dir.join("config.toml"), dir.join("mappings.toml"), store).await;
+    let client = reqwest::Client::new();
+    let failed = client
+        .get(server.url("/api/mappings"))
+        .bearer_auth("map-token")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(failed.status(), 500);
+    assert!(failed.json::<Value>().await.unwrap()["error"].is_string());
 
     hub.shutdown();
     server.stop().await;

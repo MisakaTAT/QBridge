@@ -311,6 +311,20 @@ fn accepts_outbound_transports_without_an_ob11_listener() {
 
 #[test]
 fn validates_websocket_and_post_urls() {
+    for section in ["reverse_ws", "http_post"] {
+        let text =
+            format!("self_id=1\n[qq]\napp_id='1'\nsecret='s'\n[[{section}]]\nurl='private-path'");
+        let error = Config::parse(&text)
+            .unwrap()
+            .resolve()
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(
+            error.contains("relative URL without a base") && !error.contains("private-path"),
+            "{error}"
+        );
+    }
     let config = Config::parse(
         r#"
 self_id = 1
@@ -620,4 +634,33 @@ fn serializes_and_saves_config_with_web_and_env_secrets() {
     assert!(reloaded.web.as_ref().unwrap().enabled);
     assert_eq!(reloaded.http_post.len(), 1);
     let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn malformed_config_reports_location_without_echoing_values() {
+    let error = Config::parse("[qq]\ngroup_member_mentions = \"test-value\"").unwrap_err();
+    assert!(error.to_string().contains("line 2"));
+    assert!(
+        error.to_string().contains("expected") && error.to_string().contains("bool"),
+        "{error}"
+    );
+    assert!(!format!("{error:?}").contains("test-value"));
+
+    let error = Config::parse("[qq]\ngroup_at_markdown = true")
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("unknown field `group_at_markdown`"),
+        "{error}"
+    );
+    assert!(!error.contains("= true"));
+
+    let error = Config::parse("[qq]\nsource = 'test-value'")
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("unknown variant") && error.contains("gateway"),
+        "{error}"
+    );
+    assert!(!error.contains("test-value"));
 }

@@ -164,10 +164,9 @@ impl Segment {
             "file" => Self::File(Media::from_data(data)?),
             "at" => Self::At(match data.remove("qq") {
                 Some(Value::String(text)) if text == "all" => AtTarget::All,
-                Some(value) => AtTarget::User(
-                    parse_int(value)
-                        .map_err(|_| invalid("at segment qq must be all or an integer"))?,
-                ),
+                Some(value) => AtTarget::User(parse_int(value).map_err(|error| {
+                    invalid(format!("at segment qq must be all or an integer: {error}"))
+                })?),
                 None => return Err(invalid("at segment requires qq")),
             }),
             "reply" => Self::Reply(int32(data.remove("id"), "reply segment id")?),
@@ -318,10 +317,9 @@ impl Node {
 }
 
 fn int32(value: Option<Value>, field: &str) -> Result<i32, MessageError> {
-    value
-        .and_then(|value| parse_int(value).ok())
-        .and_then(|value| i32::try_from(value).ok())
-        .ok_or_else(|| invalid(format!("{field} must be an int32 integer")))
+    let value = value.ok_or_else(|| invalid(format!("{field} must be an int32 integer")))?;
+    let value = parse_int(value).map_err(|error| invalid(format!("{field}: {error}")))?;
+    i32::try_from(value).map_err(|error| invalid(format!("{field}: {error}")))
 }
 
 /// 取第一个存在的作者字段，并移除所有别名。

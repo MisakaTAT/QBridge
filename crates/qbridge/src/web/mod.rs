@@ -4,7 +4,7 @@ pub mod dto;
 
 use crate::{
     bridge::Bridge,
-    config::{Config, Secret, WebConfig},
+    config::{Config, Error as ConfigError, Secret, WebConfig},
     server::Hub,
     store::{CustomMappings, Error as StoreError, IdentityKind, UnregisterOutcome},
 };
@@ -21,7 +21,7 @@ use serde_json::{Value, json};
 use sha1::{Digest, Sha1};
 use std::{
     net::SocketAddr,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -346,10 +346,10 @@ async fn change_password(
     let web_bind = state.web_bind;
     let password_for_save = new_password.clone();
     let persisted = match tokio::task::spawn_blocking(move || {
-        if !path.exists() {
+        let Some(mut config) = load_existing_config(&path).map_err(|error| error.to_string())?
+        else {
             return Ok::<bool, String>(false);
-        }
-        let mut config = Config::load(&path).map_err(|error| error.to_string())?;
+        };
         let web = config.web.get_or_insert(WebConfig {
             enabled: true,
             bind: web_bind,
@@ -390,20 +390,39 @@ async fn change_password(
     .into_response()
 }
 
+fn load_existing_config(path: &Path) -> Result<Option<Config>, ConfigError> {
+    match Config::load(path) {
+        Ok(config) => Ok(Some(config)),
+        Err(ConfigError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn internal_error(error: impl std::fmt::Display) -> Response {
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        Json(json!({"error": error.to_string()})),
+    )
+        .into_response()
+}
+
 async fn get_config(State(state): State<WebState>, headers: HeaderMap) -> Response {
     if let Some(response) = authorize(&state, &headers).await {
         return response;
     }
-    let (config, is_default, parse_error) = match Config::load(&state.config_path) {
-        Ok(config) => (config, false, None),
-        Err(crate::config::Error::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
-            (Config::starter_template(state.web_bind), true, None)
+    let (config, is_default, parse_error) = match load_existing_config(&state.config_path) {
+        Ok(Some(config)) => (config, false, None),
+        Ok(None) => (Config::starter_template(state.web_bind), true, None),
+        Err(error @ ConfigError::Toml(_))
+            if matches!(*state.runtime.read().await, RuntimeState::Setup { .. }) =>
+        {
+            (
+                Config::starter_template(state.web_bind),
+                true,
+                Some(error.to_string()),
+            )
         }
-        Err(error) => (
-            Config::starter_template(state.web_bind),
-            true,
-            Some(error.to_string()),
-        ),
+        Err(error) => return internal_error(error),
     };
     let dto = ConfigDto::from_config(&config, state.web_bind);
     Json(json!({
@@ -415,20 +434,33 @@ async fn get_config(State(state): State<WebState>, headers: HeaderMap) -> Respon
     .into_response()
 }
 
-fn build_and_validate_config(
+async fn build_and_validate_config(
     state: &WebState,
     dto: ConfigDto,
     current_token: &str,
-) -> Result<(Config, crate::config::ResolvedConfig), String> {
-    let existing = Config::load(&state.config_path).ok();
+) -> Result<(Config, crate::config::ResolvedConfig), (StatusCode, String)> {
+    let existing = match load_existing_config(&state.config_path) {
+        Ok(existing) => existing,
+        Err(ConfigError::Toml(_))
+            if matches!(*state.runtime.read().await, RuntimeState::Setup { .. }) =>
+        {
+            None
+        }
+        Err(error) => return Err((StatusCode::INTERNAL_SERVER_ERROR, error.to_string())),
+    };
     let session_token = state
         .persist_session_token
         .load(Ordering::Relaxed)
         .then_some(current_token);
-    let config = dto.into_config(existing.as_ref(), session_token)?;
-    let resolved = config.resolve().map_err(|error| error.to_string())?;
+    let invalid = |message| (StatusCode::BAD_REQUEST, message);
+    let config = dto
+        .into_config(existing.as_ref(), session_token)
+        .map_err(invalid)?;
+    let resolved = config
+        .resolve()
+        .map_err(|error| invalid(error.to_string()))?;
     CustomMappings::load(&resolved.mapping_file, resolved.self_id)
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| invalid(error.to_string()))?;
     Ok((config, resolved))
 }
 
@@ -444,13 +476,11 @@ async fn validate_config(
         return response;
     }
     let current_token = state.token.read().await.clone();
-    match build_and_validate_config(&state, dto, &current_token) {
+    match build_and_validate_config(&state, dto, &current_token).await {
         Ok(_) => Json(json!({"valid": true})).into_response(),
-        Err(error) => (
-            StatusCode::BAD_REQUEST,
-            Json(json!({"valid": false, "error": error})),
-        )
-            .into_response(),
+        Err((status, error)) => {
+            (status, Json(json!({"valid": false, "error": error}))).into_response()
+        }
     }
 }
 
@@ -466,10 +496,10 @@ async fn save_config(
         return response;
     }
     let current_token = state.token.read().await.clone();
-    let (config, resolved) = match build_and_validate_config(&state, dto, &current_token) {
+    let (config, resolved) = match build_and_validate_config(&state, dto, &current_token).await {
         Ok(result) => result,
-        Err(error) => {
-            return (StatusCode::BAD_REQUEST, Json(json!({"error": error}))).into_response();
+        Err((status, error)) => {
+            return (status, Json(json!({"error": error}))).into_response();
         }
     };
     let path = state.config_path.clone();
@@ -494,7 +524,11 @@ async fn save_config(
     if let Some(new_token) = resolved.web.token {
         state.set_token(new_token).await;
     }
-    let _ = state.reload.try_send(100);
+    if !reload_pending(&state) {
+        return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({
+            "saved": true, "reloading": false, "error": "配置已保存，自动重载不可用。请手动重启 QBridge。",
+        }))).into_response();
+    }
     Json(json!({
         "saved": true,
         "reloading": true,
@@ -530,17 +564,21 @@ struct MappingDeleteRequest {
     openid: String,
 }
 
-fn resolve_mapping_context(state: &WebState, runtime: &RuntimeState) -> (PathBuf, i64) {
+fn resolve_mapping_context(
+    state: &WebState,
+    runtime: &RuntimeState,
+) -> Result<(PathBuf, i64), ConfigError> {
     match runtime {
         RuntimeState::Running {
             bridge,
             mapping_file,
             ..
-        } => (mapping_file.clone(), bridge.self_id()),
-        RuntimeState::Setup { .. } => match Config::load(&state.config_path) {
-            Ok(config) => (config.identity.mapping_file, config.self_id),
-            Err(_) => (PathBuf::from("data/mappings.toml"), 10_000),
-        },
+        } => Ok((mapping_file.clone(), bridge.self_id())),
+        RuntimeState::Setup { .. } => {
+            let config = load_existing_config(&state.config_path)?
+                .unwrap_or_else(|| Config::starter_template(state.web_bind));
+            Ok((config.identity.mapping_file, config.self_id))
+        }
     }
 }
 
@@ -549,7 +587,10 @@ async fn get_mappings(State(state): State<WebState>, headers: HeaderMap) -> Resp
         return response;
     }
     let runtime = state.runtime.read().await.clone();
-    let (mapping_file, self_id) = resolve_mapping_context(&state, &runtime);
+    let (mapping_file, self_id) = match resolve_mapping_context(&state, &runtime) {
+        Ok(context) => context,
+        Err(error) => return internal_error(error),
+    };
     let load_path = mapping_file.clone();
     let mappings = match tokio::task::spawn_blocking(move || {
         CustomMappings::load(&load_path, self_id)
@@ -573,18 +614,17 @@ async fn get_mappings(State(state): State<WebState>, headers: HeaderMap) -> Resp
         }
     };
     let known_identities = match runtime {
-        RuntimeState::Running { bridge, .. } => bridge
-            .store()
-            .export_identities()
-            .await
-            .unwrap_or_default()
-            .into_iter()
-            .map(|record| KnownIdentityDto {
-                entity_id: record.entity_id,
-                kind: record.target_kind,
-                openid: record.external_id,
-            })
-            .collect(),
+        RuntimeState::Running { bridge, .. } => match bridge.store().export_identities().await {
+            Ok(records) => records,
+            Err(error) => return internal_error(error),
+        }
+        .into_iter()
+        .map(|record| KnownIdentityDto {
+            entity_id: record.entity_id,
+            kind: record.target_kind,
+            openid: record.external_id,
+        })
+        .collect(),
         RuntimeState::Setup { .. } => Vec::new(),
     };
     let groups: Vec<MappingEntry> = mappings
@@ -638,7 +678,10 @@ async fn add_mapping(
     };
     let openid = request.openid.trim().to_owned();
     let runtime = state.runtime.read().await.clone();
-    let (mapping_file, self_id) = resolve_mapping_context(&state, &runtime);
+    let (mapping_file, self_id) = match resolve_mapping_context(&state, &runtime) {
+        Ok(context) => context,
+        Err(error) => return internal_error(error),
+    };
     if request.id <= 0 || request.id == self_id {
         return (
             StatusCode::BAD_REQUEST,
@@ -724,7 +767,10 @@ async fn delete_mapping(
     };
     let openid = request.openid.trim().to_owned();
     let runtime = state.runtime.read().await.clone();
-    let (mapping_file, self_id) = resolve_mapping_context(&state, &runtime);
+    let (mapping_file, self_id) = match resolve_mapping_context(&state, &runtime) {
+        Ok(context) => context,
+        Err(error) => return internal_error(error),
+    };
     match runtime {
         RuntimeState::Running { bridge, .. } => match bridge
             .store()
@@ -794,6 +840,13 @@ async fn delete_mapping(
     }
 }
 
+fn reload_pending(state: &WebState) -> bool {
+    matches!(
+        state.reload.try_send(100),
+        Ok(()) | Err(mpsc::error::TrySendError::Full(_))
+    )
+}
+
 async fn restart(State(state): State<WebState>, headers: HeaderMap) -> Response {
     if let Some(response) = authorize(&state, &headers).await {
         return response;
@@ -801,6 +854,13 @@ async fn restart(State(state): State<WebState>, headers: HeaderMap) -> Response 
     if let Some(response) = password_change_gate(&state) {
         return response;
     }
-    let _ = state.reload.try_send(100);
-    Json(json!({"restarting": true})).into_response()
+    if reload_pending(&state) {
+        Json(json!({"restarting": true})).into_response()
+    } else {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"restarting": false, "error": "重载服务不可用，请手动重启 QBridge。"})),
+        )
+            .into_response()
+    }
 }

@@ -152,10 +152,9 @@ fn optional_u32(params: &Map<String, Value>, key: &str) -> Result<Option<u32>, A
             .and_then(|value| u32::try_from(value).ok())
             .map(Some)
             .ok_or_else(|| ActionError::BadParam(format!("{key} must be a positive integer"))),
-        Some(Value::String(text)) => text
-            .parse()
-            .map(Some)
-            .map_err(|_| ActionError::BadParam(format!("{key} must be a positive integer"))),
+        Some(Value::String(text)) => text.parse().map(Some).map_err(|error| {
+            ActionError::BadParam(format!("{key} must be a positive integer: {error}"))
+        }),
         Some(_) => Err(ActionError::BadParam(format!(
             "{key} must be a positive integer"
         ))),
@@ -188,9 +187,9 @@ fn integer_value(value: &Value, key: &str) -> Result<i64, ActionError> {
         Value::Number(number) => number
             .as_i64()
             .ok_or_else(|| ActionError::BadParam(format!("{key} must contain integers"))),
-        Value::String(text) => text
-            .parse()
-            .map_err(|_| ActionError::BadParam(format!("{key} must contain integers"))),
+        Value::String(text) => text.parse().map_err(|error| {
+            ActionError::BadParam(format!("{key} must contain integers: {error}"))
+        }),
         _ => Err(ActionError::BadParam(format!(
             "{key} must contain integers"
         ))),
@@ -204,7 +203,7 @@ fn integer(params: &Map<String, Value>, key: &str) -> Result<i64, ActionError> {
             .ok_or_else(|| ActionError::BadParam(format!("{key} must be an integer"))),
         Some(Value::String(text)) => text
             .parse()
-            .map_err(|_| ActionError::BadParam(format!("{key} must be an integer"))),
+            .map_err(|error| ActionError::BadParam(format!("{key} must be an integer: {error}"))),
         _ => Err(ActionError::BadParam(format!("{key} is required"))),
     }
 }
@@ -224,37 +223,26 @@ async fn join_request_list(
         )
         .await?;
     let items = page
-        .get("list")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    let mut output = Vec::with_capacity(items.len());
-    for mut item in items {
-        let Some(openid) = item
-            .get("member_openid")
-            .and_then(Value::as_str)
-            .map(str::to_owned)
-        else {
-            continue;
-        };
-        let user_id = bridge.store.identity(IdentityKind::Member, &openid).await?;
+        .get_mut("list")
+        .and_then(Value::as_array_mut)
+        .ok_or_else(|| qbridge_qq::Error::decode("join request response requires a list array"))?;
+    for item in &mut *items {
+        let openid = response_member_openid(item)?;
         let request_id = item
             .get("join_request_id")
             .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_owned();
-        if let Value::Object(object) = &mut item {
-            object.insert("group_id".into(), group_id.into());
-            object.insert("user_id".into(), user_id.into());
-            object.insert(
-                "flag".into(),
-                Value::String(join_flag(group_id, user_id, &request_id)),
-            );
-        }
-        output.push(item);
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| qbridge_qq::Error::decode("join request requires join_request_id"))?;
+        let user_id = bridge
+            .store
+            .identity(IdentityKind::Member, openid.as_str())
+            .await?;
+        item["flag"] = join_flag(group_id, user_id, request_id).into();
+        item["group_id"] = group_id.into();
+        item["user_id"] = user_id.into();
     }
-    page["list"] = Value::Array(output.clone());
-    page["join_requests"] = Value::Array(output);
+    let requests = items.clone();
+    page["join_requests"] = Value::Array(requests);
     Ok(page)
 }
 
@@ -281,26 +269,26 @@ async fn member_blacklist(
         )
         .await?;
     let users = page
-        .get("users")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    let mut output = Vec::with_capacity(users.len());
-    for mut user in users {
-        if let Some(openid) = user
-            .get("member_openid")
-            .and_then(Value::as_str)
-            .map(str::to_owned)
-        {
-            let id = bridge.store.identity(IdentityKind::Member, &openid).await?;
-            if let Value::Object(object) = &mut user {
-                object.insert("user_id".into(), id.into());
-            }
-        }
-        output.push(user);
+        .get_mut("users")
+        .and_then(Value::as_array_mut)
+        .ok_or_else(|| qbridge_qq::Error::decode("blacklist response requires a users array"))?;
+    for user in users {
+        let openid = response_member_openid(user)?;
+        user["user_id"] = bridge
+            .store
+            .identity(IdentityKind::Member, openid.as_str())
+            .await?
+            .into();
     }
-    page["users"] = Value::Array(output);
     Ok(page)
+}
+
+fn response_member_openid(item: &Value) -> Result<qbridge_qq::MemberOpenId, qbridge_qq::Error> {
+    let id = item
+        .get("member_openid")
+        .and_then(Value::as_str)
+        .ok_or_else(|| qbridge_qq::Error::decode("missing member_openid"))?;
+    qbridge_qq::MemberOpenId::new(id).map_err(|error| qbridge_qq::Error::decode(error.to_string()))
 }
 
 async fn set_member_blacklist(
@@ -627,7 +615,7 @@ async fn delete_group_msg(
 ) -> Result<Value, ActionError> {
     let raw_id = integer(&params, "message_id")?;
     let message_id = i32::try_from(raw_id)
-        .map_err(|_| ActionError::BadParam("message_id must be an int32".into()))?;
+        .map_err(|error| ActionError::BadParam(format!("message_id must be an int32: {error}")))?;
     let expected_group = if params.get("group_id").is_some_and(|value| !value.is_null()) {
         Some(integer(&params, "group_id")?)
     } else {
@@ -721,9 +709,9 @@ async fn upload_media_image(
         .filter(|name| !name.trim().is_empty())
         .map(str::to_owned);
     let (data, default_name) = if let Some(encoded) = file.strip_prefix("base64://") {
-        let data = STANDARD
-            .decode(encoded)
-            .map_err(|_| ActionError::BadParam("invalid media image base64".into()))?;
+        let data = STANDARD.decode(encoded).map_err(|error| {
+            ActionError::BadParam(format!("invalid media image base64: {error}"))
+        })?;
         (data, "image.png".to_owned())
     } else if let Some(rest) = file.strip_prefix("file://") {
         let path = url::Url::parse(file)
@@ -735,9 +723,9 @@ async fn upload_media_image(
             .and_then(|name| name.to_str())
             .unwrap_or("image.png")
             .to_owned();
-        let data = tokio::fs::read(&path)
-            .await
-            .map_err(|_| ActionError::BadParam("cannot read media image file".into()))?;
+        let data = tokio::fs::read(&path).await.map_err(|error| {
+            ActionError::BadParam(format!("cannot read media image file: {error}"))
+        })?;
         (data, name)
     } else {
         return Err(ActionError::BadParam(

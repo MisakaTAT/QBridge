@@ -503,6 +503,19 @@ async fn getopenid_replies_with_group_member_self_mentions_and_private_openids()
     assert_eq!(requests[0].path, "/v2/users/USER_PRIVATE/messages");
     assert_eq!(requests[0].body["content"], "user_openid: USER_PRIVATE");
 
+    std::fs::write(&mapping_path, "invalid private contents").unwrap();
+    service.fake.respond(200, json!({"id": "ERR"}));
+    bridge
+        .translate(c2c_envelope("M4", "USER_PRIVATE", "/getopenid"))
+        .await;
+    let reply = service.fake.take_requests();
+    assert!(
+        reply[0].body["content"]
+            .as_str()
+            .unwrap()
+            .starts_with("Lookup failed")
+    );
+
     let _ = std::fs::remove_dir_all(mapping_path.parent().unwrap());
 }
 #[tokio::test]

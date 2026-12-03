@@ -35,6 +35,23 @@ pub fn text(value: &str) -> String {
     sanitized_text(value, &mut characters)
 }
 
+/// 保留 serde 的错误说明，隐藏其中回显的字符串和枚举输入值。
+pub fn error(message: &str) -> String {
+    if let Some((prefix, variant)) = message.split_once("unknown variant `") {
+        let suffix = variant
+            .rsplit_once("`, expected ")
+            .map_or("", |(_, expected)| expected);
+        return text(&format!(
+            "{prefix}unknown variant [REDACTED], expected {suffix}"
+        ));
+    }
+    if let Some((prefix, quoted)) = message.split_once('"') {
+        let suffix = quoted.rsplit_once('"').map_or("", |(_, suffix)| suffix);
+        return text(&format!("{prefix}[REDACTED]{suffix}"));
+    }
+    text(message)
+}
+
 fn hidden(key: &str) -> bool {
     let key: String = key
         .chars()

@@ -156,7 +156,7 @@ fn deserialize_seconds<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Res
             .ok_or_else(|| serde::de::Error::custom("invalid expires_in")),
         Value::String(text) => text
             .parse()
-            .map_err(|_| serde::de::Error::custom("invalid expires_in")),
+            .map_err(|error| serde::de::Error::custom(format!("invalid expires_in: {error}"))),
         _ => Err(serde::de::Error::custom("invalid expires_in")),
     }
 }
@@ -302,7 +302,7 @@ fn retryable(error: &Error) -> bool {
 async fn file_hashes(path: &Path) -> Result<(u64, String, String, String), Error> {
     let mut file = tokio::fs::File::open(path)
         .await
-        .map_err(|_| Error::decode("cannot open local media file"))?;
+        .map_err(|error| Error::decode(format!("cannot open local media file: {error}")))?;
     let mut md5 = Md5::new();
     let mut sha1 = Sha1::new();
     let mut md5_10m = Md5::new();
@@ -312,7 +312,7 @@ async fn file_hashes(path: &Path) -> Result<(u64, String, String, String), Error
         let read = file
             .read(&mut buffer)
             .await
-            .map_err(|_| Error::decode("cannot read local media file"))?;
+            .map_err(|error| Error::decode(format!("cannot read local media file: {error}")))?;
         if read == 0 {
             break;
         }
@@ -336,14 +336,14 @@ async fn file_hashes(path: &Path) -> Result<(u64, String, String, String), Error
 async fn read_part(path: &Path, offset: u64, size: usize) -> Result<Vec<u8>, Error> {
     let mut file = tokio::fs::File::open(path)
         .await
-        .map_err(|_| Error::decode("cannot open local media file"))?;
+        .map_err(|error| Error::decode(format!("cannot open local media file: {error}")))?;
     file.seek(SeekFrom::Start(offset))
         .await
-        .map_err(|_| Error::decode("cannot seek local media file"))?;
+        .map_err(|error| Error::decode(format!("cannot seek local media file: {error}")))?;
     let mut chunk = vec![0u8; size];
     file.read_exact(&mut chunk)
         .await
-        .map_err(|_| Error::decode("cannot read local media part"))?;
+        .map_err(|error| Error::decode(format!("cannot read local media part: {error}")))?;
     Ok(chunk)
 }
 
@@ -381,16 +381,15 @@ impl Client {
         if app_id.is_empty() || secret.is_empty() {
             return Err(Error::auth("app_id and secret are required"));
         }
-        if HeaderValue::from_str(&app_id).is_err() {
-            return Err(Error::auth("app_id contains invalid header characters"));
-        }
+        HeaderValue::from_str(&app_id)
+            .map_err(|error| Error::auth(format!("invalid app_id header: {error}")))?;
         let base = endpoint(api_base)?;
         let token_url = endpoint(token_url)?;
         let http = HttpClient::builder()
             .timeout(REQUEST_TIMEOUT)
             .redirect(reqwest::redirect::Policy::none())
             .build()
-            .map_err(|_| Error::network("cannot initialize HTTP client"))?;
+            .map_err(network_error)?;
         Ok(Self {
             http,
             base,
@@ -412,7 +411,7 @@ impl Client {
             Peer::Group(_) => GROUP_MESSAGES,
         };
         let body = serde_json::to_value(body)
-            .map_err(|_| Error::decode("cannot encode outgoing message"))?;
+            .map_err(|error| Error::decode(format!("cannot encode outgoing message: {error}")))?;
         self.request(Method::POST, route, &[to.openid()], &[], Some(&body))
             .await
     }
@@ -424,7 +423,7 @@ impl Client {
         body: &StreamRequest,
     ) -> Result<SentMessage, Error> {
         let body = serde_json::to_value(body)
-            .map_err(|_| Error::decode("cannot encode stream message"))?;
+            .map_err(|error| Error::decode(format!("cannot encode stream message: {error}")))?;
         self.request(
             Method::POST,
             USER_STREAM_MESSAGES,
@@ -445,8 +444,8 @@ impl Client {
             Peer::User(_) => USER_FILES,
             Peer::Group(_) => GROUP_FILES,
         };
-        let body =
-            serde_json::to_value(body).map_err(|_| Error::decode("cannot encode media upload"))?;
+        let body = serde_json::to_value(body)
+            .map_err(|error| Error::decode(format!("cannot encode media upload: {error}")))?;
         self.request(Method::POST, route, &[to.openid()], &[], Some(&body))
             .await
     }
@@ -727,7 +726,7 @@ impl Client {
             .body(chunk.to_vec())
             .send()
             .await
-            .map_err(|error| network_error(&error))?;
+            .map_err(network_error)?;
         if response.status().is_success() {
             Ok(())
         } else {
@@ -1047,7 +1046,7 @@ impl Client {
             .body(data.to_vec())
             .send()
             .await
-            .map_err(|error| network_error(&error))?;
+            .map_err(network_error)?;
         if !response.status().is_success() {
             return Err(upload_put_error(response, "markdown image upload failed").await);
         }
@@ -1202,7 +1201,7 @@ impl Client {
             return Err(Error::decode("at least one mute operation is required"));
         }
         let members = serde_json::to_value(ops)
-            .map_err(|_| Error::decode("cannot encode mute operations"))?;
+            .map_err(|error| Error::decode(format!("cannot encode mute operations: {error}")))?;
         let body = json!({ "members": members });
         self.request::<serde::de::IgnoredAny>(
             Method::POST,
@@ -1255,7 +1254,12 @@ impl Client {
         {
             return Ok(token.value.clone());
         }
-        let (value, expires_in) = self.fetch_token().await?;
+        let (value, expires_in) = self.fetch_token().await.map_err(|error| match error {
+            Error::Auth(detail) => Error::auth(format!("getAppAccessToken {detail}")),
+            Error::Network(detail) => Error::network(format!("getAppAccessToken: {detail}")),
+            Error::Decode(detail) => Error::decode(format!("getAppAccessToken: {detail}")),
+            other => other,
+        })?;
         let lifetime = Duration::from_secs(expires_in);
         let margin = (lifetime / 10).min(TOKEN_MARGIN);
         let deadline = Instant::now() + lifetime.saturating_sub(margin);
@@ -1277,27 +1281,22 @@ impl Client {
             }))
             .send()
             .await
-            .map_err(|error| network_error(&error))?;
+            .map_err(network_error)?;
         let status = response.status();
         let header_trace_id = response_trace_id(&response);
         let bytes = read_limited(response).await?;
-        if status.as_u16() == crate::error::http_status::TOO_MANY_REQUESTS
-            || status.is_server_error()
-        {
-            return Err(Error::network(format!(
-                "token endpoint returned HTTP {}",
-                status.as_u16()
+        let parsed = parse_response_body(&bytes, status);
+        if status == reqwest::StatusCode::TOO_MANY_REQUESTS || status.is_server_error() {
+            let (code, message, trace_id) = error_body(parsed, header_trace_id);
+            return Err(Error::network(format_auth_detail(
+                status.as_u16(),
+                code,
+                &message,
+                trace_id.as_deref(),
             )));
         }
-        let parsed = if bytes.is_empty() {
-            None
-        } else {
-            serde_json::from_slice::<Value>(&bytes).ok()
-        };
         if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
-            let code = parsed.as_ref().and_then(business_code).filter(|c| *c != 0);
-            let message = parsed.as_ref().map(platform_message).unwrap_or_default();
-            let trace_id = parsed.as_ref().and_then(body_trace_id).or(header_trace_id);
+            let (code, message, trace_id) = error_body(parsed, header_trace_id);
             return Err(Error::auth(format_auth_detail(
                 status.as_u16(),
                 code,
@@ -1305,18 +1304,17 @@ impl Client {
                 trace_id.as_deref(),
             )));
         }
-        let value = parsed.ok_or_else(|| Error::decode("invalid token response"))?;
+        let value = parsed.map_err(|error| Error::decode(error.to_string()))?;
         if let Some(code) = business_code(&value).filter(|code| *code != 0) {
             let message = platform_message(&value);
             let trace_id = body_trace_id(&value).or(header_trace_id);
             let detail =
                 format_auth_detail(status.as_u16(), Some(code), &message, trace_id.as_deref());
-            if code == crate::error::codes::TOKEN_RATE_LIMITED {
-                return Err(Error::network(format!(
-                    "token endpoint rate limited ({detail})"
-                )));
-            }
-            return Err(Error::auth(detail));
+            return Err(if code == crate::error::codes::TOKEN_RATE_LIMITED {
+                Error::network(detail)
+            } else {
+                Error::auth(detail)
+            });
         }
         if !status.is_success() {
             let message = platform_message(&value);
@@ -1329,15 +1327,14 @@ impl Client {
             )));
         }
         let response: TokenResponse =
-            serde_json::from_value(value).map_err(|_| Error::decode("invalid token response"))?;
+            serde_json::from_value(value).map_err(|error| Error::decode(error.to_string()))?;
         if response.access_token.is_empty() {
             return Err(Error::decode("token response omitted access_token"));
         }
         if response.expires_in == 0 {
             return Err(Error::decode("token response omitted expires_in"));
         }
-        HeaderValue::from_str(&format!("QQBot {}", response.access_token))
-            .map_err(|_| internal_header_error())?;
+        HeaderValue::from_str(&format!("QQBot {}", response.access_token))?;
         tracing::debug!(
             http_status = status.as_u16(),
             elapsed_ms = started.elapsed().as_millis() as u64,
@@ -1380,7 +1377,7 @@ impl Client {
                 ),
                 Err(error) => tracing::debug!(
                     elapsed_ms = started.elapsed().as_millis() as u64,
-                    reason = %redact::text(&error.to_string()),
+                    reason = %error.log_detail(),
                     "QQ API request failed"
                 ),
             }
@@ -1402,7 +1399,7 @@ impl Client {
         let url = self
             .base
             .join(&path)
-            .map_err(|_| Error::decode("cannot build API URL"))?;
+            .map_err(|error| Error::decode(format!("cannot build API URL: {error}")))?;
         let token = self.access_token().await?;
         let mut request = self
             .http
@@ -1415,10 +1412,7 @@ impl Client {
         if !query.is_empty() {
             request = request.query(query);
         }
-        let response = request
-            .send()
-            .await
-            .map_err(|error| network_error(&error))?;
+        let response = request.send().await.map_err(network_error)?;
         let status = response.status();
         let header_trace_id = response_trace_id(&response);
         tracing::Span::current().record("http_status", status.as_u16());
@@ -1426,14 +1420,11 @@ impl Client {
         let parsed = if bytes.is_empty() {
             Ok(Value::Null)
         } else {
-            serde_json::from_slice::<Value>(&bytes)
+            parse_response_body(&bytes, status)
         };
         if status == reqwest::StatusCode::UNAUTHORIZED {
             self.invalidate_token().await;
-            let value = parsed.ok();
-            let code = value.as_ref().and_then(business_code).filter(|c| *c != 0);
-            let message = value.as_ref().map(platform_message).unwrap_or_default();
-            let trace_id = value.as_ref().and_then(body_trace_id).or(header_trace_id);
+            let (code, message, trace_id) = error_body(parsed, header_trace_id);
             return Err(Error::auth(format_auth_detail(
                 status.as_u16(),
                 code,
@@ -1442,10 +1433,7 @@ impl Client {
             )));
         }
         if status == reqwest::StatusCode::FORBIDDEN {
-            let value = parsed.ok();
-            let code = value.as_ref().and_then(business_code).filter(|c| *c != 0);
-            let message = value.as_ref().map(platform_message).unwrap_or_default();
-            let trace_id = value.as_ref().and_then(body_trace_id).or(header_trace_id);
+            let (code, message, trace_id) = error_body(parsed, header_trace_id);
             if let Some(code) = code
                 && !token_invalid(code)
             {
@@ -1464,14 +1452,14 @@ impl Client {
                 trace_id.as_deref(),
             )));
         }
-        let value = parsed.map_err(|_| {
+        let value = parsed.map_err(|error| {
             if status.is_success() {
-                Error::decode("response was not JSON")
+                Error::decode(error.to_string())
             } else {
                 Error::Api {
                     http_status: status.as_u16(),
                     code: None,
-                    message: "response was not JSON".into(),
+                    message: format!("response was not JSON: {error}"),
                     trace_id: header_trace_id.clone(),
                 }
             }
@@ -1499,18 +1487,13 @@ impl Client {
                 trace_id,
             });
         }
-        if bytes.is_empty() {
-            tracing::debug!(body = %redact::value(&value), "QQ API response body");
-            return serde_json::from_value(value)
-                .map_err(|_| Error::decode("empty response cannot be decoded"));
-        }
         tracing::debug!(body = %redact::value(&value), "QQ API response body");
-        serde_json::from_value(value).map_err(|_| Error::decode("response did not match schema"))
+        serde_json::from_value(value).map_err(|error| Error::decode(error.to_string()))
     }
 }
 
 fn endpoint(raw: &str) -> Result<Url, Error> {
-    let url = Url::parse(raw).map_err(|_| Error::auth("invalid endpoint"))?;
+    let url = Url::parse(raw).map_err(|error| Error::auth(format!("invalid endpoint: {error}")))?;
     let loopback = match url.host() {
         Some(url::Host::Domain(host)) => host.eq_ignore_ascii_case("localhost"),
         Some(url::Host::Ipv4(host)) => host.is_loopback(),
@@ -1588,11 +1571,7 @@ async fn read_limited(response: Response) -> Result<Vec<u8>, Error> {
     }
     let mut body = Vec::new();
     let mut response = response;
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .map_err(|error| network_error(&error))?
-    {
+    while let Some(chunk) = response.chunk().await.map_err(network_error)? {
         if chunk.len() > BODY_LIMIT - body.len() {
             return Err(Error::decode("response too large"));
         }
@@ -1601,40 +1580,57 @@ async fn read_limited(response: Response) -> Result<Vec<u8>, Error> {
     Ok(body)
 }
 
-fn network_error(error: &reqwest::Error) -> Error {
-    if error.is_timeout() {
-        Error::network("request timed out")
-    } else if error.is_connect() {
-        Error::network("connection failed")
-    } else {
-        Error::network("request failed")
-    }
-}
-
-fn internal_header_error() -> Error {
-    Error::auth("access token contains invalid header characters")
+fn network_error(error: reqwest::Error) -> Error {
+    Error::network(crate::diagnostics::http(error))
 }
 
 async fn upload_put_error(response: Response, fallback: &str) -> Error {
-    let http_status = response.status().as_u16();
+    let status = response.status();
     let header_trace_id = response_trace_id(&response);
-    let parsed = read_limited(response)
-        .await
-        .ok()
-        .and_then(|bytes| (!bytes.is_empty()).then(|| serde_json::from_slice::<Value>(&bytes).ok()))
-        .flatten();
-    let code = parsed.as_ref().and_then(business_code).filter(|c| *c != 0);
-    let message = parsed
-        .as_ref()
-        .map(platform_message)
-        .filter(|message| !message.is_empty())
-        .unwrap_or_else(|| fallback.to_owned());
-    let trace_id = parsed.as_ref().and_then(body_trace_id).or(header_trace_id);
+    let parsed = read_limited(response).await.and_then(|bytes| {
+        if bytes.is_empty() {
+            return Ok(Value::Null);
+        }
+        parse_response_body(&bytes, status).map_err(|error| Error::decode(error.to_string()))
+    });
+    let (code, message, trace_id) = error_body(parsed, header_trace_id);
     Error::Api {
-        http_status,
+        http_status: status.as_u16(),
         code,
-        message,
+        message: if message.is_empty() {
+            fallback.into()
+        } else {
+            message
+        },
         trace_id,
+    }
+}
+
+fn parse_response_body(
+    bytes: &[u8],
+    status: reqwest::StatusCode,
+) -> Result<Value, serde_json::Error> {
+    let parsed = serde_json::from_slice(bytes);
+    if parsed.is_err()
+        && !status.is_success()
+        && let Ok(text) = std::str::from_utf8(bytes)
+    {
+        return Ok(Value::String(text.to_owned()));
+    }
+    parsed
+}
+
+fn error_body(
+    parsed: Result<Value, impl std::fmt::Display>,
+    header_trace_id: Option<String>,
+) -> (Option<i64>, String, Option<String>) {
+    match parsed {
+        Ok(value) => (
+            business_code(&value).filter(|code| *code != 0),
+            platform_message(&value),
+            body_trace_id(&value).or(header_trace_id),
+        ),
+        Err(error) => (None, error.to_string(), header_trace_id),
     }
 }
 
@@ -1643,7 +1639,6 @@ fn response_trace_id(response: &Response) -> Option<String> {
         .headers()
         .get("x-tps-trace-id")
         .and_then(|value| value.to_str().ok())
-        .map(str::trim)
         .filter(|value| !value.is_empty())
         .map(str::to_owned)
 }
@@ -1652,7 +1647,6 @@ fn body_trace_id(value: &Value) -> Option<String> {
     value
         .get("trace_id")
         .and_then(Value::as_str)
-        .map(str::trim)
         .filter(|id| !id.is_empty())
         .map(str::to_owned)
 }
@@ -1701,6 +1695,9 @@ fn business_code(value: &Value) -> Option<i64> {
 }
 
 fn platform_message(value: &Value) -> String {
+    if let Some(text) = value.as_str() {
+        return text.to_owned();
+    }
     for key in ["message", "msg", "err_msg"] {
         if let Some(message) = value
             .get(key)
@@ -1718,7 +1715,7 @@ fn token_invalid(code: i64) -> bool {
 }
 
 impl From<InvalidHeaderValue> for Error {
-    fn from(_: InvalidHeaderValue) -> Self {
-        internal_header_error()
+    fn from(error: InvalidHeaderValue) -> Self {
+        Self::auth(format!("invalid access token header: {error}"))
     }
 }

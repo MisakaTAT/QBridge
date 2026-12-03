@@ -37,7 +37,7 @@ pub enum ActionError {
     QueueFull,
     ShuttingDown,
     IdExhausted,
-    Storage,
+    Storage(String),
     ReplyContext(ReplyContextKind),
     SendOutcomeUnknown,
     NotOwned,
@@ -54,7 +54,7 @@ impl ActionError {
             Self::QueueFull => 102,
             Self::ShuttingDown => 103,
             Self::IdExhausted => 106,
-            Self::Storage => 110,
+            Self::Storage(_) => 110,
             Self::ReplyContext(_) => 111,
             Self::SendOutcomeUnknown => 112,
             Self::NotOwned => 113,
@@ -88,7 +88,7 @@ impl ActionError {
             Self::QueueFull => "QUEUE_FULL",
             Self::ShuttingDown => "SHUTTING_DOWN",
             Self::IdExhausted => "MESSAGE_ID_EXHAUSTED",
-            Self::Storage => "STORAGE_ERROR",
+            Self::Storage(_) => "STORAGE_ERROR",
             Self::ReplyContext(kind) => match kind {
                 ReplyContextKind::Unavailable => "REPLY_CONTEXT_UNAVAILABLE",
                 ReplyContextKind::LimitExceeded => "REPLY_LIMIT_EXCEEDED",
@@ -102,6 +102,15 @@ impl ActionError {
                 QqError::Network(_) => "QQ_NETWORK_ERROR",
                 QqError::Decode(_) => "QQ_DECODE_ERROR",
             },
+        }
+    }
+
+    /// 参数解析错误可能包含请求值，写日志时脱敏。
+    pub(crate) fn log_detail(&self) -> String {
+        match self {
+            Self::Platform(error) => error.log_detail(),
+            Self::BadParam(message) => qbridge_qq::redact::error(message),
+            _ => self.message(),
         }
     }
 
@@ -134,7 +143,7 @@ impl ActionError {
             Self::QueueFull => "action queue is full".into(),
             Self::ShuttingDown => "bridge is shutting down".into(),
             Self::IdExhausted => "message id space is exhausted".into(),
-            Self::Storage => "storage operation failed".into(),
+            Self::Storage(detail) => detail.clone(),
             Self::ReplyContext(kind) => match kind {
                 ReplyContextKind::Unavailable => "reply context is unavailable".into(),
                 ReplyContextKind::LimitExceeded => "reply limit exceeded".into(),
@@ -181,7 +190,8 @@ impl From<store::Error> for ActionError {
             | store::Error::IdentityCollision
             | store::Error::MappingConflict
             | store::Error::MappingFile(_)
-            | store::Error::InvalidContent => Self::Storage,
+            | store::Error::Json(_)
+            | store::Error::InvalidContent => Self::Storage(error.to_string()),
         }
     }
 }

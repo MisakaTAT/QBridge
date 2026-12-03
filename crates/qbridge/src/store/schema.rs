@@ -1,14 +1,10 @@
 //! 数据库结构与内容写入辅助。
 
-use super::Error;
+use super::{Error, database};
 use rusqlite::{Connection, TransactionBehavior, params};
 use serde_json::Value;
 
 const SCHEMA_VERSION: i64 = 20261203;
-
-fn database(error: impl std::fmt::Display) -> Error {
-    Error::Database(error.to_string())
-}
 
 pub(super) fn prepare(connection: &mut Connection) -> Result<(), Error> {
     let version: i64 = connection
@@ -124,7 +120,7 @@ pub(super) fn ensure_id_available(transaction: &rusqlite::Transaction<'_>) -> Re
             [],
             |row| row.get(0),
         )
-        .unwrap_or(0);
+        .map_err(database)?;
     if used >= i64::from(i32::MAX) {
         return Err(Error::IdExhausted);
     }
@@ -141,7 +137,7 @@ pub(super) fn store_content(
         return Err(Error::InvalidContent);
     };
     object.insert("message_id".into(), Value::from(id));
-    let serialized = serde_json::to_string(&value).map_err(database)?;
+    let serialized = serde_json::to_string(&value)?;
     transaction
         .execute(
             "UPDATE message SET content=?1 WHERE id=?2",

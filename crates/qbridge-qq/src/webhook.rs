@@ -87,10 +87,12 @@ impl Webhook {
             .with_state(state);
         let listener = tokio::net::TcpListener::bind(config.bind)
             .await
-            .map_err(|_| Error::network(format!("cannot bind webhook on {}", config.bind)))?;
-        let address = listener
-            .local_addr()
-            .map_err(|_| Error::network("cannot inspect webhook listener address"))?;
+            .map_err(|error| {
+                Error::network(format!("cannot bind webhook on {}: {error}", config.bind))
+            })?;
+        let address = listener.local_addr().map_err(|error| {
+            Error::network(format!("cannot inspect webhook listener address: {error}"))
+        })?;
         let cancel = CancellationToken::new();
         let server_cancel = cancel.clone();
         let online = Arc::new(AtomicBool::new(true));
@@ -168,11 +170,11 @@ struct WebhookState {
 async fn handle(State(state): State<WebhookState>, headers: HeaderMap, body: Bytes) -> Response {
     let payload: Value = match serde_json::from_slice(&body) {
         Ok(payload) => payload,
-        Err(_) => {
-            tracing::warn!("QQ webhook rejected invalid JSON");
+        Err(error) => {
+            tracing::warn!(reason = %error, "QQ webhook rejected invalid JSON");
             return (
                 StatusCode::BAD_REQUEST,
-                Json(json!({"error": "invalid json"})),
+                Json(json!({"error": error.to_string()})),
             )
                 .into_response();
         }
@@ -213,11 +215,18 @@ async fn handle(State(state): State<WebhookState>, headers: HeaderMap, body: Byt
                     lock(&state.seen).insert(event_id, Instant::now());
                 }
             }
-            Err(_) => {
-                tracing::warn!("QQ webhook event queue is full; asking the platform to retry");
+            Err(error) => {
+                let reason = match error {
+                    mpsc::error::TrySendError::Full(_) => "event queue full",
+                    mpsc::error::TrySendError::Closed(_) => "event queue closed",
+                };
+                tracing::warn!(
+                    reason,
+                    "QQ webhook event delivery failed; asking the platform to retry"
+                );
                 return (
                     StatusCode::SERVICE_UNAVAILABLE,
-                    Json(json!({"error": "event queue full"})),
+                    Json(json!({"error": reason})),
                 )
                     .into_response();
             }
@@ -260,28 +269,31 @@ fn verify_signature(
     verifying: &VerifyingKey,
     headers: &HeaderMap,
     body: &[u8],
-) -> Result<(), &'static str> {
+) -> Result<(), String> {
     let signature = headers
         .get("X-Signature-Ed25519")
         .ok_or("missing signature")?
         .to_str()
-        .map_err(|_| "invalid signature header")?;
+        .map_err(|error| format!("invalid signature header: {error}"))?;
     let timestamp = headers
         .get("X-Signature-Timestamp")
         .ok_or("missing timestamp")?
         .to_str()
-        .map_err(|_| "invalid timestamp header")?;
+        .map_err(|error| format!("invalid timestamp header: {error}"))?;
     let signature = hex_decode(signature).ok_or("invalid signature encoding")?;
-    let signature: [u8; 64] = signature
-        .try_into()
-        .map_err(|_| "invalid signature length")?;
+    let signature: [u8; 64] = signature.try_into().map_err(|bytes: Vec<u8>| {
+        format!(
+            "invalid signature length: expected 64 bytes, got {}",
+            bytes.len()
+        )
+    })?;
     let signature = Signature::from_bytes(&signature);
     let mut message = Vec::with_capacity(timestamp.len() + body.len());
     message.extend_from_slice(timestamp.as_bytes());
     message.extend_from_slice(body);
     verifying
         .verify_strict(&message, &signature)
-        .map_err(|_| "signature mismatch")
+        .map_err(|error| format!("signature mismatch: {error}"))
 }
 
 fn webhook_seed(secret: &str) -> [u8; 32] {
@@ -314,3 +326,6 @@ fn hex_decode(value: &str) -> Option<Vec<u8>> {
     }
     Some(bytes)
 }
+
+#[cfg(test)]
+mod tests;

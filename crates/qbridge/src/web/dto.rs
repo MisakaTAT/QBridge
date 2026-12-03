@@ -61,7 +61,9 @@ impl SecretField {
                         Some(Secret::Literal(prev)) if !prev.trim().is_empty() => {
                             Ok(Some(Secret::Literal(prev.clone())))
                         }
-                        _ => Ok(None),
+                        _ => Err(format!(
+                            "{field_name}: saved secret unavailable; enter it again"
+                        )),
                     }
                 } else {
                     Ok(None)
@@ -359,5 +361,5 @@ fn parse_socket_addr(field: &str, value: &str) -> Result<SocketAddr, String> {
     value
         .trim()
         .parse()
-        .map_err(|_| format!("{field} must be a valid IP:PORT address (e.g. 127.0.0.1:5700)"))
+        .map_err(|error| format!("{field} must be a valid IP:PORT address: {error}"))
 }

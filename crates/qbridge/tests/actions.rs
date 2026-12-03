@@ -532,6 +532,37 @@ async fn exposes_group_requests_blacklist_lists_and_profile_links() {
     assert_eq!(requests[4].body["add_to_member_blacklist"], true);
     assert_eq!(requests[5].path, "/v2/groups/GROUP/info");
     assert_eq!(requests[6].body["callback_data"], "cb");
+    for (action, key) in [
+        ("get_group_join_request_list", "list"),
+        ("get_group_member_blacklist", "users"),
+    ] {
+        for malformed in [json!({}), json!({(key): [{}]})] {
+            service.fake.respond(200, malformed);
+            assert!(matches!(
+                run(&bridge, action, json!({"group_id":group})).await,
+                Err(ActionError::Platform(qbridge_qq::Error::Decode(_)))
+            ));
+        }
+        service.fake.respond(200, json!({(key): []}));
+        assert_eq!(
+            run(&bridge, action, json!({"group_id":group}))
+                .await
+                .unwrap()[key],
+            json!([])
+        );
+    }
+    service
+        .fake
+        .respond(200, json!({"list":[{"member_openid":"APPLICANT"}]}));
+    assert!(matches!(
+        run(
+            &bridge,
+            "get_group_join_request_list",
+            json!({"group_id":group})
+        )
+        .await,
+        Err(ActionError::Platform(qbridge_qq::Error::Decode(_)))
+    ));
 }
 
 #[tokio::test]

@@ -36,7 +36,7 @@ pub fn spawn(
                     }
                 };
                 let Some(hub) = weak.upgrade() else { break };
-                let mut delivered = false;
+
                 for attempt in 0..MAX_ATTEMPTS {
                     if attempt > 0 {
                         let delay = Duration::from_secs(1 << (attempt - 1));
@@ -47,11 +47,19 @@ pub fn spawn(
                     }
                     match deliver(&hub, &config, &delivery).await {
                         Ok(value) => {
-                            delivered = true;
                             if let Some(operation) = value {
                                 hub.quick_operation(&delivery.value, &operation).await;
                             }
                             break;
+                        }
+                        Err(reason) if attempt + 1 == MAX_ATTEMPTS => {
+                            hub.post_retry_exhausted.fetch_add(1, Ordering::Relaxed);
+                            tracing::warn!(
+                                target = index,
+                                attempts = MAX_ATTEMPTS,
+                                reason,
+                                "HTTP POST delivery failed and was dropped"
+                            );
                         }
                         Err(reason) => {
                             tracing::debug!(
@@ -63,14 +71,6 @@ pub fn spawn(
                         }
                     }
                 }
-                if !delivered {
-                    hub.post_retry_exhausted.fetch_add(1, Ordering::Relaxed);
-                    tracing::warn!(
-                        target = index,
-                        attempts = MAX_ATTEMPTS,
-                        "HTTP POST delivery failed and was dropped"
-                    );
-                }
             }
         });
     }
@@ -80,7 +80,7 @@ async fn deliver(
     hub: &Arc<Hub>,
     config: &PostTargetConfig,
     delivery: &Delivery,
-) -> Result<Option<Value>, &'static str> {
+) -> Result<Option<Value>, String> {
     let mut request = hub
         .post_client
         .post(config.url.clone())
@@ -89,8 +89,8 @@ async fn deliver(
         .timeout(config.timeout)
         .body(delivery.text.as_bytes().to_vec());
     if let Some(secret) = &config.secret {
-        let mut mac =
-            Hmac::<Sha1>::new_from_slice(secret.as_bytes()).map_err(|_| "invalid signature key")?;
+        let mut mac = Hmac::<Sha1>::new_from_slice(secret.as_bytes())
+            .map_err(|error| format!("invalid signature key: {error}"))?;
         mac.update(delivery.text.as_bytes());
         let signature = mac
             .finalize()
@@ -103,16 +103,19 @@ async fn deliver(
     let response = request
         .send()
         .await
-        .map_err(|_| "HTTP POST request failed")?;
+        .map_err(qbridge_qq::diagnostics::http)?;
     if !response.status().is_success() {
-        return Err("HTTP POST returned a non-2xx status");
+        return Err(format!(
+            "HTTP POST returned HTTP {}",
+            response.status().as_u16()
+        ));
     }
     let mut body = Vec::new();
     let mut response = response;
     while let Some(chunk) = response
         .chunk()
         .await
-        .map_err(|_| "HTTP POST response failed")?
+        .map_err(qbridge_qq::diagnostics::http)?
     {
         if body.len() + chunk.len() > hub.max_body_bytes() {
             tracing::warn!(
@@ -127,8 +130,8 @@ async fn deliver(
     }
     match serde_json::from_slice::<Value>(&body) {
         Ok(value) => Ok(Some(value)),
-        Err(_) => {
-            tracing::debug!("HTTP POST response was not JSON; no quick operation");
+        Err(error) => {
+            tracing::debug!(reason = %error, "HTTP POST response was not JSON; no quick operation");
             Ok(None)
         }
     }

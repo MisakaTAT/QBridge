@@ -221,5 +221,9 @@ async fn reports_bind_failure() {
         Ok(_) => panic!("expected the occupied port to be rejected"),
         Err(error) => error,
     };
+    let cause = tokio::net::TcpListener::bind(address).await.unwrap_err();
     assert!(matches!(error, qbridge_qq::Error::Network(_)));
+    let message = error.to_string();
+    assert!(message.contains(&address.to_string()));
+    assert!(message.contains(&cause.to_string()), "{message}");
 }

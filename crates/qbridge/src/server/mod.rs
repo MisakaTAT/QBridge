@@ -227,8 +227,8 @@ impl Hub {
         let value = event.to_value(self.format);
         let text = match serde_json::to_string(&value) {
             Ok(text) => Arc::<str>::from(text),
-            Err(_) => {
-                tracing::warn!("cannot serialize an OB11 event");
+            Err(error) => {
+                tracing::warn!(reason = %error, "cannot serialize an OB11 event");
                 return;
             }
         };
@@ -366,6 +366,7 @@ impl Hub {
                 Err(error) => tracing::warn!(
                     retcode = error.retcode(),
                     reason = error.reason(),
+                    detail = %error.log_detail(),
                     "OB11 action failed"
                 ),
             }

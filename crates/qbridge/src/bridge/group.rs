@@ -168,7 +168,7 @@ pub async fn ban(bridge: &Bridge, request: SetGroupBan, now: i64) -> Result<Valu
         MuteOp::delete(member)
     } else {
         let duration = i64::try_from(request.duration)
-            .map_err(|_| ActionError::BadParam("invalid ban duration".into()))?;
+            .map_err(|error| ActionError::BadParam(format!("invalid ban duration: {error}")))?;
         let expires_at = now
             .checked_add(duration)
             .ok_or_else(|| ActionError::BadParam("invalid ban duration".into()))?;

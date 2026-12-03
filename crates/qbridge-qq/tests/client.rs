@@ -368,6 +368,37 @@ async fn reports_auth_error_when_token_endpoint_rejects_credentials() {
 }
 
 #[tokio::test]
+async fn platform_error_text_and_trace_are_returned_verbatim() {
+    let service = service().await;
+    let message = "  permission denied for \"TOKEN\" — see https://example.org/help  ";
+    let trace = " gw-TOKEN-123 ";
+    service.fake.respond(
+        403,
+        json!({"code": 11253, "message": message, "trace_id": trace}),
+    );
+    let error = service.client().gateway_bot().await.unwrap_err();
+    assert!(matches!(&error, Error::Api { message: actual, .. } if actual == message));
+    assert_eq!(error.trace_id(), Some(trace));
+    assert_eq!(
+        error.log_detail(),
+        format!("QQ API error (HTTP 403, code 11253, trace_id {trace}): {message}")
+    );
+    for status in [401, 429, 503] {
+        let message = "  cannot issue token for SECRET  ";
+        service
+            .fake
+            .set_token(status, json!({"message": message, "trace_id": trace}));
+        let error = service.client().access_token().await.unwrap_err();
+        assert_eq!(error.is_auth(), status == 401);
+        assert!(
+            error
+                .log_detail()
+                .ends_with(&format!("(trace_id {trace}): {message}"))
+        );
+    }
+}
+
+#[tokio::test]
 async fn clears_token_after_unauthorized_response() {
     let service = service().await;
     service.fake.respond(401, json!({"message": "expired"}));

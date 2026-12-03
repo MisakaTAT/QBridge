@@ -137,8 +137,8 @@ fn handle_request(
 ) {
     let payload: Value = match serde_json::from_str(text) {
         Ok(payload) => payload,
-        Err(_) => {
-            tracing::warn!("OB11 WebSocket request is not valid JSON");
+        Err(error) => {
+            tracing::warn!(reason = %error, "OB11 WebSocket request is not valid JSON");
             return;
         }
     };

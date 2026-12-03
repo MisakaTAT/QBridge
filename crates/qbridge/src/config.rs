@@ -586,6 +586,20 @@ fn validate_command_name(field: &str, value: &str) -> Result<String, Error> {
     Ok(trimmed.to_owned())
 }
 
+/// Keep TOML's location and reason without its excerpt, which may contain credentials.
+pub(crate) fn parse_toml<T: serde::de::DeserializeOwned>(text: &str) -> Result<T, toml::de::Error> {
+    toml::from_str(text).map_err(|error: toml::de::Error| {
+        let formatted = error.to_string();
+        let location = formatted
+            .lines()
+            .next()
+            .filter(|line| line.starts_with("TOML parse error at line "))
+            .unwrap_or("TOML parse error");
+        let reason = qbridge_qq::redact::error(error.message());
+        serde::de::Error::custom(format!("{location}: {reason}"))
+    })
+}
+
 impl Config {
     pub fn load(path: &Path) -> Result<Self, Error> {
         let text = std::fs::read_to_string(path)?;
@@ -593,7 +607,7 @@ impl Config {
     }
 
     pub fn parse(text: &str) -> Result<Self, Error> {
-        Ok(toml::from_str(text)?)
+        Ok(parse_toml(text)?)
     }
 
     /// 供无配置文件首次初始化使用的默认模板（OB11 四种传输方式默认全部禁用）。
@@ -772,7 +786,7 @@ impl Config {
         let mut reverse_ws = Vec::new();
         for target in &self.reverse_ws {
             let url = Url::parse(&target.url)
-                .map_err(|_| Error::Invalid("reverse_ws.url is invalid".into()))?;
+                .map_err(|error| Error::Invalid(format!("reverse_ws.url is invalid: {error}")))?;
             if !matches!(url.scheme(), "ws" | "wss") || url.host_str().is_none() {
                 return Err(Error::Invalid(
                     "reverse_ws.url must be a ws:// or wss:// URL".into(),
@@ -796,7 +810,7 @@ impl Config {
         let mut http_post = Vec::new();
         for target in &self.http_post {
             let url = Url::parse(&target.url)
-                .map_err(|_| Error::Invalid("http_post.url is invalid".into()))?;
+                .map_err(|error| Error::Invalid(format!("http_post.url is invalid: {error}")))?;
             if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
                 return Err(Error::Invalid(
                     "http_post.url must be an http:// or https:// URL".into(),

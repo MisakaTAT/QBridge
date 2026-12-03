@@ -12,7 +12,7 @@ const HEADER: &str = "# QBridge 自定义群号与 QQ 号映射，可手动编�
 
 #[derive(Debug, thiserror::Error)]
 pub enum MappingError {
-    #[error("cannot read or write mapping file: {0}")]
+    #[error("mapping file I/O error: {0}")]
     Io(#[from] std::io::Error),
     #[error("invalid mapping file: {0}")]
     Toml(#[from] toml::de::Error),
@@ -41,7 +41,7 @@ impl CustomMappings {
             }
             Err(error) => return Err(MappingError::Io(error)),
         };
-        let mappings: Self = toml::from_str(&text)?;
+        let mappings: Self = crate::config::parse_toml(&text)?;
         mappings.validate(self_id)?;
         Ok(mappings)
     }

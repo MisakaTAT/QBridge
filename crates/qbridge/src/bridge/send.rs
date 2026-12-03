@@ -52,9 +52,7 @@ async fn prepare_actions(
     for segment in message.0 {
         match &segment {
             Segment::Other { kind, data } if kind == "set_group" => {
-                if let Err(error) = run_group_code(bridge, target, data, now).await {
-                    tracing::warn!(reason = ?error, "set_group CQ action failed");
-                }
+                run_group_code(bridge, target, data, now).await?;
             }
             Segment::Other { kind, .. } if kind == "member" => {}
             _ => kept.push(segment),
@@ -73,36 +71,20 @@ async fn run_group_code(
         .get("action")
         .and_then(Value::as_str)
         .ok_or_else(|| ActionError::BadParam("set_group action is required".into()))?;
-    let group_id = data
-        .get("group_id")
-        .and_then(Value::as_i64)
-        .or_else(|| {
-            data.get("group_id")
-                .and_then(Value::as_str)
-                .and_then(|id| id.parse().ok())
-        })
-        .or(match target {
-            Target::Group(id) => Some(id),
-            _ => None,
-        })
-        .ok_or_else(|| ActionError::BadParam("set_group requires group_id".into()))?;
+    let group_id = match target {
+        Target::Group(id) if !data.contains_key("group_id") => id,
+        _ => integer_param(data, "group_id")?,
+    };
     let mut params = Map::new();
     params.insert("group_id".into(), group_id.into());
     match action {
         "ban" => {
-            params.insert("user_id".into(), integer_param(data, "user_id")?.into());
-            params.insert(
-                "duration".into(),
-                data.get("duration").cloned().unwrap_or(0.into()),
-            );
-            let duration = data
-                .get("duration")
-                .and_then(|value| {
-                    value
-                        .as_u64()
-                        .or_else(|| value.as_str().and_then(|value| value.parse().ok()))
-                })
-                .unwrap_or(0);
+            let duration = match data.get("duration") {
+                None => 0,
+                Some(value) => qbridge_ob11::lenient::uint(value).map_err(|error| {
+                    ActionError::BadParam(format!("set_group duration: {error}"))
+                })?,
+            };
             crate::bridge::group::ban(
                 bridge,
                 qbridge_ob11::action::SetGroupBan {
@@ -271,10 +253,9 @@ fn add_user_ids(
     if let Some(text) = data.get("user_ids").and_then(Value::as_str) {
         for part in text.split(',') {
             if !part.is_empty() {
-                ids.push(
-                    part.parse()
-                        .map_err(|_| ActionError::BadParam("user_ids must be integers".into()))?,
-                );
+                ids.push(part.parse().map_err(|error| {
+                    ActionError::BadParam(format!("user_ids must be integers: {error}"))
+                })?);
             }
         }
     }
@@ -632,9 +613,9 @@ async fn deliver(
             return Err(ActionError::SendOutcomeUnknown);
         };
         let stream_message = stream_cache_message(&content_raw);
-        let local_id = match local_id {
+        let (local_id, cached) = match local_id {
             Some(local_id) => {
-                update_record(
+                let cached = update_record(
                     bridge,
                     local_id,
                     resolved.conversation,
@@ -644,9 +625,12 @@ async fn deliver(
                     now,
                 )
                 .await;
-                local_id
+                (local_id, cached)
             }
-            None => record(bridge, resolved.conversation, &sent, stream_message, now).await?,
+            None => (
+                record(bridge, resolved.conversation, &sent, stream_message, now).await?,
+                Ok(()),
+            ),
         };
         if state == StreamState::Finish {
             bridge.streams.remove(key).await;
@@ -667,7 +651,7 @@ async fn deliver(
                 )
                 .await;
         }
-        return Ok(local_id);
+        return cached.map(|()| local_id);
     }
     let cache_message = !matches!(&resolved.body, ResolvedBody::InputNotify { .. });
     let mut base_outgoing = match resolved.body {
@@ -713,10 +697,10 @@ async fn deliver(
             match bridge.qq.send_message(&passive_peer, &outgoing).await {
                 Ok(sent) => break sent,
                 Err(error) if error.is_passive_reply_rejected() => {
-                    let _ = bridge
+                    bridge
                         .store
                         .mark_reply_exhausted(context.message_id, resolved.conversation)
-                        .await;
+                        .await?;
                     let code = error.code();
                     if attempts < MAX_PASSIVE_FALLBACK_ATTEMPTS
                         && let Some(next_context) =
@@ -793,9 +777,9 @@ async fn upload(
 ) -> Result<String, ActionError> {
     let peer = peer(conversation, openid)?;
     if let MediaSource::File(path) = &media.source {
-        let metadata = tokio::fs::metadata(path)
-            .await
-            .map_err(|_| ActionError::BadParam("cannot inspect local media file".into()))?;
+        let metadata = tokio::fs::metadata(path).await.map_err(|error| {
+            ActionError::BadParam(format!("cannot inspect local media file: {error}"))
+        })?;
         if !metadata.is_file() || metadata.len() == 0 {
             return Err(ActionError::BadParam(
                 "local media must be a regular nonempty file".into(),
@@ -813,9 +797,9 @@ async fn upload(
                 .await?;
             return file_info(uploaded);
         }
-        let bytes = tokio::fs::read(path)
-            .await
-            .map_err(|_| ActionError::BadParam("cannot read local media file".into()))?;
+        let bytes = tokio::fs::read(path).await.map_err(|error| {
+            ActionError::BadParam(format!("cannot read local media file: {error}"))
+        })?;
         if bytes.is_empty() || bytes.len() > limits::DIRECT_MEDIA_MAX_BYTES {
             return Err(ActionError::BadParam(
                 "local media must be 1 byte to 5 MiB for direct upload".into(),
@@ -963,7 +947,7 @@ async fn update_record(
     sent: &qbridge_qq::SentMessage,
     message: Message,
     now: i64,
-) {
+) -> Result<(), ActionError> {
     let content =
         outbound_event_content(bridge, conversation, official_id, sent, message, now).await;
     let reference = sent
@@ -985,5 +969,7 @@ async fn update_record(
             reason = %error,
             "QQ accepted a stream chunk but updating the local cache failed"
         );
+        return Err(ActionError::SendOutcomeUnknown);
     }
+    Ok(())
 }
