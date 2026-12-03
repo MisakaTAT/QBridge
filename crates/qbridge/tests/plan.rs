@@ -89,10 +89,20 @@ fn allows_one_media_segment_with_text() {
 }
 
 #[test]
-fn rejects_media_captions_with_group_mentions() {
+fn group_mentions_allow_images_and_reject_other_media() {
     for target in [AtTarget::User(7), AtTarget::All] {
-        for media in [
+        let message = Message(vec![
             Segment::Image(media("https://example.com/i")),
+            Segment::At(target),
+        ]);
+        assert!(matches!(
+            plan_message(message, json!({})).unwrap().body,
+            Body::Text {
+                format: TextFormat::Markdown,
+                ..
+            }
+        ));
+        for media in [
             Segment::Record(media("https://example.com/r")),
             Segment::Video(media("https://example.com/v")),
             Segment::File(media("https://example.com/f")),

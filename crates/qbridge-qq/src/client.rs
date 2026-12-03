@@ -1018,7 +1018,7 @@ impl Client {
         file_name: &str,
         content_type: &str,
     ) -> Result<UploadedMediaImage, Error> {
-        if data.is_empty() || data.len() > 10_000_000 {
+        if data.is_empty() || data.len() > crate::limits::MARKDOWN_IMAGE_MAX_BYTES {
             return Err(Error::decode("markdown image must be 1 byte to 10 MB"));
         }
         let prepared: MediaImagePrepare = self

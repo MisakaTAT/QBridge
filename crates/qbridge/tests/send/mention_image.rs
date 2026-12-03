@@ -1,0 +1,95 @@
+use super::*;
+use base64::{Engine, engine::general_purpose::STANDARD};
+
+#[tokio::test]
+async fn sends_cq_mentions_and_image_in_order_with_native_reply() {
+    let service = service().await;
+    let store = memory_store();
+    let group = store.identity(IdentityKind::Group, "GROUP").await.unwrap();
+    let member = store
+        .identity(IdentityKind::Member, "MEMBER")
+        .await
+        .unwrap();
+    let reply = cached_inbound(&store, Conversation::Group(group), "IN", Some("REF"), now()).await;
+    let bridge = service.bridge(store);
+    service.fake.respond(200, json!({"id": "OUT"}));
+
+    let message = format!(
+        "[CQ:reply,id={reply}][CQ:at,qq={member}]*前*[CQ:image,file=https://example.com/p(1).png]后[CQ:at,qq=all]"
+    );
+    run(
+        &bridge,
+        "send_group_msg",
+        json!({"group_id": group, "message": message}),
+    )
+    .await
+    .unwrap();
+
+    let requests = service.fake.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].path, "/v2/groups/GROUP/messages");
+    assert_eq!(
+        requests[0].body,
+        json!({
+            "msg_type": 2,
+            "markdown": {"content": r#"<qqbot-at-user id="MEMBER" />\*前\*![图片](https://example.com/p%281%29.png)后<qqbot-at-everyone />"#},
+            "msg_id": "IN", "msg_seq": 1,
+            "message_reference": {"message_id": "REF"}
+        })
+    );
+}
+
+#[tokio::test]
+async fn uploads_file_and_base64_before_sending_markdown_with_at_all() {
+    let service = service().await;
+    let store = memory_store();
+    let group = store.identity(IdentityKind::Group, "GROUP").await.unwrap();
+    let bridge = service.bridge(store).with_group_member_mentions(false);
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/examples/assets/test.png");
+    let bytes = include_bytes!("../../examples/assets/test.png");
+    let gif = "R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==";
+    for (id, file, content_type, size) in [
+        (
+            "FILE",
+            url::Url::from_file_path(path).unwrap().to_string(),
+            "image/png",
+            64,
+        ),
+        (
+            "BASE64",
+            format!("base64://{}", STANDARD.encode(bytes)),
+            "image/png",
+            64,
+        ),
+        ("GIF", format!("base64://{gif}"), "image/gif", 1),
+    ] {
+        service.fake.respond(200, json!({"upload_id":"U", "presigned_url":format!("{}/media", service.base), "expires_in":3600}));
+        service.fake.respond(200, json!({}));
+        service
+            .fake
+            .respond(200, json!({"url":"qqbot-media://image/v1/T"}));
+        service.fake.respond(200, json!({"id":id}));
+        run(
+            &bridge,
+            "send_group_msg",
+            json!({"group_id":group, "active":true, "message":[
+                {"type":"image", "data":{"file":file}}, {"type":"at", "data":{"qq":"all"}}
+            ]}),
+        )
+        .await
+        .unwrap();
+        let requests = service.fake.take_requests();
+        assert_eq!(requests.len(), 4);
+        assert_eq!(requests[0].path, "/v2/media-images/prepare");
+        assert_eq!(requests[0].body["content_type"], content_type);
+        assert_eq!(requests[1].method, "PUT");
+        assert_eq!(requests[2].path, "/v2/media-images/complete");
+        assert_eq!(requests[3].path, "/v2/groups/GROUP/messages");
+        assert_eq!(
+            requests[3].body,
+            json!({"msg_type":2,"markdown":{
+                "content":format!("![图片 #{size}px #{size}px](qqbot-media://image/v1/T)<qqbot-at-everyone />")
+            }})
+        );
+    }
+}

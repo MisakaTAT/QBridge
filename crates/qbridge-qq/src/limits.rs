@@ -17,6 +17,8 @@ pub const PRIVATE_REPLY_LIMIT: i64 = 4;
 
 /// 富媒体整文件直传（Base64 / `file_data`）体积上限（5 MiB）。
 pub const DIRECT_MEDIA_MAX_BYTES: usize = 5 * 1024 * 1024;
+/// Markdown 图片素材上传体积上限（10 MB）。
+pub const MARKDOWN_IMAGE_MAX_BYTES: usize = 10_000_000;
 /// 富媒体分片上传体积上限（200 MiB）。
 pub const CHUNKED_MEDIA_MAX_BYTES: usize = 200 * 1024 * 1024;
 /// 分片上传 `upload_prepare` 要求的前 10M 头部哈希长度（字节）。

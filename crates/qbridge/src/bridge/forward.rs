@@ -3,7 +3,8 @@
 use crate::{
     bridge::{
         Bridge,
-        markdown::{escape, link_destination, push_forward_text},
+        markdown::{escape, push_forward_text},
+        markdown_image,
         plan::ForwardOptions,
     },
     error::{ActionError, NotFoundKind, UnsupportedKind},
@@ -128,28 +129,13 @@ async fn prepare_image(bridge: &Bridge, media: &mut Media) -> Result<(), ActionE
             .and_then(|name| name.to_str())
             .unwrap_or("forward.png")
             .to_owned();
-        let data = tokio::fs::read(&path).await.map_err(|error| {
-            ActionError::BadParam(format!("cannot read forward image: {error}"))
-        })?;
+        let data = markdown_image::read_file(&path).await?;
         (data, file_name)
     };
-    let content_type = content_type(&file_name);
-    let dimensions = imagesize::blob_size(&data).ok().map(|size| {
-        (
-            u32::try_from(size.width).unwrap_or(0),
-            u32::try_from(size.height).unwrap_or(0),
-        )
-    });
-    let url = bridge
-        .qq
-        .upload_markdown_image(&data, &file_name, content_type)
-        .await?;
-    media.file = url;
+    let image = markdown_image::upload(bridge, &data, &file_name).await?;
+    media.file = image.url;
     media.url = None;
-    if let Some((width, height)) = dimensions
-        && width > 0
-        && height > 0
-    {
+    if let Some((width, height)) = image.dimensions {
         media.extra.insert("width".into(), width.into());
         media.extra.insert("height".into(), height.into());
     }
@@ -173,21 +159,6 @@ fn percent_decode(value: &str) -> String {
         index += 1;
     }
     String::from_utf8_lossy(&output).into_owned()
-}
-
-fn content_type(file_name: &str) -> &'static str {
-    match file_name
-        .rsplit('.')
-        .next()
-        .unwrap_or("")
-        .to_ascii_lowercase()
-        .as_str()
-    {
-        "jpg" | "jpeg" => "image/jpeg",
-        "gif" => "image/gif",
-        "webp" => "image/webp",
-        _ => "image/png",
-    }
 }
 
 struct Renderer<'a> {
@@ -252,7 +223,6 @@ impl Renderer<'_> {
                 Segment::Text(text) => push_forward_text(&mut block, text),
                 Segment::Image(media) => {
                     let url = forward_image_url(media)?;
-                    let url = link_destination(&url);
                     if !block.is_empty() && !block.ends_with('\n') {
                         block.push('\n');
                     }
@@ -268,7 +238,7 @@ impl Renderer<'_> {
                         self.image_sizes.insert(url.clone(), dimensions);
                         dimensions
                     };
-                    block.push_str(&image_markdown(&url, dimensions));
+                    block.push_str(&markdown_image::render(&url, dimensions));
                     block.push('\n');
                 }
                 Segment::Other { .. }
@@ -289,13 +259,6 @@ impl Renderer<'_> {
             ));
         }
         Ok(())
-    }
-}
-
-fn image_markdown(url: &str, dimensions: Option<(u32, u32)>) -> String {
-    match dimensions {
-        Some((width, height)) => format!("![图片 #{width}px #{height}px]({url})"),
-        None => format!("![图片]({url})"),
     }
 }
 
@@ -355,21 +318,4 @@ fn forward_image_url(media: &qbridge_ob11::Media) -> Result<String, ActionError>
         return Ok(url.to_owned());
     }
     Err(ActionError::Unsupported(UnsupportedKind::ForwardMedia))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::image_markdown;
-
-    #[test]
-    fn markdown_image_uses_dimensions_only_when_known() {
-        assert_eq!(
-            image_markdown("https://example.com/a.png", Some((290, 75))),
-            "![图片 #290px #75px](https://example.com/a.png)"
-        );
-        assert_eq!(
-            image_markdown("https://example.com/a.png", None),
-            "![图片](https://example.com/a.png)"
-        );
-    }
 }

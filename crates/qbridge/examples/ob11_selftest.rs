@@ -414,7 +414,7 @@ async fn run_scenario(
     }
     sleep(args).await;
 
-    // 3. CQ 混合消息：引用 + 群 @ + 文本 + base64 图片。
+    // 3. CQ 图文混排，群聊 @ 发送者，有被动上下文和入站消息 ID 时附上引用。
     let active = take_passive(&mut passive_left);
     let reply = if active || incoming_id == 0 {
         String::new()
@@ -426,8 +426,7 @@ async fn run_scenario(
     } else {
         String::new()
     };
-    let mixed =
-        format!("{reply}{at}3/10 CQ 混合：引用/@/文本/URL 图片 [CQ:image,file={image_url}]");
+    let mixed = format!("{reply}{at}3/10 CQ 混合：文本 + URL 图片 [CQ:image,file={image_url}]");
     send(
         api,
         conversation,

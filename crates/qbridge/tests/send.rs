@@ -1,4 +1,6 @@
 mod common;
+#[path = "send/mention_image.rs"]
+mod mention_image;
 
 use common::*;
 use qbridge::{

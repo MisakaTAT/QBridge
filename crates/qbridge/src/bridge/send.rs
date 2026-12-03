@@ -2,7 +2,7 @@
 
 use crate::{
     bridge::{
-        Bridge, forward, group, markdown,
+        Bridge, forward, group, markdown, markdown_image,
         plan::{
             self, Body, MediaKind, MediaPlan, MediaSource, Plan, StreamState, TextFormat, TextPart,
         },
@@ -495,6 +495,9 @@ async fn resolve_text(
         match part {
             TextPart::Text(value) => append_literal(&mut text, value),
             TextPart::AtAll => text.push_str("<qqbot-at-everyone />"),
+            TextPart::Image { source, file_name } => {
+                text.push_str(&markdown_image::resolve(bridge, source, file_name).await?);
+            }
             TextPart::Avatar(id) => {
                 let openid = bridge
                     .store

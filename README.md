@@ -376,7 +376,7 @@ HTTP API 的动作参数支持 JSON、query 和表单；HTTP POST 上报事件�
 - **profile 缓存**：好友列表和群成员列表会读取昵称/名片缓存，减少重复接口调用。
 - **大文件**：本地媒体流式读取，按 QQ `upload_prepare`/分片流程上传。
 - **Markdown 图片**：支持 `![说明 #宽px #高px](url)`；合并转发节点图片会读取真实宽高后写入。
-- **群聊提及**。`[CQ:at,qq=成员ID]` 可直接与文本拼接。QBridge 自动用 Markdown 发送，并将成员 ID 转为 `<qqbot-at-user id="member_openid" />`。`[CQ:at,qq=all]` 使用 `<qqbot-at-everyone />`，只提及全体时可直接发文本。含 `at` 的消息不能与媒体段混发。
+- **群聊提及**。`[CQ:at,qq=成员ID]` 使用 `<qqbot-at-user id="member_openid" />`，整条消息用 Markdown 发送。`[CQ:at,qq=all]` 使用 `<qqbot-at-everyone />`，单独发送或仅搭配文本时使用文本消息。两种提及都可以混排文本和一张图片，QBridge 按段顺序发送一条 Markdown 消息，并支持 `reply` 引用。
 - **群成员提及开关**。`[qq].group_member_mentions` 默认为 `true`。设为 `false` 后，包含指定成员 `at` 段的群发送请求返回 `UNSUPPORTED_SEGMENT`。`@全体` 仍可使用。也可在 Web 管理页的「QQ 官方 → 群成员提及」中修改。
 
 ## 已知限制

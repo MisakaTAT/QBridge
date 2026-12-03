@@ -60,8 +60,8 @@
 ## 发送内容
 
 1. CQ 字符串文本转义。
-2. `.handle_quick_operation` 快速操作。
-3. CQ 混合消息：引用 + 群 @ + 文本 + URL 图片。
+2. `.handle_quick_operation` 快速回复，群聊中同时 @ 发送者。
+3. CQ 文本 + URL 图片。群聊中同时 @ 发送者，整条消息走 Markdown。被动回复且有入站消息 ID 时附上引用。
 4. CQ base64 图片。
 5. 数组混合消息：文本 + URL 图片。
 6. 本地 `file://` 图片。

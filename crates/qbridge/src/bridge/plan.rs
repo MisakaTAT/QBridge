@@ -66,8 +66,15 @@ pub enum TextPart {
     Text(String),
     At(i64),
     AtAll,
+    Image {
+        source: MediaSource,
+        file_name: String,
+    },
     Avatar(i64),
-    GroupInfo { group_id: i64, field: String },
+    GroupInfo {
+        group_id: i64,
+        field: String,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -136,6 +143,7 @@ pub fn plan(
     let mut active_segment = false;
     let mut text = Vec::new();
     let mut media: Option<MediaPlan> = None;
+    let mut image_position = 0;
     let mut markdown: Option<Markdown> = None;
     let mut keyboard: Option<Keyboard> = None;
     let mut reply: Option<i32> = None;
@@ -167,6 +175,7 @@ pub fn plan(
             }
             Segment::Image(value) => {
                 set_media(&mut media, direct_media(MediaKind::Image, value)?)?;
+                image_position = text.len();
             }
             Segment::Video(value) => {
                 set_media(&mut media, direct_media(MediaKind::Video, value)?)?;
@@ -466,16 +475,31 @@ pub fn plan(
         });
     }
     if let Some(media) = media {
-        if text
+        let body = if text
             .iter()
             .any(|part| matches!(part, TextPart::At(_) | TextPart::AtAll))
         {
-            return Err(ActionError::Unsupported(
-                UnsupportedKind::MessageCombination,
-            ));
-        }
+            if media.kind != MediaKind::Image {
+                return Err(ActionError::Unsupported(
+                    UnsupportedKind::MessageCombination,
+                ));
+            }
+            text.insert(
+                image_position,
+                TextPart::Image {
+                    source: media.source,
+                    file_name: media.file_name,
+                },
+            );
+            Body::Text {
+                parts: text,
+                format: TextFormat::Markdown,
+            }
+        } else {
+            Body::Media { media, text }
+        };
         return Ok(Plan {
-            body: Body::Media { media, text },
+            body,
             reply,
             active,
             wakeup,
@@ -548,10 +572,17 @@ fn media_source(kind: MediaKind, file: &str) -> Result<(MediaSource, String), Ac
                 "direct media must contain 1 byte to 5 MiB".into(),
             ));
         }
-        return Ok((
-            MediaSource::Base64(encoded.to_owned()),
-            kind.default_name().into(),
-        ));
+        let file_name = if kind == MediaKind::Image {
+            match imagesize::image_type(&bytes) {
+                Ok(imagesize::ImageType::Jpeg) => "image.jpg",
+                Ok(imagesize::ImageType::Gif) => "image.gif",
+                Ok(imagesize::ImageType::Webp) => "image.webp",
+                _ => kind.default_name(),
+            }
+        } else {
+            kind.default_name()
+        };
+        return Ok((MediaSource::Base64(encoded.to_owned()), file_name.into()));
     }
     let url = Url::parse(file)
         .map_err(|error| ActionError::BadParam(format!("invalid media URL: {error}")))?;

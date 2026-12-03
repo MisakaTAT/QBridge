@@ -6,6 +6,7 @@ pub mod extension;
 pub mod forward;
 pub mod group;
 mod markdown;
+mod markdown_image;
 pub(crate) mod notices;
 pub mod plan;
 pub mod query;
