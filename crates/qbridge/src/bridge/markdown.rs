@@ -1,40 +1,75 @@
 //! 将 OB11 的普通文本嵌入 QQ Markdown 正文。
 
 use linkify::{LinkFinder, LinkKind};
-use std::borrow::Cow;
+use std::{borrow::Cow, fmt::Write};
 
 mod content;
 pub(super) use content::resolve_images;
 
-const TEXT_SPECIALS: &str = "\\`*_{}[]()#+-.!|~";
+const TEXT_SPECIALS: &str = "\\`*_{}[]()#+-.!|~=";
 
-pub(super) fn escape(text: &str) -> String {
-    let mut result = String::with_capacity(text.len());
-    push_escaped(&mut result, text, TEXT_SPECIALS);
-    result
+pub(super) fn push_text(output: &mut String, text: &str) {
+    push_escaped(output, text, TEXT_SPECIALS);
 }
 
-fn push_escaped(result: &mut String, text: &str, specials: &str) {
-    for character in text.chars() {
+fn push_escaped(output: &mut String, text: &str, specials: &str) {
+    let mut line_start = output.is_empty() || output.ends_with('\n');
+    let mut characters = text.chars().peekable();
+    while let Some(character) = characters.next() {
         match character {
-            '&' => result.push_str("&amp;"),
-            '<' => result.push_str("&lt;"),
-            '>' => result.push_str("&gt;"),
-            '\r' => {}
-            character if character.is_control() && character != '\n' && character != '\t' => {}
-            character => {
-                if specials.contains(character) {
-                    result.push('\\');
+            '\r' if characters.peek() == Some(&'\n') => continue,
+            '\n' | '\r' => {
+                if output.is_empty() || output.ends_with('\n') {
+                    output.push('\u{200B}');
                 }
-                result.push(character);
+                output.push_str("  \n");
+                line_start = true;
+                continue;
             }
+            '\t' => {
+                output.push_str("&nbsp;&nbsp;&nbsp;&nbsp;");
+                continue;
+            }
+            ' ' if line_start || ends_with_entity(output) => {
+                output.push_str("&nbsp;");
+                continue;
+            }
+            character if character.is_control() => continue,
+            character
+                if character.is_ascii_punctuation()
+                    && ("&<>".contains(character) || specials.contains(character)) =>
+            {
+                if output.ends_with(' ') {
+                    output.pop();
+                    output.push_str("&nbsp;");
+                }
+                match character {
+                    '&' => output.push_str("&amp;"),
+                    '<' => output.push_str("&lt;"),
+                    '>' => output.push_str("&gt;"),
+                    character => write!(output, "&#{};", u32::from(character)).unwrap(),
+                }
+            }
+            character => output.push(character),
         }
+        line_start = false;
     }
+}
+
+fn ends_with_entity(output: &str) -> bool {
+    output.ends_with(';')
+        && (matches!(
+            output.as_bytes(),
+            [.., b'&', b'#', b'0'..=b'9', b'0'..=b'9', b';']
+                | [.., b'&', b'#', b'1', b'0'..=b'9', b'0'..=b'9', b';']
+        ) || ["&amp;", "&lt;", "&gt;", "&nbsp;"]
+            .iter()
+            .any(|entity| output.ends_with(entity)))
 }
 
 pub(super) fn push_forward_text(output: &mut String, text: &str) {
     if !text.contains("://") {
-        push_escaped(output, text, TEXT_SPECIALS);
+        push_text(output, text);
         return;
     }
 
@@ -60,7 +95,7 @@ pub(super) fn push_forward_text(output: &mut String, text: &str) {
             if !scheme.eq_ignore_ascii_case("https") && !scheme.eq_ignore_ascii_case("http") {
                 continue;
             }
-            push_escaped(output, &part[end..link.start()], TEXT_SPECIALS);
+            push_text(output, &part[end..link.start()]);
             output.push('[');
             push_escaped(output, url, "\\`*_[]~");
             output.push_str("](");
@@ -68,7 +103,7 @@ pub(super) fn push_forward_text(output: &mut String, text: &str) {
             output.push(')');
             end = link.end();
         }
-        push_escaped(output, &part[end..], TEXT_SPECIALS);
+        push_text(output, &part[end..]);
     }
 }
 

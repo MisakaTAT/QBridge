@@ -206,7 +206,7 @@ async fn sends_group_member_mentions_in_markdown() {
         request.body,
         json!({
             "msg_type": 2,
-            "markdown": {"content": r#"hello <qqbot-at-user id="MEMBER" /> \*literal\* &lt;qqbot\-at\-everyone /&gt; <qqbot-at-everyone />"#},
+            "markdown": {"content": r#"hello <qqbot-at-user id="MEMBER" />&nbsp;&#42;literal&#42;&nbsp;&lt;qqbot&#45;at&#45;everyone /&gt;&nbsp;<qqbot-at-everyone />"#},
             "msg_id": "IN",
             "msg_seq": 1
         })

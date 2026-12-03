@@ -69,8 +69,8 @@ async fn renders_custom_and_cached_nodes_with_markdown() {
     assert_eq!(
         output,
         concat!(
-            "cached \\[text\\]\n\n-----\n\n",
-            "hello \\*world\\*\n\n-----\n\nnested\n\n-----\n\nBob 7\n&gt; end"
+            "cached&nbsp;&#91;text&#93;\n\n-----\n\n",
+            "hello&nbsp;&#42;world&#42;\n\n-----\n\nnested\n\n-----\n\nBob 7  \n&gt;&nbsp;end"
         )
     );
 }
@@ -92,9 +92,9 @@ async fn only_links_http_urls_and_preserves_surrounding_text() {
     assert_eq!(
         output,
         concat!(
-            "\\*详情\\* [https://mikuac.com](https://mikuac.com)。下一条：",
-            "[http://example.com/wiki/A\\_(B)?x=1&amp;y=2#part](http://example.com/wiki/A_%28B%29?x=1&y=2#part)，结束。\n",
-            "邮箱 user@example\\.com，域名 www\\.example\\.com，其他协议 ftp://example\\.com\n",
+            "&#42;详情&#42;&nbsp;[https://mikuac.com](https://mikuac.com)。下一条：",
+            "[http://example.com/wiki/A&#95;(B)?x=1&amp;y=2#part](http://example.com/wiki/A_%28B%29?x=1&y=2#part)，结束。  \n",
+            "邮箱 user@example&#46;com，域名 www&#46;example&#46;com，其他协议 ftp://example&#46;com  \n",
             "书签（[HTTPS://mikuac.com#目录](HTTPS://mikuac.com#目录)）"
         )
     );

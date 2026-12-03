@@ -585,6 +585,20 @@ async fn run_scenario(
     )
     .await;
 
+    send(
+        api,
+        conversation,
+        report,
+        "4g 自动 Markdown 文本转义",
+        json!([
+            {"type": "text", "data": {"text": "4g/10 文本转义：[标题] *星号* a_b 1.50 \\path\n===\n    空格缩进\n\tTab 缩进\n\n空行之后\n\n"}},
+            {"type": "image", "data": {"file": image_url}}
+        ]),
+        take_passive(&mut passive_left),
+        args,
+    )
+    .await;
+
     // 5. Markdown + 自定义键盘。
     let keyboard = json!({
         "content": {"rows": [{"buttons": [{
@@ -604,6 +618,59 @@ async fn run_scenario(
         report,
         "5 Markdown + 键盘",
         markdown,
+        take_passive(&mut passive_left),
+        args,
+    )
+    .await;
+
+    let blank_line = '\u{200B}';
+    let markdown_formats = format!(
+        r#"# 5a/10 QQ Markdown 格式自测
+## 文字样式
+
+**加粗**  __下划线加粗__  _斜体_  *星号斜体*  ***加粗斜体***  ~~删除线~~
+
+## 链接与图片
+
+[腾讯网](https://www.qq.com)
+
+腾讯文档 <https://doc.qq.com>
+
+![QBridge #290px #75px]({image_url})
+
+## 有序列表与嵌套
+
+1. 第一项
+    - 二级无序项
+2. 第二项
+    1. 二级有序项
+
+## 无序列表
+
+- 第一项
+- 第二项
+
+> 第一行引用
+> 第二行引用
+
+分割线上方
+
+***
+
+第一行
+
+第二行
+
+{blank_line}
+{blank_line}
+第三行"#
+    );
+    send(
+        api,
+        conversation,
+        report,
+        "5a QQ Markdown 格式",
+        json!([{"type": "markdown", "data": {"content": markdown_formats}}]),
         take_passive(&mut passive_left),
         args,
     )

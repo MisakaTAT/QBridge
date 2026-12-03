@@ -494,7 +494,7 @@ async fn resolve_text(
     let mut text = String::new();
     let append_literal = |text: &mut String, value: &str| match format {
         TextFormat::Plain => text.push_str(value),
-        TextFormat::Markdown => text.push_str(&markdown::escape(value)),
+        TextFormat::Markdown => markdown::push_text(text, value),
     };
     for part in parts {
         match part {

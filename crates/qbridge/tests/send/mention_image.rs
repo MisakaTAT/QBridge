@@ -22,7 +22,7 @@ async fn sends_cq_mentions_and_multiple_images_in_order_with_native_reply() {
     );
     service.fake.respond(200, json!({"id": "OUT"}));
     let message = format!(
-        "[CQ:reply,id={reply}][CQ:at,qq={member}]*前*[CQ:image,file={image}]中[CQ:image,file={image}][CQ:at,qq=all][CQ:image,file={image}]后"
+        "[CQ:reply,id={reply}][CQ:at,qq={member}][标题] *前* a_b 1.50 \\path\r\n===\r\n    空格缩进\n\tTab 缩进\n\n[CQ:image,file={image}]中[CQ:image,file={image}][CQ:at,qq=all][CQ:image,file={image}]后"
     );
     run(
         &bridge,
@@ -40,7 +40,11 @@ async fn sends_cq_mentions_and_multiple_images_in_order_with_native_reply() {
         request.body,
         json!({
             "msg_type": 2,
-            "markdown": {"content": format!(r#"<qqbot-at-user id="MEMBER" />\*前\*{image}中{image}<qqbot-at-everyone />{image}后"#)},
+            "markdown": {"content": format!(concat!(
+                "<qqbot-at-user id=\"MEMBER\" />&#91;标题&#93;&nbsp;&#42;前&#42;&nbsp;a&#95;b 1&#46;50&nbsp;&#92;path  \n",
+                "&#61;&#61;&#61;  \n&nbsp;&nbsp;&nbsp;&nbsp;空格缩进  \n&nbsp;&nbsp;&nbsp;&nbsp;Tab 缩进  \n\u{200B}  \n",
+                "{image}中{image}<qqbot-at-everyone />{image}后"
+            ), image = image)},
             "msg_id": "IN", "msg_seq": 1,
             "message_reference": {"message_id": "REF"}
         })
