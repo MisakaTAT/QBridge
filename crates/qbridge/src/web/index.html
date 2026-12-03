@@ -720,6 +720,8 @@
 
       let token = sessionStorage.getItem(TOKEN_KEY) || "";
       let status = null;
+      let statusTimer;
+      let refreshingStatus = false;
       let configResp = null;
       let mappings = null;
       let rws = [];
@@ -763,6 +765,8 @@
 
       function showView(name) {
         for (const v of ["login", "init", "app"]) $("view-" + v).hidden = v !== name;
+        clearInterval(statusTimer);
+        if (name === "app") statusTimer = setInterval(refreshStatus, 5000);
       }
 
       /* ---------- 密钥字段组件 ---------- */
@@ -1126,6 +1130,31 @@
       }
 
       /* ---------- 概览渲染 ---------- */
+      async function refreshStatus() {
+        if (document.hidden || $("view-app").hidden || !configResp || refreshingStatus) return;
+        const session = token;
+        const config = configResp;
+        const isCurrent = () => token === session && configResp === config;
+        refreshingStatus = true;
+        try {
+          const next = await api("/api/status", { cache: "no-store" });
+          if (!isCurrent()) return;
+          status = next;
+          renderOverview();
+        } catch (err) {
+          if (!isCurrent()) return;
+          if (err instanceof Unauthorized) return toLogin("管理密码已失效，请重新登录。");
+          $("side-status-text").textContent = "状态更新失败";
+          $("side-dot").className = "w-2 h-2 rounded-full bg-stone-400";
+          $("ov-error").hidden = false;
+          $("ov-error-text").textContent = err.message;
+        } finally {
+          refreshingStatus = false;
+        }
+      }
+
+      document.addEventListener("visibilitychange", refreshStatus);
+
       function renderOverview() {
         const s = status;
         const c = configResp.config;
