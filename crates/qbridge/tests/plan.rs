@@ -322,25 +322,18 @@ fn reply_and_active_are_mutually_exclusive() {
 
 #[test]
 fn pure_node_messages_become_forward_plans() {
-    let message = Message(vec![Segment::Node(Node::Custom {
+    let node = Node::Custom {
         user_id: Some("1".into()),
         nickname: Some("a".into()),
         content: Message::text("hello"),
         extra: Map::new(),
-    })]);
-    let plan = plan_message(
-        message,
-        json!({"source": "S", "prompt": "P", "summary": "M", "news": [{"text": "N"}]}),
-    )
-    .unwrap();
-    let Body::Forward { nodes, options } = plan.body else {
+    };
+    let message = Message(vec![Segment::Node(node.clone())]);
+    let plan = plan_message(message, json!({})).unwrap();
+    let Body::Forward { nodes } = plan.body else {
         panic!("unexpected body: {:?}", plan.body)
     };
-    assert_eq!(nodes.len(), 1);
-    assert_eq!(options.source.as_deref(), Some("S"));
-    assert_eq!(options.prompt.as_deref(), Some("P"));
-    assert_eq!(options.summary.as_deref(), Some("M"));
-    assert_eq!(options.news, vec!["N".to_string()]);
+    assert_eq!(nodes, vec![node]);
 }
 
 #[test]
@@ -370,12 +363,11 @@ fn rejects_unsupported_segments_and_empty_messages() {
 }
 
 #[test]
-fn invalid_forward_news_is_rejected() {
+fn forward_ignores_unknown_display_parameters() {
     let message = Message(vec![Segment::Node(Node::Reference(1))]);
-    assert!(matches!(
-        plan_message(message, json!({"news": [{"missing": 1}]})).unwrap_err(),
-        ActionError::BadParam(_)
-    ));
+    let expected = plan_message(message.clone(), json!({})).unwrap();
+    let extra = json!({"source": 5, "prompt": false, "news": {"missing": 1}, "summary": []});
+    assert_eq!(plan_message(message, extra).unwrap(), expected);
 }
 
 trait MediaPlanTest {

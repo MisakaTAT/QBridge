@@ -340,7 +340,7 @@ async fn sends_forward_extension_actions() {
                 {"content": [{"type": "node", "data": {"uin": 2, "name": "B", "content": "bye"}}]},
                 {"user_id": null, "nickname": {}, "content": "访问 Miku 的网站 https://mikuac.com"}
             ],
-            "summary": "end"
+            "source": "来源", "prompt": "提示", "news": [{"text":"预览"}], "summary": "end"
         }),
     )
     .await
@@ -351,7 +351,7 @@ async fn sends_forward_extension_actions() {
     let content = request.body["markdown"]["content"].as_str().unwrap();
     assert_eq!(
         content,
-        "hi\n\n-----\n\nbye\n\n-----\n\n访问 Miku 的网站 [https://mikuac.com](https://mikuac.com)\n\nend"
+        "hi\n\n-----\n\nbye\n\n-----\n\n访问 Miku 的网站 [https://mikuac.com](https://mikuac.com)"
     );
     let sent = run(
         &bridge,

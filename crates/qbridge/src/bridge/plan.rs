@@ -32,7 +32,6 @@ pub enum Body {
     },
     Forward {
         nodes: Vec<Node>,
-        options: ForwardOptions,
     },
     Card(CardPlan),
     Ark(Ark),
@@ -123,14 +122,6 @@ pub enum MediaSource {
     Url(String),
     Base64(String),
     File(PathBuf),
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct ForwardOptions {
-    pub source: Option<String>,
-    pub prompt: Option<String>,
-    pub news: Vec<String>,
-    pub summary: Option<String>,
 }
 
 /// 校验并分类一条消息。`target` 只用于判断 `at` 是否允许。
@@ -438,10 +429,7 @@ pub fn plan(
             ));
         }
         return Ok(Plan {
-            body: Body::Forward {
-                nodes,
-                options: forward_options(extra)?,
-            },
+            body: Body::Forward { nodes },
             reply,
             active,
             wakeup,
@@ -816,42 +804,6 @@ fn validate_keyboard(content: &KeyboardContent) -> Result<(), ActionError> {
         }
     }
     Ok(())
-}
-
-fn forward_options(extra: &Map<String, Value>) -> Result<ForwardOptions, ActionError> {
-    let text = |key: &str| -> Result<Option<String>, ActionError> {
-        match extra.get(key) {
-            None | Some(Value::Null) => Ok(None),
-            Some(Value::String(value)) => Ok(Some(value.clone())),
-            Some(_) => Err(ActionError::BadParam(format!(
-                "forward {key} must be a string"
-            ))),
-        }
-    };
-    let news = match extra.get("news") {
-        None | Some(Value::Null) => Vec::new(),
-        Some(Value::Array(entries)) => {
-            let mut news = Vec::new();
-            for entry in entries {
-                let text = entry.get("text").and_then(Value::as_str).ok_or_else(|| {
-                    ActionError::BadParam("forward news entries require text".into())
-                })?;
-                news.push(text.to_owned());
-            }
-            news
-        }
-        Some(_) => {
-            return Err(ActionError::BadParam(
-                "forward news must be an array".into(),
-            ));
-        }
-    };
-    Ok(ForwardOptions {
-        source: text("source")?,
-        prompt: text("prompt")?,
-        news,
-        summary: text("summary")?,
-    })
 }
 
 /// 解析可选布尔扩展参数。数字 0/1 与字符串形式也接受。

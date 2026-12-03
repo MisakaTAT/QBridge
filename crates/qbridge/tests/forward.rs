@@ -1,5 +1,4 @@
 use qbridge::bridge::forward;
-use qbridge::bridge::plan::ForwardOptions;
 use qbridge::error::{ActionError, NotFoundKind, UnsupportedKind};
 use qbridge::store::{Conversation, Store};
 use qbridge_ob11::{Media, Message, Node, Segment};
@@ -65,18 +64,12 @@ async fn renders_custom_and_cached_nodes_with_markdown() {
             ]),
         ),
     ];
-    let options = ForwardOptions {
-        source: Some("History".into()),
-        prompt: Some("see below".into()),
-        news: vec!["news".into()],
-        summary: Some("end".into()),
-    };
-    let output = forward::render(&store, &nodes, &options, 20).await.unwrap();
+    let output = forward::render(&store, &nodes, 20).await.unwrap();
     assert_eq!(
         output,
         concat!(
-            "see below\nnews\n\ncached \\[text\\]\n\n-----\n\n",
-            "hello \\*world\\*\n\n-----\n\nnested\n\n-----\n\nBob 7\n&gt; end\n\nend"
+            "cached \\[text\\]\n\n-----\n\n",
+            "hello \\*world\\*\n\n-----\n\nnested\n\n-----\n\nBob 7\n&gt; end"
         )
     );
 }
@@ -92,9 +85,7 @@ async fn only_links_http_urls_and_preserves_surrounding_text() {
             "书签（HTTPS://mikuac.com#目录）"
         )),
     );
-    let output = forward::render(&memory_store(), &[node], &ForwardOptions::default(), 20)
-        .await
-        .unwrap();
+    let output = forward::render(&memory_store(), &[node], 20).await.unwrap();
     assert_eq!(
         output,
         concat!(
@@ -110,18 +101,13 @@ async fn only_links_http_urls_and_preserves_surrounding_text() {
 async fn renders_public_image_urls_and_rejects_local_or_base64_images() {
     let store = memory_store();
     let node = |file: &str| custom("A", "1", Message(vec![Segment::Image(media(file))]));
-    let output = forward::render(
-        &store,
-        &[node("http://127.0.0.1/a(1).png")],
-        &ForwardOptions::default(),
-        20,
-    )
-    .await
-    .unwrap();
+    let output = forward::render(&store, &[node("http://127.0.0.1/a(1).png")], 20)
+        .await
+        .unwrap();
     assert!(output.contains("![图片](http://127.0.0.1/a%281%29.png)"));
 
     for file in ["base64://QUJD", "file:///tmp/a.png"] {
-        let error = forward::render(&store, &[node(file)], &ForwardOptions::default(), 20)
+        let error = forward::render(&store, &[node(file)], 20)
             .await
             .unwrap_err();
         assert_eq!(
@@ -134,14 +120,9 @@ async fn renders_public_image_urls_and_rejects_local_or_base64_images() {
 #[tokio::test]
 async fn rejects_missing_cache_and_unsupported_segments() {
     let store = memory_store();
-    let error = forward::render(
-        &store,
-        &[Node::Reference(999)],
-        &ForwardOptions::default(),
-        20,
-    )
-    .await
-    .unwrap_err();
+    let error = forward::render(&store, &[Node::Reference(999)], 20)
+        .await
+        .unwrap_err();
     assert_eq!(error, ActionError::NotFound(NotFoundKind::MessageNotCached));
 
     let node = custom(
@@ -149,17 +130,13 @@ async fn rejects_missing_cache_and_unsupported_segments() {
         "1",
         Message(vec![Segment::Record(media("https://example.com/a.silk"))]),
     );
-    let error = forward::render(&store, &[node], &ForwardOptions::default(), 20)
-        .await
-        .unwrap_err();
+    let error = forward::render(&store, &[node], 20).await.unwrap_err();
     assert_eq!(error, ActionError::Unsupported(UnsupportedKind::Segment));
 }
 
 #[tokio::test]
 async fn empty_node_lists_are_rejected() {
     let store = memory_store();
-    let error = forward::render(&store, &[], &ForwardOptions::default(), 20)
-        .await
-        .unwrap_err();
+    let error = forward::render(&store, &[], 20).await.unwrap_err();
     assert!(matches!(error, ActionError::BadParam(_)));
 }

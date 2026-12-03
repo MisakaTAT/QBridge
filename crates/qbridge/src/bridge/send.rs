@@ -384,9 +384,9 @@ async fn resolve(
             state,
             text: resolve_text(bridge, &text, TextFormat::Plain).await?,
         },
-        Body::Forward { nodes, options } => {
+        Body::Forward { nodes } => {
             let nodes = forward::prepare_media(bridge, nodes).await?;
-            let content = forward::render(&bridge.store, &nodes, &options, now).await?;
+            let content = forward::render(&bridge.store, &nodes, now).await?;
             ResolvedBody::Markdown {
                 markdown: Markdown::Content { content },
                 keyboard: None,

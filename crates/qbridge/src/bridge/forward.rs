@@ -1,12 +1,7 @@
 //! 合并转发：把 OB11 node 消息渲染为一条 QQ 自定义 Markdown。
 
 use crate::{
-    bridge::{
-        Bridge,
-        markdown::{escape, push_forward_text},
-        markdown_image,
-        plan::ForwardOptions,
-    },
+    bridge::{Bridge, markdown::push_forward_text, markdown_image},
     error::{ActionError, NotFoundKind, UnsupportedKind},
     store::Store,
 };
@@ -34,13 +29,8 @@ pub(super) fn discard_authors(node: &mut Node) {
     }
 }
 
-/// 渲染无标题的合并转发，保留调用方提供的提示、预览和摘要。
-pub async fn render(
-    store: &Store,
-    nodes: &[Node],
-    options: &ForwardOptions,
-    now: i64,
-) -> Result<String, ActionError> {
+/// 按节点顺序渲染合并转发正文。
+pub async fn render(store: &Store, nodes: &[Node], now: i64) -> Result<String, ActionError> {
     if nodes.is_empty() {
         return Err(ActionError::BadParam(
             "forward messages must contain at least one node".into(),
@@ -50,28 +40,10 @@ pub async fn render(
         store,
         now,
         output: String::new(),
-        has_body: false,
         image_sizes: HashMap::new(),
     };
-    if let Some(prompt) = options
-        .prompt
-        .as_deref()
-        .filter(|prompt| !prompt.is_empty())
-    {
-        renderer.push(&format!("{}\n", escape(prompt)));
-    }
-    for news in &options.news {
-        renderer.push(&format!("{}\n", escape(news)));
-    }
     for node in nodes {
         renderer.render_node(node).await?;
-    }
-    if let Some(summary) = options
-        .summary
-        .as_deref()
-        .filter(|summary| !summary.is_empty())
-    {
-        renderer.push(&format!("\n\n{}", escape(summary)));
     }
     Ok(renderer.output)
 }
@@ -165,30 +137,21 @@ struct Renderer<'a> {
     store: &'a Store,
     now: i64,
     output: String,
-    has_body: bool,
     image_sizes: HashMap<String, Option<(u32, u32)>>,
 }
 
 impl Renderer<'_> {
-    fn push(&mut self, text: &str) {
-        self.output.push_str(text);
-    }
-
     fn push_block(&mut self, text: &str) {
         if text.is_empty() {
             return;
         }
         if !self.output.is_empty() {
             if !self.output.ends_with('\n') {
-                self.push("\n");
+                self.output.push('\n');
             }
-            self.push("\n");
+            self.output.push_str("\n-----\n\n");
         }
-        if self.has_body {
-            self.push("-----\n\n");
-        }
-        self.push(text);
-        self.has_body = true;
+        self.output.push_str(text);
     }
 
     async fn render_node(&mut self, node: &Node) -> Result<(), ActionError> {
