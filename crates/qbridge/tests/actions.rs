@@ -534,6 +534,10 @@ async fn group_list_omits_missing_groups_and_propagates_permission_errors() {
         .identity(IdentityKind::Group, "MISSING")
         .await
         .unwrap();
+    store
+        .identity(IdentityKind::Group, "DISBANDED")
+        .await
+        .unwrap();
     let last = store.identity(IdentityKind::Group, "LAST").await.unwrap();
     let bridge = service.bridge(store);
     service
@@ -542,6 +546,9 @@ async fn group_list_omits_missing_groups_and_propagates_permission_errors() {
     service
         .fake
         .respond_to("/v2/groups/MISSING/info", 404, json!({"code": 404}));
+    service
+        .fake
+        .respond_to("/v2/groups/DISBANDED/info", 400, json!({"code": 40011028}));
     service
         .fake
         .respond_to("/v2/groups/LAST/info", 200, json!({"group_name": "Last"}));

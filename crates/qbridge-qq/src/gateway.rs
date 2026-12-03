@@ -824,18 +824,20 @@ async fn run_once(
                     Message::Close(frame) => {
                         let code = frame.as_ref().map(|frame| u16::from(frame.code));
                         if let Some(code) = code {
+                            let detail = crate::error::ws_codes::reason(code).unwrap_or("unknown");
                             tracing::warn!(
                                 shard_id = shard.id,
                                 shard_count = shard.count,
                                 close_code = code,
+                                reason = detail,
                                 "QQ Gateway closed by peer"
                             );
-                            if fatal_close(code) {
+                            if crate::error::ws_codes::is_fatal(code) {
                                 break Err(Failure::Fatal(Error::auth(format!(
-                                    "gateway rejected authentication, intents or sharding (close code {code})"
+                                    "gateway rejected connection: {detail} (close code {code})"
                                 ))));
                             }
-                            if reset_session_on_close(code) {
+                            if crate::error::ws_codes::should_reset_session(code) {
                                 *session = None;
                                 sequence.store(0, Ordering::Release);
                                 checkpoint.clear().await;
@@ -925,12 +927,4 @@ fn validate_gateway_url(raw: &str) -> Result<Url, Error> {
         ));
     }
     Ok(url)
-}
-
-fn fatal_close(code: u16) -> bool {
-    matches!(code, 4001 | 4002 | 4004 | 4010..=4014 | 4914 | 4915)
-}
-
-fn reset_session_on_close(code: u16) -> bool {
-    matches!(code, 4006 | 4007 | 4900..=4913)
 }

@@ -1,5 +1,5 @@
 use qbridge::store::*;
-use qbridge_qq::Session;
+use qbridge_qq::{Session, limits::GROUP_PASSIVE_WINDOW_SECS};
 use serde_json::{Value, json};
 use std::path::PathBuf;
 
@@ -459,7 +459,7 @@ async fn passive_reply_enforces_passive_window_even_when_cache_lives_longer() {
             conversation,
             "in-1",
             1000,
-            1000 + GROUP_PASSIVE_WINDOW + 3600,
+            1000 + GROUP_PASSIVE_WINDOW_SECS + 3600,
             &text_event(1000, "hi"),
             Some("REF-IN"),
         )
@@ -468,26 +468,26 @@ async fn passive_reply_enforces_passive_window_even_when_cache_lives_longer() {
         .unwrap();
     assert!(
         store
-            .reserve_reply(conversation, Some(id), 1000 + GROUP_PASSIVE_WINDOW - 1)
+            .reserve_reply(conversation, Some(id), 1000 + GROUP_PASSIVE_WINDOW_SECS - 1)
             .await
             .is_ok()
     );
     assert!(matches!(
         store
-            .reserve_reply(conversation, Some(id), 1000 + GROUP_PASSIVE_WINDOW)
+            .reserve_reply(conversation, Some(id), 1000 + GROUP_PASSIVE_WINDOW_SECS)
             .await,
         Err(Error::ReplyContextUnavailable)
     ));
     assert!(
         store
-            .message(id, 1000 + GROUP_PASSIVE_WINDOW + 10)
+            .message(id, 1000 + GROUP_PASSIVE_WINDOW_SECS + 10)
             .await
             .unwrap()
             .is_some()
     );
     assert!(
         store
-            .quote(conversation, id, 1000 + GROUP_PASSIVE_WINDOW + 10)
+            .quote(conversation, id, 1000 + GROUP_PASSIVE_WINDOW_SECS + 10)
             .await
             .is_ok()
     );

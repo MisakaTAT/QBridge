@@ -8,8 +8,6 @@ use serde_json::{Map, Value};
 use std::path::PathBuf;
 use url::Url;
 
-pub const MAX_DIRECT_BYTES: usize = qbridge_qq::limits::DIRECT_MEDIA_MAX_BYTES;
-
 #[derive(Debug, Clone, PartialEq)]
 pub struct Plan {
     pub body: Body,
@@ -519,7 +517,7 @@ fn media_source(kind: MediaKind, file: &str) -> Result<(MediaSource, String), Ac
         let bytes = STANDARD
             .decode(encoded)
             .map_err(|_| ActionError::BadParam("invalid media base64".into()))?;
-        if bytes.is_empty() || bytes.len() > MAX_DIRECT_BYTES {
+        if bytes.is_empty() || bytes.len() > qbridge_qq::limits::DIRECT_MEDIA_MAX_BYTES {
             return Err(ActionError::BadParam(
                 "direct media must contain 1 byte to 5 MiB".into(),
             ));

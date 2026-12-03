@@ -24,19 +24,8 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-/// 群聊被动回复窗口（60 分钟）。
-pub const GROUP_PASSIVE_WINDOW: i64 = qbridge_qq::limits::GROUP_PASSIVE_WINDOW_SECS;
-/// 单聊被动回复窗口（60 分钟）。
-pub const PRIVATE_PASSIVE_WINDOW: i64 = qbridge_qq::limits::PRIVATE_PASSIVE_WINDOW_SECS;
 /// 机器人发送消息的本地缓存时长。
 pub const SENT_CACHE_TTL: i64 = 3600;
-
-/// 群聊普通群安全被动回复次数（优先轮转使用）。
-const GROUP_STANDARD_REPLY_LIMIT: i64 = qbridge_qq::limits::GROUP_STANDARD_REPLY_LIMIT;
-/// 群聊本地被动回复上限：普通群由 QQ 限制为 5 次，开发者为群主/管理员的群可达 50 次；
-/// 弹药库先按最早优先消耗完所有消息的前 5 次，再继续消耗 6~50 次。
-const GROUP_REPLY_LIMIT: i64 = qbridge_qq::limits::GROUP_ADMIN_REPLY_LIMIT;
-const PRIVATE_REPLY_LIMIT: i64 = qbridge_qq::limits::PRIVATE_REPLY_LIMIT;
 
 /// 存储错误。桥接层把它映射为 `ActionError`。
 #[derive(Debug, thiserror::Error)]
@@ -571,22 +560,22 @@ impl Conversation {
 
     fn reply_limit(self) -> i64 {
         match self {
-            Self::Group(_) => GROUP_REPLY_LIMIT,
-            Self::Private(_) => PRIVATE_REPLY_LIMIT,
+            Self::Group(_) => qbridge_qq::limits::GROUP_ADMIN_REPLY_LIMIT,
+            Self::Private(_) => qbridge_qq::limits::PRIVATE_REPLY_LIMIT,
         }
     }
 
     fn preferred_reply_limit(self) -> i64 {
         match self {
-            Self::Group(_) => GROUP_STANDARD_REPLY_LIMIT,
-            Self::Private(_) => PRIVATE_REPLY_LIMIT,
+            Self::Group(_) => qbridge_qq::limits::GROUP_STANDARD_REPLY_LIMIT,
+            Self::Private(_) => qbridge_qq::limits::PRIVATE_REPLY_LIMIT,
         }
     }
 
     pub fn passive_window(self) -> i64 {
         match self {
-            Self::Group(_) => GROUP_PASSIVE_WINDOW,
-            Self::Private(_) => PRIVATE_PASSIVE_WINDOW,
+            Self::Group(_) => qbridge_qq::limits::GROUP_PASSIVE_WINDOW_SECS,
+            Self::Private(_) => qbridge_qq::limits::PRIVATE_PASSIVE_WINDOW_SECS,
         }
     }
 }

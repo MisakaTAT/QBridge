@@ -1281,7 +1281,9 @@ impl Client {
         let status = response.status();
         let header_trace_id = response_trace_id(&response);
         let bytes = read_limited(response).await?;
-        if status.as_u16() == 429 || status.is_server_error() {
+        if status.as_u16() == crate::error::http_status::TOO_MANY_REQUESTS
+            || status.is_server_error()
+        {
             return Err(Error::network(format!(
                 "token endpoint returned HTTP {}",
                 status.as_u16()
@@ -1307,12 +1309,14 @@ impl Client {
         if let Some(code) = business_code(&value).filter(|code| *code != 0) {
             let message = platform_message(&value);
             let trace_id = body_trace_id(&value).or(header_trace_id);
-            return Err(Error::auth(format_auth_detail(
-                status.as_u16(),
-                Some(code),
-                &message,
-                trace_id.as_deref(),
-            )));
+            let detail =
+                format_auth_detail(status.as_u16(), Some(code), &message, trace_id.as_deref());
+            if code == crate::error::codes::TOKEN_RATE_LIMITED {
+                return Err(Error::network(format!(
+                    "token endpoint rate limited ({detail})"
+                )));
+            }
+            return Err(Error::auth(detail));
         }
         if !status.is_success() {
             let message = platform_message(&value);
@@ -1666,9 +1670,16 @@ fn format_auth_detail(
         (None, Some(trace)) => detail.push_str(&format!(" (trace_id {trace})")),
         (None, None) => {}
     }
-    if !message.is_empty() {
+    let resolved = if !message.is_empty() {
+        message
+    } else {
+        code.and_then(crate::error::codes::reason)
+            .or_else(|| crate::error::http_status::reason(http_status))
+            .unwrap_or("")
+    };
+    if !resolved.is_empty() {
         detail.push_str(": ");
-        detail.push_str(message);
+        detail.push_str(resolved);
     }
     detail
 }
@@ -1703,11 +1714,7 @@ fn platform_message(value: &Value) -> String {
 }
 
 fn token_invalid(code: i64) -> bool {
-    // 官方文档 token/appid 校验错误码（11241-11243, 11251, 100007, 100016）及历史兼容码。
-    matches!(
-        code,
-        40014 | 42001 | 11241 | 11242 | 11243 | 11244 | 11245 | 11251 | 100007 | 100016
-    )
+    Error::is_token_invalid_code(code)
 }
 
 impl From<InvalidHeaderValue> for Error {

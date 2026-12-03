@@ -1,7 +1,7 @@
-//! QQ 官方机器人 API v2 平台限制与业务错误码常量。
+//! QQ 官方机器人 API v2 平台限制常量。
 //!
-//! 仅存放 QQ 官方文档定义的硬性约束与错误码，作为全工作区的唯一真源；
-//! QBridge 自身的运行参数（如 HTTP/WS 体积上限、缓存 TTL、队列容量）保留在 `qbridge::config`。
+//! 仅存放 QQ 官方文档定义的硬性数值限制；
+//! QQ 业务错误码在 `crate::error`，QBridge 自身的运行参数保留在 `qbridge::config`。
 
 /// 群聊被动回复有效期（秒，官方文档：60 分钟）。
 pub const GROUP_PASSIVE_WINDOW_SECS: i64 = 3600;
@@ -21,22 +21,3 @@ pub const DIRECT_MEDIA_MAX_BYTES: usize = 5 * 1024 * 1024;
 pub const CHUNKED_MEDIA_MAX_BYTES: usize = 200 * 1024 * 1024;
 /// 分片上传 `upload_prepare` 要求的前 10M 头部哈希长度（字节）。
 pub const MD5_10M_BYTES: usize = 10_002_432;
-
-/// QQ API v2 常见业务错误码分类。
-pub mod codes {
-    /// 应用无接口访问权限。
-    pub const PERMISSION_DENIED: &[i64] = &[11253, 11254];
-
-    /// 分片上传可退避重试的平台临时错误码。
-    pub const CHUNK_UPLOAD_RETRYABLE: &[i64] = &[40093001, 850027];
-
-    /// 被动回复失效、过期、次数超限或 `msg_id + msg_seq` 去重错误码。
-    pub const PASSIVE_REPLY_REJECTED: &[i64] = &[
-        40034005, // 被动回复次数超限 / msg_id 失效
-        40034128, // msg_id 已过期
-        304103,   // 被动回复失效
-        304026,   // 被动回复失效
-        304027,   // 被动回复失效
-        40054005, // msg_id + msg_seq 去重
-    ];
-}

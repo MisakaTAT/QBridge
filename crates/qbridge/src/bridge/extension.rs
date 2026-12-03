@@ -338,17 +338,7 @@ async fn group_list(bridge: &Bridge) -> Result<Value, ActionError> {
                 .map_err(|_| ActionError::NotFound(NotFoundKind::UnknownTarget))?;
             let info = match bridge.qq.group_info(&group).await {
                 Ok(info) => info,
-                Err(error)
-                    if matches!(
-                        error,
-                        qbridge_qq::Error::Api {
-                            http_status: 404,
-                            ..
-                        }
-                    ) && !error.is_permission_denied() =>
-                {
-                    return Ok(None);
-                }
+                Err(error) if error.is_group_unavailable() => return Ok(None),
                 Err(error) => return Err(ActionError::from(error)),
             };
             Ok(Some(serde_json::json!({

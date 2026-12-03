@@ -14,11 +14,8 @@ use qbridge_ob11::{
     action::SendMsg,
     event::{GroupSubType, MessageEvent, MessageScene, PrivateSubType, Sender},
 };
-use qbridge_qq::{GroupOpenId, Keyboard, Markdown, Peer, StreamRequest, UserOpenId};
+use qbridge_qq::{GroupOpenId, Keyboard, Markdown, Peer, StreamRequest, UserOpenId, limits};
 use serde_json::{Map, Value, json};
-
-const MAX_DIRECT_BYTES: usize = qbridge_qq::limits::DIRECT_MEDIA_MAX_BYTES;
-const MAX_CHUNKED_BYTES: usize = qbridge_qq::limits::CHUNKED_MEDIA_MAX_BYTES;
 
 pub async fn send(bridge: &Bridge, request: SendMsg, now: i64) -> Result<Value, ActionError> {
     let message = prepare_actions(bridge, request.target, request.message, now).await?;
@@ -775,12 +772,12 @@ async fn upload(
                 "local media must be a regular nonempty file".into(),
             ));
         }
-        if metadata.len() > MAX_CHUNKED_BYTES as u64 {
+        if metadata.len() > limits::CHUNKED_MEDIA_MAX_BYTES as u64 {
             return Err(ActionError::BadParam(
                 "local media exceeds the 200 MiB QQ limit".into(),
             ));
         }
-        if metadata.len() > MAX_DIRECT_BYTES as u64 {
+        if metadata.len() > limits::DIRECT_MEDIA_MAX_BYTES as u64 {
             let uploaded = bridge
                 .qq
                 .upload_file_chunked(&peer, media.kind.file_type(), &media.file_name, path)
@@ -790,7 +787,7 @@ async fn upload(
         let bytes = tokio::fs::read(path)
             .await
             .map_err(|_| ActionError::BadParam("cannot read local media file".into()))?;
-        if bytes.is_empty() || bytes.len() > MAX_DIRECT_BYTES {
+        if bytes.is_empty() || bytes.len() > limits::DIRECT_MEDIA_MAX_BYTES {
             return Err(ActionError::BadParam(
                 "local media must be 1 byte to 5 MiB for direct upload".into(),
             ));
