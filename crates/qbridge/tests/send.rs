@@ -91,18 +91,52 @@ async fn active_sends_omit_the_passive_context() {
 }
 
 #[tokio::test]
-async fn uploads_remote_image_bytes_before_sending() {
-    use base64::{Engine, engine::general_purpose::STANDARD};
+async fn sends_a_single_remote_image_as_rich_media_without_content() {
+    let service = service().await;
+    let store = memory_store();
+    let user = store.identity(IdentityKind::User, "USER").await.unwrap();
+    let bridge = service.bridge(store);
+    service.fake.respond(200, json!({"file_info": "FILE"}));
+    service.fake.respond(200, json!({"id": "OUT"}));
 
+    run(
+        &bridge,
+        "send_private_msg",
+        json!({"user_id": user, "active": true, "message": [
+            {"type": "image", "data": {"file": service.image_url()}}
+        ]}),
+    )
+    .await
+    .unwrap();
+
+    let requests = service.fake.requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0].path, "/v2/users/USER/files");
+    assert_eq!(requests[0].body["file_type"], 1);
+    assert!(requests[0].body["file_data"].is_string());
+    assert!(requests[0].body.get("url").is_none());
+    assert_eq!(requests[1].path, "/v2/users/USER/messages");
+    assert_eq!(
+        requests[1].body,
+        json!({"msg_type": 7, "media": {"file_info": "FILE"}})
+    );
+}
+
+#[tokio::test]
+async fn sends_a_single_remote_image_between_text_segments() {
     let service = service().await;
     let store = memory_store();
     let group = store.identity(IdentityKind::Group, "GROUP").await.unwrap();
     let conversation = Conversation::Group(group);
     cached_inbound(&store, conversation, "IN", None, now() - 5).await;
-    service.fake.respond(200, json!({"file_info": "FILE"}));
+    service.fake.respond(200, json!({"upload_id":"U", "presigned_url":format!("{}/media", service.base), "expires_in":3600}));
+    service.fake.respond(200, json!({}));
+    service
+        .fake
+        .respond(200, json!({"url":"qqbot-media://image/v1/T"}));
     service.fake.respond(200, json!({"id": "OUT"}));
     let bridge = service.bridge(store.clone());
-    let image_url = service.image_url();
+    let image_url = format!("{}/large", service.image_url());
 
     let sent = run(
         &bridge,
@@ -111,7 +145,8 @@ async fn uploads_remote_image_bytes_before_sending() {
             "group_id": group,
             "message": [
                 {"type": "text", "data": {"text": "caption"}},
-                {"type": "image", "data": {"file": image_url}}
+                {"type": "image", "data": {"file": image_url}},
+                {"type": "text", "data": {"text": "after"}}
             ]
         }),
     )
@@ -119,17 +154,19 @@ async fn uploads_remote_image_bytes_before_sending() {
     .unwrap();
 
     let requests = service.fake.requests();
-    assert_eq!(requests.len(), 2);
-    assert_eq!(requests[0].path, "/v2/groups/GROUP/files");
-    assert_eq!(requests[0].body["file_type"], 1);
-    assert_eq!(requests[0].body["srv_send_msg"], false);
-    assert!(requests[0].body.get("url").is_none());
-    let expected = STANDARD.encode(include_bytes!("../examples/assets/test.png"));
-    assert!(requests[0].body["file_data"].as_str() == Some(&expected));
+    assert_eq!(requests.len(), 4);
+    assert_eq!(requests[0].path, "/v2/media-images/prepare");
     assert_eq!(requests[0].body["file_name"], "image.png");
-    assert_eq!(requests[1].body["msg_type"], 7);
-    assert_eq!(requests[1].body["content"], "caption");
-    assert_eq!(requests[1].body["media"]["file_info"], "FILE");
+    let size = qbridge_qq::limits::DIRECT_MEDIA_MAX_BYTES + 1;
+    assert_eq!(requests[0].body["file_size"], size);
+    assert_eq!(requests[1].method, "PUT");
+    assert_eq!(requests[1].headers["content-length"], size.to_string());
+    assert_eq!(requests[2].path, "/v2/media-images/complete");
+    assert_eq!(requests[3].path, "/v2/groups/GROUP/messages");
+    assert_eq!(
+        requests[3].body,
+        json!({"msg_type": 2, "markdown": {"content": "caption![图片 #64px #64px](qqbot-media://image/v1/T)after"}, "msg_id": "IN", "msg_seq": 1})
+    );
     let id = sent["message_id"].as_i64().unwrap() as i32;
     let cached = store.message(id, now()).await.unwrap().unwrap();
     assert_eq!(cached["message"][1]["data"]["file"], image_url);
@@ -278,13 +315,13 @@ async fn uploads_base64_and_local_file_media() {
         json!({
             "group_id": group,
             "active": true,
-            "message": {"type": "image", "data": {"file": "base64://QUJD"}}
+            "message": {"type": "file", "data": {"file": "base64://QUJD"}}
         }),
     )
     .await
     .unwrap();
 
-    let path = std::env::temp_dir().join(format!("qbridge-media-{}.png", std::process::id()));
+    let path = std::env::temp_dir().join(format!("qbridge-media-{}.bin", std::process::id()));
     std::fs::write(&path, b"local-bytes").unwrap();
     service.fake.respond(200, json!({"file_info": "FILE"}));
     service.fake.respond(200, json!({"id": "OUT2"}));
@@ -294,7 +331,7 @@ async fn uploads_base64_and_local_file_media() {
         json!({
             "group_id": group,
             "active": true,
-            "message": {"type": "image", "data": {"file": url::Url::from_file_path(&path).unwrap().to_string()}}
+            "message": {"type": "file", "data": {"file": url::Url::from_file_path(&path).unwrap().to_string()}}
         }),
     )
     .await
@@ -302,7 +339,7 @@ async fn uploads_base64_and_local_file_media() {
     let _ = std::fs::remove_file(&path);
     let requests = service.fake.requests();
     assert_eq!(requests[0].body["file_data"], "QUJD");
-    assert_eq!(requests[0].body["file_name"], "image.png");
+    assert_eq!(requests[0].body["file_name"], "file.bin");
     assert_eq!(requests[2].body["file_data"], "bG9jYWwtYnl0ZXM=");
     assert_eq!(
         requests[2].body["file_name"],
@@ -349,7 +386,7 @@ async fn uploads_record_and_video_file_types() {
 }
 
 #[tokio::test]
-async fn uploads_large_local_video_and_remote_image_in_chunks() {
+async fn uploads_large_local_video_in_chunks() {
     let service = service().await;
     let store = memory_store();
     let group = store.identity(IdentityKind::Group, "GROUP").await.unwrap();
@@ -357,56 +394,45 @@ async fn uploads_large_local_video_and_remote_image_in_chunks() {
     let path = std::env::temp_dir().join(format!("qbridge-chunk-{}.mp4", std::process::id()));
     let size = 5 * 1024 * 1024 + 1;
     std::fs::write(&path, vec![0u8; size]).unwrap();
-    let uri = url::Url::from_file_path(&path).unwrap().to_string();
-    for (kind, file_type, uri) in [
-        ("video", 2, uri),
-        ("image", 1, format!("{}/large", service.image_url())),
-    ] {
-        service.fake.respond(
-            200,
-            json!({
-                "upload_id": "UPLOAD",
-                "block_size": size.to_string(),
-                "parts": [{
-                    "index": 0,
-                    "presigned_url": format!("{}/part/0", service.base),
-                    "block_size": size.to_string()
-                }]
-            }),
-        );
-        service.fake.respond(200, json!({}));
-        service.fake.respond(200, json!({}));
-        service.fake.respond(200, json!({"file_info": "FILE"}));
-        service
-            .fake
-            .respond(200, json!({"id": format!("OUT-{kind}")}));
-        run(
-            &bridge,
-            "send_group_msg",
-            json!({
-                "group_id": group,
-                "active": true,
-                "message": {"type": kind, "data": {"file": uri}}
-            }),
-        )
-        .await
-        .unwrap();
-        let requests = service.fake.take_requests();
-        assert_eq!(requests[0].path, "/v2/groups/GROUP/upload_prepare");
-        assert_eq!(requests[0].body["file_type"], file_type);
-        assert_eq!(requests[0].body["file_size"], size.to_string());
-        assert_eq!(requests[1].method, "PUT");
-        assert_eq!(
-            requests[1].headers["content-length"].to_str().unwrap(),
-            size.to_string()
-        );
-        assert_eq!(requests[2].path, "/v2/groups/GROUP/upload_part_finish");
-        assert_eq!(requests[3].path, "/v2/groups/GROUP/files");
-        assert_eq!(requests[3].body["upload_id"], "UPLOAD");
-        assert_eq!(requests[4].path, "/v2/groups/GROUP/messages");
-        assert_eq!(requests[4].body["msg_type"], 7);
-        assert_eq!(requests[4].body["media"]["file_info"], "FILE");
-    }
+    service.fake.respond(
+        200,
+        json!({
+            "upload_id": "UPLOAD",
+            "block_size": size.to_string(),
+            "parts": [{
+                "index": 0,
+                "presigned_url": format!("{}/part/0", service.base),
+                "block_size": size.to_string()
+            }]
+        }),
+    );
+    service.fake.respond(200, json!({}));
+    service.fake.respond(200, json!({}));
+    service.fake.respond(200, json!({"file_info": "FILE"}));
+    service.fake.respond(200, json!({"id": "OUT"}));
+    run(
+        &bridge,
+        "send_group_msg",
+        json!({
+            "group_id": group,
+            "active": true,
+            "message": {"type": "video", "data": {"file": url::Url::from_file_path(&path).unwrap().to_string()}}
+        }),
+    )
+    .await
+    .unwrap();
+    let requests = service.fake.requests();
+    assert_eq!(requests[0].path, "/v2/groups/GROUP/upload_prepare");
+    assert_eq!(requests[0].body["file_type"], 2);
+    assert_eq!(requests[0].body["file_size"], size.to_string());
+    assert_eq!(requests[1].method, "PUT");
+    assert_eq!(requests[1].headers["content-length"], size.to_string());
+    assert_eq!(requests[2].path, "/v2/groups/GROUP/upload_part_finish");
+    assert_eq!(requests[3].path, "/v2/groups/GROUP/files");
+    assert_eq!(requests[3].body["upload_id"], "UPLOAD");
+    assert_eq!(requests[4].path, "/v2/groups/GROUP/messages");
+    assert_eq!(requests[4].body["msg_type"], 7);
+    assert_eq!(requests[4].body["media"]["file_info"], "FILE");
     let _ = std::fs::remove_file(&path);
 }
 

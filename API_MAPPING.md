@@ -90,7 +90,7 @@ OneBot v11 的 38 个标准动作名中，QBridge 没有实现的会返回 `UNSU
 | --- | --- | --- |
 | `text` | 支持 | 多个文本段拼接 |
 | `at` | 群聊支持 | 指定成员时，整条群文本自动转为 Markdown（`msg_type=2`），用 `<qqbot-at-user id="member_openid" />` 提及成员。`qq=all` 使用 `<qqbot-at-everyone />`，单独或仅配文本时发 `msg_type=0`，与成员提及同发时随正文发 `msg_type=2`。@全体要求机器人是群管理员，每群每个自然日限 1 次。单聊 `at` 返回 `UNSUPPORTED_SEGMENT`。 |
-| `image` | 支持多张 | 支持 HTTP(S) URL、`base64://`、`file://`。多图或群聊 `at` 配图使用 Markdown（`msg_type=2`）。单图或单图配普通文本使用富媒体（`msg_type=7`） |
+| `image` | 支持多张 | 支持 HTTP(S) URL、`base64://`、`file://`。纯单图使用富媒体（`msg_type=7`），图文混排和多图使用 Markdown（`msg_type=2`） |
 | `record` | 单个 | 同上；QQ 文件类型为语音 |
 | `video` | 单个 | 同上；QQ 文件类型为视频 |
 | `file` | 单个 | 同上；QQ 文件类型为文件（4），`name` 可覆盖文件名 |
@@ -112,7 +112,7 @@ OneBot v11 的 38 个标准动作名中，QBridge 没有实现的会返回 `UNSU
 
 组合规则：
 
-- 群聊和私聊都支持多张图片与文本混排，群聊还可搭配 `at`（指定成员或全体）。整条自定义 Markdown 按 OB11 段顺序渲染，支持 `reply`。公网 HTTP(S) 图片由 QBridge 下载到临时文件，用 `imagesize` 读取实际宽高，再上传为 `qqbot-media://` 素材。Markdown 素材每张上限 10 MB，普通 `image` 段的 Base64 输入上限为 5 MiB。
+- 群聊和私聊的图文混排和多图消息按 OB11 段顺序渲染为 Markdown，支持 `reply`。群聊图片与 `at`（指定成员或全体）混排也走 Markdown。公网 HTTP(S) 图片由 QBridge 下载到临时文件，用 `imagesize` 读取实际宽高。Markdown 图片上传为 `qqbot-media://` 素材，每张上限 10 MB。`image` 段的 Base64 输入上限为 5 MiB。
 - `record`、`video`、`file` 每条消息只能发送其中一个，可附普通文本。与 `at`、图片或其他媒体段混排返回 `UNSUPPORTED_MESSAGE_COMBINATION`。
 - `[qq].group_member_mentions` 默认开启。关闭后，发送含指定成员 `at` 段的群消息会返回 `UNSUPPORTED_SEGMENT`，包括带 `at_sender=true` 的群快速回复。`qq=all` 仍可使用。开启时，自动生成的 Markdown 会转义 OB11 `text` 段中的标记，保留普通文本的显示语义。
 - 显式 `markdown` 正文中的 HTTP(S) 图片也会转为带实际宽高的 QQ 素材，普通超链接、代码和已有 `qqbot-media://` 引用按原文发送。图文卡片的封面 `pic_url` 使用 HTTPS 地址，Markdown/Ark 模板的参数由模板定义。
@@ -120,7 +120,7 @@ OneBot v11 的 38 个标准动作名中，QBridge 没有实现的会返回 `UNSU
 - 键盘必须与 Markdown 同时出现。
 - `reply` 与 `active=true` 不能同时使用。
 - 富媒体消息先上传（`srv_send_msg=false`），再预留被动回复上下文并发送。上传失败不占用被动序号。
-- 普通单图（含配文）的 URL 由 QBridge 下载并探测宽高，按富媒体（`msg_type=7`）上传。下载的图片和本地 `file://` 文件不超过 5 MiB 时走 Base64 直传，超过 5 MiB 自动使用 QQ 分片上传（流式哈希 → `upload_prepare` → PUT 分片 → `upload_part_finish` → 合并），上限 200 MiB。分片按 `upload_config.concurrency` 并发，网络错误、429、5xx 和 `40093001` 会退避重试。
+- 纯单图走富媒体（`msg_type=7`）。富媒体的本地图片、语音、视频、文件和纯单图从 URL 下载得到的临时文件，不超过 5 MiB 时走 Base64 直传，超过 5 MiB 自动使用 QQ 分片上传（流式哈希 → `upload_prepare` → PUT 分片 → `upload_part_finish` → 合并），上限 200 MiB。分片按 `upload_config.concurrency` 并发，网络错误、429、5xx 和 `40093001` 会退避重试。
 - 媒体选项 `cache`、`proxy`、`timeout` 被忽略；`type=flash`、`magic=true` 等改变展示语义的选项返回 `UNSUPPORTED_SEGMENT_OPTION`。
 
 ## 4. 被动回复与引用

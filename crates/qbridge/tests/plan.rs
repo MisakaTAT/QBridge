@@ -70,22 +70,27 @@ fn rejects_private_mentions_and_maps_group_at_all() {
 }
 
 #[test]
-fn allows_one_media_segment_with_text() {
+fn plans_a_single_image_between_text_segments_in_order() {
     let message = Message(vec![
         Segment::Text("look".into()),
         Segment::Image(media("https://example.com/a.png")),
+        Segment::Text("here".into()),
     ]);
     let plan = plan_message(message, json!({})).unwrap();
-    let Body::Media { media, text } = plan.body else {
-        panic!("unexpected body: {:?}", plan.body)
-    };
-    assert_eq!(media.kind, MediaKind::Image);
-    assert_eq!(media.file_type_for_test(), 1);
     assert_eq!(
-        media.source,
-        MediaSource::Url("https://example.com/a.png".into())
+        plan.body,
+        Body::Text {
+            format: TextFormat::Markdown,
+            parts: vec![
+                TextPart::Text("look".into()),
+                TextPart::Image {
+                    source: MediaSource::Url("https://example.com/a.png".into()),
+                    file_name: "image.png".into(),
+                },
+                TextPart::Text("here".into()),
+            ],
+        }
     );
-    assert_eq!(text, vec![TextPart::Text("look".into())]);
 }
 
 #[test]
@@ -94,6 +99,7 @@ fn routes_segment_combinations_by_conversation() {
     let group = Target::Group(1);
     let private = Target::Private(1);
     let text = Segment::Text("caption".into());
+    let empty_text = Segment::Text(String::new());
     let at = Segment::At(AtTarget::User(7));
     let all = Segment::At(AtTarget::All);
     let image = Segment::Image(media("https://example.com/i"));
@@ -146,7 +152,9 @@ fn routes_segment_combinations_by_conversation() {
     }
     for target in [group, private] {
         cases.extend([
-            (target, vec![&image, &text], Ok(7)),
+            (target, vec![&image], Ok(7)),
+            (target, vec![&image, &empty_text], Ok(7)),
+            (target, vec![&image, &text], Ok(2)),
             (target, vec![&image, &image], Ok(2)),
             (target, vec![&image, &markdown], Err(MessageCombination)),
         ]);
@@ -220,9 +228,11 @@ fn parses_media_sources() {
     for (file, expected_name) in cases {
         let message = Message(vec![Segment::Image(media(&file))]);
         let plan = plan_message(message, json!({})).unwrap();
-        let Body::Media { media, .. } = plan.body else {
-            panic!("unexpected body")
+        let Body::Media { media, text } = plan.body else {
+            panic!("expected a single rich-media image for {file}");
         };
+        assert!(text.is_empty());
+        assert_eq!(media.kind, MediaKind::Image);
         assert_eq!(media.file_name, expected_name, "{file}");
     }
     for file in [
@@ -247,7 +257,7 @@ fn image_file_alias_uses_the_remote_url() {
     image.url = Some("https://example.com/download?id=123".into());
     let message = Message(vec![Segment::Image(image.clone())]);
     let Body::Media { media, .. } = plan_message(message, json!({})).unwrap().body else {
-        panic!("expected single image");
+        panic!("expected a single rich-media image");
     };
     assert_eq!(media.source, MediaSource::Url(image.url.clone().unwrap()));
 
@@ -404,16 +414,6 @@ fn forward_ignores_unknown_display_parameters() {
     let expected = plan_message(message.clone(), json!({})).unwrap();
     let extra = json!({"source": 5, "prompt": false, "news": {"missing": 1}, "summary": []});
     assert_eq!(plan_message(message, extra).unwrap(), expected);
-}
-
-trait MediaPlanTest {
-    fn file_type_for_test(&self) -> u8;
-}
-
-impl MediaPlanTest for plan::MediaPlan {
-    fn file_type_for_test(&self) -> u8 {
-        self.kind.file_type()
-    }
 }
 
 #[test]

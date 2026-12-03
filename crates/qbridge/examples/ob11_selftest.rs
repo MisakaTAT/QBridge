@@ -560,6 +560,31 @@ async fn run_scenario(
         Err(error) => report.fail("4d 头像图片", &error),
     }
 
+    send(
+        api,
+        conversation,
+        report,
+        "4e 纯单图（富媒体）",
+        json!([{"type": "image", "data": {"file": image_url}}]),
+        take_passive(&mut passive_left),
+        args,
+    )
+    .await;
+
+    send(
+        api,
+        conversation,
+        report,
+        "4f 单图文（文字在上）",
+        json!([
+            {"type": "text", "data": {"text": "4f/10 单图文：这行文字应显示在图片上方\n\n"}},
+            {"type": "image", "data": {"file": image_url}}
+        ]),
+        take_passive(&mut passive_left),
+        args,
+    )
+    .await;
+
     // 5. Markdown + 自定义键盘。
     let keyboard = json!({
         "content": {"rows": [{"buttons": [{

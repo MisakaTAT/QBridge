@@ -134,18 +134,7 @@ pub fn plan(
     let mut active_segment = false;
     let mut text = Vec::new();
     let mut media: Option<MediaPlan> = None;
-    let images = message
-        .0
-        .iter()
-        .filter(|segment| matches!(segment, Segment::Image(_)));
-    let inline_images = match images.take(2).count() {
-        0 => false,
-        1 => message
-            .0
-            .iter()
-            .any(|segment| matches!(segment, Segment::At(_))),
-        _ => true,
-    };
+    let mut has_images = false;
     let mut markdown: Option<Markdown> = None;
     let mut keyboard: Option<Keyboard> = None;
     let mut reply: Option<i32> = None;
@@ -177,14 +166,11 @@ pub fn plan(
             }
             Segment::Image(value) => {
                 let image = direct_media(MediaKind::Image, value)?;
-                if inline_images {
-                    text.push(TextPart::Image {
-                        source: image.source,
-                        file_name: image.file_name,
-                    });
-                } else {
-                    set_media(&mut media, image)?;
-                }
+                has_images = true;
+                text.push(TextPart::Image {
+                    source: image.source,
+                    file_name: image.file_name,
+                });
             }
             Segment::Video(value) => {
                 set_media(&mut media, direct_media(MediaKind::Video, value)?)?;
@@ -363,7 +349,7 @@ pub fn plan(
         || (keyboard.is_some() && markdown.is_none())
         || (matches!(target, Target::Group(_)) && private_only)
         || (reply.is_some() && (active || wakeup || stream.is_some()))
-        || (stream.is_some() && inline_images)
+        || (stream.is_some() && has_images)
     {
         return Err(ActionError::Unsupported(
             UnsupportedKind::MessageCombination,
@@ -388,7 +374,7 @@ pub fn plan(
     } else if let Some(markdown) = markdown {
         Body::Markdown { markdown, keyboard }
     } else if let Some(media) = media {
-        if inline_images
+        if has_images
             || text
                 .iter()
                 .any(|part| matches!(part, TextPart::At(_) | TextPart::AtAll))
@@ -398,13 +384,25 @@ pub fn plan(
             ));
         }
         Body::Media { media, text }
+    } else if has_images
+        && text.len() == 1
+        && let Some(TextPart::Image { source, file_name }) = text.pop()
+    {
+        Body::Media {
+            media: MediaPlan {
+                kind: MediaKind::Image,
+                source,
+                file_name,
+            },
+            text,
+        }
     } else {
         if text.is_empty() {
             return Err(ActionError::BadParam(
                 "message must contain text, media, markdown or a forward node".into(),
             ));
         }
-        let format = if inline_images || text.iter().any(|part| matches!(part, TextPart::At(_))) {
+        let format = if has_images || text.iter().any(|part| matches!(part, TextPart::At(_))) {
             TextFormat::Markdown
         } else {
             TextFormat::Plain
