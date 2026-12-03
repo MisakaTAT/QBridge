@@ -48,6 +48,16 @@ shards = "auto"
 bind = "127.0.0.1:8080"                    # Webhook 监听地址；容器部署需改为 0.0.0.0:8080
 path = "/qq/webhook"                       # Webhook 回调路径，必须以 / 开头且不超过 128 字节
 
+# ---- 图片下载代理（可选，默认直连。启用时取消段名和其中一行 proxy 的注释）----
+# [image_download]
+# proxy = "http://127.0.0.1:7890"
+# proxy = "https://proxy.example.com:8443"
+# proxy = "socks5://127.0.0.1:1080"
+# proxy = "socks5h://127.0.0.1:1080"        # 由代理解析域名
+# proxy = "http://proxy-user:proxy-password@127.0.0.1:7890" # HTTP 代理认证
+# proxy = "socks5h://proxy-user:proxy-password@127.0.0.1:1080" # SOCKS5 代理认证
+# proxy = { env = "QBRIDGE_IMAGE_DOWNLOAD_PROXY" } # 从环境变量读取代理 URL
+
 # ---- 本地 ID ----
 # hash: 由 OpenID 确定性生成，删库重建后保持不变；sequence: 按首次出现顺序自增
 # 修改 mode / salt / bits 后，请删除 [storage].path 指向的数据库并重建。

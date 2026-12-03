@@ -377,6 +377,17 @@ HTTP API 的动作参数支持 JSON、query 和表单；HTTP POST 上报事件�
 - **Web 身份映射**。打开映射页后，可按 OpenID 或数字 ID 搜索已知身份，每页显示 50 条。
 - **大文件**：本地媒体流式读取，按 QQ `upload_prepare`/分片流程上传。
 - **URL 图片**。OneBot 调用方可直接传公网 HTTP(S) URL。QBridge 将图片下载到本地临时文件，用 `imagesize` 读取宽高后上传给 QQ，随后删除临时文件。单图使用富媒体，图文混排生成的 Markdown、手写 Markdown 图片和合并转发使用带实际宽高的 QQ 素材。下载、尺寸解析或上传失败时，动作返回错误。
+- **图片下载代理**。在 `[image_download]` 下填写一个 `proxy`，或在 Web 管理页的「面板与高级 → 图片下载代理」中设置。此配置仅用于下载 URL 图片，默认直连。代理 URL 可以包含账号密码，也可通过 `proxy = { env = "QBRIDGE_IMAGE_DOWNLOAD_PROXY" }` 读取。代理模式下需由代理限制对内网地址的访问。
+
+  | 代理类型 | `proxy` 地址示例 |
+  | --- | --- |
+  | HTTP | `http://127.0.0.1:7890` |
+  | HTTPS | `https://proxy.example.com:8443` |
+  | SOCKS5 | `socks5://127.0.0.1:1080` |
+  | SOCKS5H（由代理解析域名） | `socks5h://127.0.0.1:1080` |
+
+  代理需要认证时，将 `用户名:密码@` 写在主机地址前。例如 `http://proxy-user:proxy-password@127.0.0.1:7890` 或 `socks5h://proxy-user:proxy-password@127.0.0.1:1080`。用户名或密码中的 URL 保留字符需要百分号编码，例如密码 `p@ss` 写成 `p%40ss`。
+
 - **群聊提及**。`[CQ:at,qq=成员ID]` 使用 `<qqbot-at-user id="member_openid" />`，整条消息用 Markdown 发送。`[CQ:at,qq=all]` 使用 `<qqbot-at-everyone />`，单独发送或仅搭配文本时使用文本消息。两种提及都可以与文本、一张或多张图片混排。QBridge 按段顺序发送一条 Markdown 消息，并支持 `reply` 引用。
 - **多图消息**。群聊和私聊都支持直接发送多个 `image` 段，可在图片之间插入文本。即使没有 `at`，两张及以上图片也会合成一条 Markdown 消息。
 - **群成员提及开关**。`[qq].group_member_mentions` 默认为 `true`。设为 `false` 后，包含指定成员 `at` 段的群发送请求返回 `UNSUPPORTED_SEGMENT`。`@全体` 仍可使用。也可在 Web 管理页的「QQ 官方 → 群成员提及」中修改。

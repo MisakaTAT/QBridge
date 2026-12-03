@@ -208,7 +208,7 @@ impl Bridge {
 
     /// 使用指定的网络地址解析图片服务域名。
     pub fn with_image_host(mut self, host: &str, address: std::net::SocketAddr) -> Self {
-        let client = remote_image::client_builder()
+        let client = remote_image::client_builder(None)
             .resolve(host, address)
             .build()
             .map_err(qbridge_qq::diagnostics::http)
@@ -217,10 +217,21 @@ impl Bridge {
         self
     }
 
+    pub(crate) fn with_image_proxy(mut self, proxy: Option<reqwest::Proxy>) -> Self {
+        if let Some(proxy) = proxy {
+            self.image_client = remote_image::client_builder(Some(proxy))
+                .build()
+                .map_err(qbridge_qq::diagnostics::http)
+                .map_err(ActionError::BadParam)
+                .into();
+        }
+        self
+    }
+
     fn image_http(&self) -> Result<reqwest::Client, ActionError> {
         self.image_client
             .get_or_init(|| {
-                remote_image::client_builder()
+                remote_image::client_builder(None)
                     .build()
                     .map_err(qbridge_qq::diagnostics::http)
                     .map_err(ActionError::BadParam)

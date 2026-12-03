@@ -129,7 +129,6 @@ fn html_uses_offline_tailwind_and_supported_intents() {
     assert!(html.contains("/assets/tailwindcss.min.js"));
     assert!(!html.contains("cdn.tailwindcss.com"));
     assert!(!html.contains("cdn.jsdelivr.net"));
-
     let expected = json!(
         Config::starter_template("127.0.0.1:5780".parse().unwrap())
             .qq
@@ -142,6 +141,26 @@ fn html_uses_offline_tailwind_and_supported_intents() {
             .map(|part| part.split_once('"').unwrap().0)
             .collect();
         assert_eq!(json!(found), expected, "mismatch for {attr}");
+    }
+}
+
+#[test]
+fn places_image_download_proxy_in_system_settings() {
+    let html = include_str!("../src/web/index.html");
+    let proxy_control = r#"data-secret="image-download-proxy""#;
+    let (_, system) = html.split_once(r#"<section data-page="system""#).unwrap();
+    let (system, _) = system.split_once("</section>").unwrap();
+    assert!(system.contains(proxy_control));
+    assert_eq!(html.matches(proxy_control).count(), 1);
+    for example in [
+        "http://127.0.0.1:7890",
+        "https://proxy.example.com:8443",
+        "socks5://127.0.0.1:1080",
+        "socks5h://127.0.0.1:1080",
+        "http://proxy-user:proxy-password@127.0.0.1:7890",
+        "socks5h://proxy-user:proxy-password@127.0.0.1:1080",
+    ] {
+        assert!(system.contains(example), "missing proxy example: {example}");
     }
 }
 
@@ -336,6 +355,11 @@ async fn config_never_leaks_secrets_and_preserves_http_post_secrets_on_removal()
     let mut cfg = initial["config"].clone();
     assert_eq!(cfg["qq"]["group_member_mentions"], true);
     cfg["qq"]["group_member_mentions"] = json!(false);
+    assert_eq!(cfg["image_download_proxy"], json!({"mode": "unset"}));
+    cfg["image_download_proxy"] = json!({
+        "mode": "literal",
+        "value": "socks5h://user:proxy-secret@127.0.0.1:1080",
+    });
     assert_eq!(cfg["http_enabled"], false);
     assert_eq!(cfg["forward_ws_enabled"], false);
     assert!(cfg["reverse_ws"].as_array().unwrap().is_empty());
@@ -387,12 +411,20 @@ async fn config_never_leaks_secrets_and_preserves_http_post_secrets_on_removal()
         "post-secret-1",
         "post-secret-2",
         "panel-secret",
+        "proxy-secret",
     ] {
         assert!(!text.contains(secret), "plaintext secret leaked: {secret}");
     }
 
     // Delete first http_post item and save; second item must keep post-secret-2 via source_index.
     let mut updated = serde_json::from_str::<Value>(&text).unwrap()["config"].clone();
+    assert_eq!(
+        updated
+            .as_object_mut()
+            .unwrap()
+            .remove("image_download_proxy"),
+        Some(json!({"mode": "literal", "value": "", "configured": true}))
+    );
     assert_eq!(
         updated["qq"]
             .as_object_mut()
@@ -418,6 +450,7 @@ async fn config_never_leaks_secrets_and_preserves_http_post_secrets_on_removal()
     let on_disk = Config::load(&config_path).unwrap().resolve().unwrap();
     assert!(!on_disk.qq.group_member_mentions);
     assert_eq!(on_disk.qq.secret, "qq-secret-val");
+    assert!(on_disk.image_download_proxy.is_some());
     assert_eq!(on_disk.access_token.as_deref(), Some("ob11-secret-val"));
     assert_eq!(on_disk.http_post.len(), 1);
     assert_eq!(on_disk.http_post[0].url.as_str(), "http://127.0.0.1:9002/b");

@@ -81,10 +81,9 @@ impl dns::Resolve for PublicDns {
     }
 }
 
-pub(super) fn client_builder() -> reqwest::ClientBuilder {
-    Client::builder()
+pub(super) fn client_builder(proxy: Option<reqwest::Proxy>) -> reqwest::ClientBuilder {
+    let builder = Client::builder()
         .no_proxy()
-        .dns_resolver(Arc::new(PublicDns))
         .timeout(Duration::from_secs(60))
         .redirect(redirect::Policy::custom(|attempt| {
             if !public_url(attempt.url()) {
@@ -94,7 +93,11 @@ pub(super) fn client_builder() -> reqwest::ClientBuilder {
             } else {
                 attempt.follow()
             }
-        }))
+        }));
+    match proxy {
+        Some(proxy) => builder.proxy(proxy),
+        None => builder.dns_resolver(Arc::new(PublicDns)),
+    }
 }
 
 fn http_error(error: reqwest::Error) -> ActionError {

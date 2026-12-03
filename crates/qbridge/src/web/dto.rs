@@ -2,9 +2,9 @@
 
 use crate::config::{
     CacheConfig, Config, EnvRef, ForwardWsConfig, HttpConfig, HttpPostConfig,
-    IdentityCommandsConfig, IdentityConfig, IdentityMode, IntentName, Limits, MessageFormatConfig,
-    QqConfig, QqSource, ReverseRole, ReverseWsConfig, Secret, ShardMode, ShardSetting,
-    StorageConfig, WebConfig, WebhookConfig,
+    IdentityCommandsConfig, IdentityConfig, IdentityMode, ImageDownloadConfig, IntentName, Limits,
+    MessageFormatConfig, QqConfig, QqSource, ReverseRole, ReverseWsConfig, Secret, ShardMode,
+    ShardSetting, StorageConfig, WebConfig, WebhookConfig,
 };
 use serde::{Deserialize, Serialize};
 use std::{net::SocketAddr, path::PathBuf};
@@ -86,6 +86,7 @@ pub struct ConfigDto {
     pub reverse_ws: Vec<ReverseWsDto>,
     pub http_post: Vec<HttpPostDto>,
     pub qq: QqDto,
+    pub image_download_proxy: Option<SecretField>,
     pub storage_path: String,
     pub identity: IdentityDto,
     pub limits: Limits,
@@ -206,6 +207,12 @@ impl ConfigDto {
                 webhook_bind,
                 webhook_path,
             },
+            image_download_proxy: Some(SecretField::from_secret(
+                config
+                    .image_download
+                    .as_ref()
+                    .and_then(|settings| settings.proxy.as_ref()),
+            )),
             storage_path: config.storage.path.to_string_lossy().into_owned(),
             identity: IdentityDto {
                 mode: config.identity.mode,
@@ -280,6 +287,13 @@ impl ConfigDto {
             .secret
             .into_secret(existing.map(|cfg| &cfg.qq.secret), "qq.secret")?
             .ok_or_else(|| "qq.secret is required".to_owned())?;
+        let existing_proxy = existing
+            .and_then(|cfg| cfg.image_download.as_ref())
+            .and_then(|settings| settings.proxy.as_ref());
+        let image_download_proxy = match self.image_download_proxy {
+            Some(field) => field.into_secret(existing_proxy, "image_download.proxy")?,
+            None => existing_proxy.cloned(),
+        };
         let shards = match self.qq.shard_mode.as_str() {
             "auto" => ShardSetting::Mode(ShardMode::Auto),
             "count" => ShardSetting::Count(self.qq.shard_count),
@@ -336,6 +350,8 @@ impl ConfigDto {
                 secret: qq_secret,
                 webhook,
             },
+            image_download: image_download_proxy
+                .map(|proxy| ImageDownloadConfig { proxy: Some(proxy) }),
             storage: StorageConfig {
                 path: PathBuf::from(self.storage_path.trim()),
             },

@@ -58,6 +58,8 @@ pub struct Config {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub http_post: Vec<HttpPostConfig>,
     pub qq: QqConfig,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_download: Option<ImageDownloadConfig>,
     #[serde(default)]
     pub storage: StorageConfig,
     #[serde(default)]
@@ -68,6 +70,37 @@ pub struct Config {
     pub cache: CacheConfig,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub web: Option<WebConfig>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImageDownloadConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy: Option<Secret>,
+}
+
+impl ImageDownloadConfig {
+    fn resolve_proxy(&self) -> Result<Option<reqwest::Proxy>, Error> {
+        let Some(proxy) = &self.proxy else {
+            return Ok(None);
+        };
+        let value = proxy.resolve("image_download.proxy")?;
+        let url = Url::parse(value.trim())
+            .map_err(|error| Error::Invalid(format!("image_download.proxy is invalid: {error}")))?;
+        if !matches!(url.scheme(), "http" | "https" | "socks5" | "socks5h")
+            || url.host_str().is_none()
+        {
+            return Err(Error::Invalid(
+                "image_download.proxy must be an HTTP, HTTPS, SOCKS5 or SOCKS5H URL".into(),
+            ));
+        }
+        reqwest::Proxy::all(url).map(Some).map_err(|error| {
+            Error::Invalid(format!(
+                "image_download.proxy is invalid: {}",
+                qbridge_qq::diagnostics::http(error)
+            ))
+        })
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -481,6 +514,7 @@ impl Secret {
 
 pub struct ResolvedConfig {
     pub qq: ResolvedQq,
+    pub image_download_proxy: Option<reqwest::Proxy>,
     pub storage_path: PathBuf,
     pub identity: crate::store::IdentityOptions,
     pub mapping_file: PathBuf,
@@ -638,6 +672,7 @@ impl Config {
                     path: "/qq/webhook".into(),
                 }),
             },
+            image_download: None,
             storage: StorageConfig::default(),
             identity: IdentityConfig::default(),
             limits: Limits::default(),
@@ -855,6 +890,10 @@ impl Config {
                 intents,
                 shards,
                 webhook: self.qq.webhook.clone(),
+            },
+            image_download_proxy: match &self.image_download {
+                Some(image_download) => image_download.resolve_proxy()?,
+                None => None,
             },
             storage_path: self.storage.path.clone(),
             identity: crate::store::IdentityOptions {

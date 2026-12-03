@@ -40,6 +40,34 @@ rate_limit_ms = 500
 "#;
 
 #[test]
+fn accepts_only_supported_image_download_proxy_schemes() {
+    for scheme in ["http", "https", "socks5", "socks5h"] {
+        let config = Config::parse(&format!(
+            "{SAMPLE}\n[image_download]\nproxy = \"{scheme}://127.0.0.1:7890\""
+        ))
+        .unwrap();
+        config.resolve().unwrap();
+    }
+
+    let authenticated = Config::parse(&format!(
+        "{SAMPLE}\n[image_download]\nproxy = \"socks5h://proxy-user:proxy%40password@127.0.0.1:1080\""
+    ))
+    .unwrap();
+    authenticated.resolve().unwrap();
+
+    let config = Config::parse(&format!(
+        "{SAMPLE}\n[image_download]\nproxy = \"ftp://user:proxy-password@127.0.0.1:21\""
+    ))
+    .unwrap();
+    let Err(error) = config.resolve() else {
+        panic!("unsupported proxy scheme was accepted");
+    };
+    let error = error.to_string();
+    assert!(error.contains("image_download.proxy"));
+    assert!(!error.contains("proxy-password"));
+}
+
+#[test]
 fn parses_and_resolves_the_transport_sections() {
     let config = Config::parse(SAMPLE).unwrap();
     let resolved = config.resolve().unwrap();
