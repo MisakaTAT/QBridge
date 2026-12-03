@@ -91,7 +91,9 @@ async fn active_sends_omit_the_passive_context() {
 }
 
 #[tokio::test]
-async fn uploads_media_before_sending() {
+async fn uploads_remote_image_bytes_before_sending() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+
     let service = service().await;
     let store = memory_store();
     let group = store.identity(IdentityKind::Group, "GROUP").await.unwrap();
@@ -99,16 +101,17 @@ async fn uploads_media_before_sending() {
     cached_inbound(&store, conversation, "IN", None, now() - 5).await;
     service.fake.respond(200, json!({"file_info": "FILE"}));
     service.fake.respond(200, json!({"id": "OUT"}));
-    let bridge = service.bridge(store);
+    let bridge = service.bridge(store.clone());
+    let image_url = service.image_url();
 
-    run(
+    let sent = run(
         &bridge,
         "send_group_msg",
         json!({
             "group_id": group,
             "message": [
                 {"type": "text", "data": {"text": "caption"}},
-                {"type": "image", "data": {"file": "https://example.com/a.png"}}
+                {"type": "image", "data": {"file": image_url}}
             ]
         }),
     )
@@ -120,10 +123,16 @@ async fn uploads_media_before_sending() {
     assert_eq!(requests[0].path, "/v2/groups/GROUP/files");
     assert_eq!(requests[0].body["file_type"], 1);
     assert_eq!(requests[0].body["srv_send_msg"], false);
-    assert_eq!(requests[0].body["url"], "https://example.com/a.png");
+    assert!(requests[0].body.get("url").is_none());
+    let expected = STANDARD.encode(include_bytes!("../examples/assets/test.png"));
+    assert!(requests[0].body["file_data"].as_str() == Some(&expected));
+    assert_eq!(requests[0].body["file_name"], "image.png");
     assert_eq!(requests[1].body["msg_type"], 7);
     assert_eq!(requests[1].body["content"], "caption");
     assert_eq!(requests[1].body["media"]["file_info"], "FILE");
+    let id = sent["message_id"].as_i64().unwrap() as i32;
+    let cached = store.message(id, now()).await.unwrap().unwrap();
+    assert_eq!(cached["message"][1]["data"]["file"], image_url);
 }
 
 #[tokio::test]
@@ -340,7 +349,7 @@ async fn uploads_record_and_video_file_types() {
 }
 
 #[tokio::test]
-async fn uploads_large_local_video_in_chunks() {
+async fn uploads_large_local_video_and_remote_image_in_chunks() {
     let service = service().await;
     let store = memory_store();
     let group = store.identity(IdentityKind::Group, "GROUP").await.unwrap();
@@ -349,44 +358,55 @@ async fn uploads_large_local_video_in_chunks() {
     let size = 5 * 1024 * 1024 + 1;
     std::fs::write(&path, vec![0u8; size]).unwrap();
     let uri = url::Url::from_file_path(&path).unwrap().to_string();
-    service.fake.respond(
-        200,
-        json!({
-            "upload_id": "UPLOAD",
-            "block_size": size.to_string(),
-            "parts": [{
-                "index": 0,
-                "presigned_url": format!("{}/part/0", service.base),
-                "block_size": size.to_string()
-            }]
-        }),
-    );
-    service.fake.respond(200, json!({}));
-    service.fake.respond(200, json!({}));
-    service.fake.respond(200, json!({"file_info": "FILE"}));
-    service.fake.respond(200, json!({"id": "OUT"}));
-    run(
-        &bridge,
-        "send_group_msg",
-        json!({
-            "group_id": group,
-            "active": true,
-            "message": {"type": "video", "data": {"file": uri}}
-        }),
-    )
-    .await
-    .unwrap();
-    let requests = service.fake.requests();
-    assert_eq!(requests[0].path, "/v2/groups/GROUP/upload_prepare");
-    assert_eq!(requests[0].body["file_type"], 2);
-    assert_eq!(requests[0].body["file_size"], size.to_string());
-    assert_eq!(requests[1].method, "PUT");
-    assert_eq!(requests[2].path, "/v2/groups/GROUP/upload_part_finish");
-    assert_eq!(requests[3].path, "/v2/groups/GROUP/files");
-    assert_eq!(requests[3].body["upload_id"], "UPLOAD");
-    assert_eq!(requests[4].path, "/v2/groups/GROUP/messages");
-    assert_eq!(requests[4].body["msg_type"], 7);
-    assert_eq!(requests[4].body["media"]["file_info"], "FILE");
+    for (kind, file_type, uri) in [
+        ("video", 2, uri),
+        ("image", 1, format!("{}/large", service.image_url())),
+    ] {
+        service.fake.respond(
+            200,
+            json!({
+                "upload_id": "UPLOAD",
+                "block_size": size.to_string(),
+                "parts": [{
+                    "index": 0,
+                    "presigned_url": format!("{}/part/0", service.base),
+                    "block_size": size.to_string()
+                }]
+            }),
+        );
+        service.fake.respond(200, json!({}));
+        service.fake.respond(200, json!({}));
+        service.fake.respond(200, json!({"file_info": "FILE"}));
+        service
+            .fake
+            .respond(200, json!({"id": format!("OUT-{kind}")}));
+        run(
+            &bridge,
+            "send_group_msg",
+            json!({
+                "group_id": group,
+                "active": true,
+                "message": {"type": kind, "data": {"file": uri}}
+            }),
+        )
+        .await
+        .unwrap();
+        let requests = service.fake.take_requests();
+        assert_eq!(requests[0].path, "/v2/groups/GROUP/upload_prepare");
+        assert_eq!(requests[0].body["file_type"], file_type);
+        assert_eq!(requests[0].body["file_size"], size.to_string());
+        assert_eq!(requests[1].method, "PUT");
+        assert_eq!(
+            requests[1].headers["content-length"].to_str().unwrap(),
+            size.to_string()
+        );
+        assert_eq!(requests[2].path, "/v2/groups/GROUP/upload_part_finish");
+        assert_eq!(requests[3].path, "/v2/groups/GROUP/files");
+        assert_eq!(requests[3].body["upload_id"], "UPLOAD");
+        assert_eq!(requests[4].path, "/v2/groups/GROUP/messages");
+        assert_eq!(requests[4].body["msg_type"], 7);
+        assert_eq!(requests[4].body["media"]["file_info"], "FILE");
+    }
     let _ = std::fs::remove_file(&path);
 }
 

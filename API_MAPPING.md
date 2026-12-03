@@ -52,7 +52,7 @@
 | `join_approval_strategy_delete` | 支持扩展 | 删除策略 |
 | `get_custom_menu` / `set_custom_menu` | 支持扩展 | C2C 自定义菜单读取/覆盖设置 |
 | `get_panel_list` / `create_panel` / `get_panel` / `set_panel` / `delete_panel` / `set_panel_target` | 支持扩展 | 指令面板管理；`get_panel_list` 必须传 `scope=c2c/group/channel/dm` |
-| `get_media_image_list` / `upload_media_image` / `delete_media_image` | 支持扩展 | Markdown 图片素材分页查询、上传（`base64://` / `file://`）与删除释放配额 |
+| `get_media_image_list` / `upload_media_image` / `delete_media_image` | 支持扩展 | Markdown 图片素材分页查询、上传（HTTP(S) URL、`base64://` 或 `file://`）与删除释放配额 |
 | `get_stranger_info` | 支持 | 优先读取未过期 `profile_cache`（`no_cache=true` 跳过缓存），未命中时调用 `GET /v2/users/{user_openid}/info` |
 | `get_login_info` | 支持 | 返回配置的 `self_id` 与机器人昵称（Gateway 来自 `READY`，Webhook 等场景首次调用按需拉取 `GET /users/@me`） |
 | `get_status` | 支持 | `online`/`good` 来自 QQ 事件源连接状态；`identity` 返回缓存/批量/profile/绑定等计数 |
@@ -112,14 +112,15 @@ OneBot v11 的 38 个标准动作名中，QBridge 没有实现的会返回 `UNSU
 
 组合规则：
 
-- 群聊和私聊都支持多张图片与文本混排，群聊还可搭配 `at`（指定成员或全体）。整条自定义 Markdown 按 OB11 段顺序渲染，支持 `reply`。公网图片 URL 直接写入正文，本地图片（每张最大 10 MB）和 Base64 图片（每张最大 5 MiB）先上传为 `qqbot-media://` 素材。
+- 群聊和私聊都支持多张图片与文本混排，群聊还可搭配 `at`（指定成员或全体）。整条自定义 Markdown 按 OB11 段顺序渲染，支持 `reply`。公网 HTTP(S) 图片由 QBridge 下载到临时文件，用 `imagesize` 读取实际宽高，再上传为 `qqbot-media://` 素材。Markdown 素材每张上限 10 MB，普通 `image` 段的 Base64 输入上限为 5 MiB。
 - `record`、`video`、`file` 每条消息只能发送其中一个，可附普通文本。与 `at`、图片或其他媒体段混排返回 `UNSUPPORTED_MESSAGE_COMBINATION`。
 - `[qq].group_member_mentions` 默认开启。关闭后，发送含指定成员 `at` 段的群消息会返回 `UNSUPPORTED_SEGMENT`，包括带 `at_sender=true` 的群快速回复。`qq=all` 仍可使用。开启时，自动生成的 Markdown 会转义 OB11 `text` 段中的标记，保留普通文本的显示语义。
+- 显式 `markdown` 正文中的 HTTP(S) 图片也会转为带实际宽高的 QQ 素材，普通超链接、代码和已有 `qqbot-media://` 引用按原文发送。图文卡片的封面 `pic_url` 使用 HTTPS 地址，Markdown/Ark 模板的参数由模板定义。
 - 显式 `markdown` 段的文字和图片应写进该段正文。与独立的 `text` 或媒体段混排会返回 `UNSUPPORTED_MESSAGE_COMBINATION`。
 - 键盘必须与 Markdown 同时出现。
 - `reply` 与 `active=true` 不能同时使用。
 - 富媒体消息先上传（`srv_send_msg=false`），再预留被动回复上下文并发送。上传失败不占用被动序号。
-- 富媒体消息中的本地 `file://` 文件不超过 5 MiB 时走 Base64 直传，超过 5 MiB 自动使用 QQ 分片上传（流式哈希 → `upload_prepare` → PUT 分片 → `upload_part_finish` → 合并），上限 200 MiB。分片按 `upload_config.concurrency` 并发，网络错误、429、5xx 和 `40093001` 会退避重试。
+- 普通单图（含配文）的 URL 由 QBridge 下载并探测宽高，按富媒体（`msg_type=7`）上传。下载的图片和本地 `file://` 文件不超过 5 MiB 时走 Base64 直传，超过 5 MiB 自动使用 QQ 分片上传（流式哈希 → `upload_prepare` → PUT 分片 → `upload_part_finish` → 合并），上限 200 MiB。分片按 `upload_config.concurrency` 并发，网络错误、429、5xx 和 `40093001` 会退避重试。
 - 媒体选项 `cache`、`proxy`、`timeout` 被忽略；`type=flash`、`magic=true` 等改变展示语义的选项返回 `UNSUPPORTED_SEGMENT_OPTION`。
 
 ## 4. 被动回复与引用
@@ -141,8 +142,8 @@ OneBot v11 的 38 个标准动作名中，QBridge 没有实现的会返回 `UNSU
 - 节点正文按原顺序展开，相邻节点用独占一行的 `-----` 分隔。缓存引用节点取原消息正文，嵌套节点使用相同格式。
 - 节点文本中的 `http://` 和 `https://` 网址自动渲染为 Markdown 链接，链接文字显示原网址。
 - 自定义节点接受 OB11 作者字段 `user_id` / `uin` 和 `nickname` / `name`。发送时静默丢弃这些值，`get_msg` 读取本次发送的节点时也会省略它们。
-- 支持自定义节点、本地缓存引用节点、嵌套节点、公网 URL 图片和本地/Base64 图片；本地图片会先上传为 `qqbot-media://` 素材，节点图片优先使用已知宽高。公网图片从最多 256 KiB 的文件头探测尺寸，每条合并转发共用 800 ms 探测时间，超出预算的图片照常嵌入正文。
-- 本地文件、Base64 和语音/视频等非 URL 图片返回 `UNSUPPORTED_FORWARD_MEDIA` 或 `UNSUPPORTED_SEGMENT`。
+- 支持自定义节点、本地缓存引用节点、嵌套节点、公网 URL 图片和本地/Base64 图片；远程图片和显式提交的本地/Base64 图片均由 QBridge 上传为 QQ 素材。远程图片使用下载文件的实际宽高。同一条转发中重复出现的图片 URL 共用一次下载和上传。
+- 缓存引用节点只使用远程图片或已有 QQ 素材。语音、视频等不支持的节点段返回 `UNSUPPORTED_SEGMENT`。
 - QQ 没有提供强制客户端折叠的接口，折叠行为由客户端决定。
 
 ## 6. 事件

@@ -357,7 +357,12 @@ async fn resolve(
             text: resolve_text(bridge, &text, TextFormat::Plain).await?,
         },
         Body::Markdown { markdown, keyboard } => ResolvedBody::Markdown {
-            markdown,
+            markdown: match markdown {
+                Markdown::Content { content } => Markdown::Content {
+                    content: markdown::resolve_images(bridge, content).await?,
+                },
+                template => template,
+            },
             keyboard: match keyboard {
                 Some(keyboard) => Some(resolve_keyboard(bridge, keyboard).await?),
                 None => None,
@@ -385,8 +390,7 @@ async fn resolve(
             text: resolve_text(bridge, &text, TextFormat::Plain).await?,
         },
         Body::Forward { nodes } => {
-            let nodes = forward::prepare_media(bridge, nodes).await?;
-            let content = forward::render(&bridge.store, &nodes, now).await?;
+            let content = forward::render(bridge, &nodes, now).await?;
             ResolvedBody::Markdown {
                 markdown: Markdown::Content { content },
                 keyboard: None,
@@ -486,6 +490,7 @@ async fn resolve_text(
     parts: &[TextPart],
     format: TextFormat,
 ) -> Result<String, ActionError> {
+    let mut uploaded_images = markdown_image::RemoteImages::default();
     let mut text = String::new();
     let append_literal = |text: &mut String, value: &str| match format {
         TextFormat::Plain => text.push_str(value),
@@ -496,7 +501,10 @@ async fn resolve_text(
             TextPart::Text(value) => append_literal(&mut text, value),
             TextPart::AtAll => text.push_str("<qqbot-at-everyone />"),
             TextPart::Image { source, file_name } => {
-                text.push_str(&markdown_image::resolve(bridge, source, file_name).await?);
+                text.push_str(
+                    &markdown_image::resolve(bridge, &mut uploaded_images, source, file_name)
+                        .await?,
+                );
             }
             TextPart::Avatar(id) => {
                 let openid = bridge
@@ -783,45 +791,17 @@ async fn upload(
     media: &MediaPlan,
 ) -> Result<String, ActionError> {
     let peer = peer(conversation, openid)?;
-    if let MediaSource::File(path) = &media.source {
-        let metadata = tokio::fs::metadata(path).await.map_err(|error| {
-            ActionError::BadParam(format!("cannot inspect local media file: {error}"))
-        })?;
-        if !metadata.is_file() || metadata.len() == 0 {
-            return Err(ActionError::BadParam(
-                "local media must be a regular nonempty file".into(),
-            ));
-        }
-        if metadata.len() > limits::CHUNKED_MEDIA_MAX_BYTES as u64 {
-            return Err(ActionError::BadParam(
-                "local media exceeds the 200 MiB QQ limit".into(),
-            ));
-        }
-        if metadata.len() > limits::DIRECT_MEDIA_MAX_BYTES as u64 {
-            let uploaded = bridge
-                .qq
-                .upload_file_chunked(&peer, media.kind.file_type(), &media.file_name, path)
-                .await?;
-            return file_info(uploaded);
-        }
-        let bytes = tokio::fs::read(path).await.map_err(|error| {
-            ActionError::BadParam(format!("cannot read local media file: {error}"))
-        })?;
-        if bytes.is_empty() || bytes.len() > limits::DIRECT_MEDIA_MAX_BYTES {
-            return Err(ActionError::BadParam(
-                "local media must be 1 byte to 5 MiB for direct upload".into(),
-            ));
-        }
-        let upload = qbridge_qq::MediaUpload {
-            file_type: media.kind.file_type(),
-            source: qbridge_qq::MediaSource::Data {
-                file_data: STANDARD.encode(bytes),
-                file_name: media.file_name.clone(),
-            },
-        };
-        return file_info(bridge.qq.upload_media(&peer, &upload).await?);
-    }
     let source = match &media.source {
+        MediaSource::Url(url) if media.kind == MediaKind::Image => {
+            let image = super::remote_image::download(
+                &bridge.image_http()?,
+                url,
+                limits::CHUNKED_MEDIA_MAX_BYTES,
+            )
+            .await?;
+            return upload_local_file(bridge, &peer, media.kind, image.file_name, &image.path)
+                .await;
+        }
         MediaSource::Url(url) => qbridge_qq::MediaSource::Url {
             url: url.clone(),
             file_name: (media.kind == MediaKind::File).then(|| media.file_name.clone()),
@@ -830,13 +810,60 @@ async fn upload(
             file_data: encoded.clone(),
             file_name: media.file_name.clone(),
         },
-        MediaSource::File(_) => unreachable!("local files are handled above"),
+        MediaSource::File(path) => {
+            return upload_local_file(bridge, &peer, media.kind, &media.file_name, path).await;
+        }
     };
     let upload = qbridge_qq::MediaUpload {
         file_type: media.kind.file_type(),
         source,
     };
     file_info(bridge.qq.upload_media(&peer, &upload).await?)
+}
+
+async fn upload_local_file(
+    bridge: &Bridge,
+    peer: &Peer,
+    kind: MediaKind,
+    file_name: &str,
+    path: &std::path::Path,
+) -> Result<String, ActionError> {
+    let metadata = tokio::fs::metadata(path).await.map_err(|error| {
+        ActionError::BadParam(format!("cannot inspect local media file: {error}"))
+    })?;
+    if !metadata.is_file() || metadata.len() == 0 {
+        return Err(ActionError::BadParam(
+            "local media must be a regular nonempty file".into(),
+        ));
+    }
+    if metadata.len() > limits::CHUNKED_MEDIA_MAX_BYTES as u64 {
+        return Err(ActionError::BadParam(
+            "local media exceeds the 200 MiB QQ limit".into(),
+        ));
+    }
+    if metadata.len() > limits::DIRECT_MEDIA_MAX_BYTES as u64 {
+        let uploaded = bridge
+            .qq
+            .upload_file_chunked(peer, kind.file_type(), file_name, path)
+            .await?;
+        return file_info(uploaded);
+    }
+    let bytes = tokio::fs::read(path)
+        .await
+        .map_err(|error| ActionError::BadParam(format!("cannot read local media file: {error}")))?;
+    if bytes.is_empty() || bytes.len() > limits::DIRECT_MEDIA_MAX_BYTES {
+        return Err(ActionError::BadParam(
+            "local media must be 1 byte to 5 MiB for direct upload".into(),
+        ));
+    }
+    let upload = qbridge_qq::MediaUpload {
+        file_type: kind.file_type(),
+        source: qbridge_qq::MediaSource::Data {
+            file_data: STANDARD.encode(bytes),
+            file_name: file_name.to_owned(),
+        },
+    };
+    file_info(bridge.qq.upload_media(peer, &upload).await?)
 }
 
 fn file_info(uploaded: qbridge_qq::UploadedMedia) -> Result<String, ActionError> {

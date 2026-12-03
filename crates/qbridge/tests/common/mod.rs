@@ -68,6 +68,14 @@ async fn handle(State(fake): State<FakeQq>, request: Request<Body>) -> Response 
     let bytes = axum::body::to_bytes(request.into_body(), 64 * 1024 * 1024)
         .await
         .unwrap_or_default();
+    if path == "/image" || path == "/image/large" {
+        assert!(!headers.contains_key("authorization"));
+        let mut png = include_bytes!("../../examples/assets/test.png").to_vec();
+        if path == "/image/large" {
+            png.resize(qbridge_qq::limits::DIRECT_MEDIA_MAX_BYTES + 1, 0);
+        }
+        return Response::new(Body::from(png));
+    }
     if path == "/token" {
         return json_response(
             200,
@@ -145,6 +153,13 @@ pub async fn service() -> Service {
 }
 
 impl Service {
+    pub fn image_url(&self) -> String {
+        format!(
+            "{}/image",
+            self.base.replace("127.0.0.1", "images.example.test")
+        )
+    }
+
     pub fn client(&self) -> Client {
         Client::with_endpoints(
             "1234",
@@ -161,6 +176,10 @@ impl Service {
             store,
             10_000,
             Arc::new(AtomicBool::new(true)),
+        )
+        .with_image_host(
+            "images.example.test",
+            self.base.trim_start_matches("http://").parse().unwrap(),
         )
     }
 

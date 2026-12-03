@@ -1,12 +1,11 @@
-use qbridge::bridge::forward;
-use qbridge::error::{ActionError, NotFoundKind, UnsupportedKind};
-use qbridge::store::{Conversation, Store};
-use qbridge_ob11::{Media, Message, Node, Segment};
-use serde_json::{Map, json};
+mod common;
 
-fn memory_store() -> Store {
-    Store::open(std::path::Path::new(":memory:"), "app").unwrap()
-}
+use common::{memory_store, service};
+use qbridge::bridge::{forward, send};
+use qbridge::error::{ActionError, NotFoundKind, UnsupportedKind};
+use qbridge::store::{Conversation, IdentityKind, Store};
+use qbridge_ob11::{Media, Message, Node, Segment, Target, action::SendMsg};
+use serde_json::{Map, json};
 
 fn media(file: &str) -> Media {
     Media {
@@ -36,6 +35,8 @@ async fn cached(store: &Store, value: serde_json::Value) -> i32 {
 #[tokio::test]
 async fn renders_custom_and_cached_nodes_with_markdown() {
     let store = memory_store();
+    let service = service().await;
+    let bridge = service.bridge(store.clone());
     let event = json!({
         "time": 10,
         "self_id": 1,
@@ -64,7 +65,7 @@ async fn renders_custom_and_cached_nodes_with_markdown() {
             ]),
         ),
     ];
-    let output = forward::render(&store, &nodes, 20).await.unwrap();
+    let output = forward::render(&bridge, &nodes, 20).await.unwrap();
     assert_eq!(
         output,
         concat!(
@@ -85,7 +86,9 @@ async fn only_links_http_urls_and_preserves_surrounding_text() {
             "书签（HTTPS://mikuac.com#目录）"
         )),
     );
-    let output = forward::render(&memory_store(), &[node], 20).await.unwrap();
+    let service = service().await;
+    let bridge = service.bridge(memory_store());
+    let output = forward::render(&bridge, &[node], 20).await.unwrap();
     assert_eq!(
         output,
         concat!(
@@ -98,29 +101,99 @@ async fn only_links_http_urls_and_preserves_surrounding_text() {
 }
 
 #[tokio::test]
-async fn renders_public_image_urls_and_rejects_local_or_base64_images() {
+async fn uploads_a_remote_image_once_across_nested_and_cached_nodes() {
     let store = memory_store();
-    let node = |file: &str| custom("A", "1", Message(vec![Segment::Image(media(file))]));
-    let output = forward::render(&store, &[node("http://127.0.0.1/a(1).png")], 20)
-        .await
-        .unwrap();
-    assert!(output.contains("![图片](http://127.0.0.1/a%281%29.png)"));
+    let service = service().await;
+    let bridge = service.bridge(store.clone());
+    let image_url = service.image_url().replacen("http://", "hTtP://", 1);
+    service.fake.respond_to(
+        "/v2/media-images/prepare",
+        200,
+        json!({
+            "upload_id": "U", "presigned_url": format!("{}/media", service.base), "expires_in": 3600
+        }),
+    );
+    service.fake.respond_to("/media", 200, json!({}));
+    service.fake.respond_to(
+        "/v2/media-images/complete",
+        200,
+        json!({"url": "qqbot-media://image/v1/T"}),
+    );
+    service
+        .fake
+        .respond_to("/v2/groups/GROUP/messages", 200, json!({"id": "OUT"}));
+    let id = cached(
+        &store,
+        json!({"message": [{"type": "image", "data": {
+            "file": "opaque-attachment-id", "url": image_url, "width": 12, "height": 34
+        }}]}),
+    )
+    .await;
+    let node = custom(
+        "A",
+        "1",
+        Message(vec![
+            Segment::Node(Node::Reference(id)),
+            Segment::Image(media(&image_url)),
+        ]),
+    );
+    let group = store.identity(IdentityKind::Group, "GROUP").await.unwrap();
+    let result = send::send(
+        &bridge,
+        SendMsg {
+            target: Target::Group(group),
+            message: Message(vec![Segment::Node(node)]),
+            extra: Map::from_iter([("active".into(), true.into())]),
+        },
+        20,
+    )
+    .await
+    .unwrap();
+    let requests = service.fake.requests();
+    let output = &requests.last().unwrap().body["markdown"]["content"];
+    let expected = "![图片 #64px #64px](qqbot-media://image/v1/T)\n";
+    assert_eq!(output, &format!("{expected}\n-----\n\n{expected}"));
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|request| request.path == "/v2/media-images/prepare")
+            .count(),
+        1
+    );
+    let sent_id = result["message_id"].as_i64().unwrap() as i32;
+    let sent = store.message(sent_id, 20).await.unwrap().unwrap();
+    assert_eq!(
+        sent["message"][0]["data"]["content"][1]["data"]["file"],
+        image_url
+    );
+}
 
-    for file in ["base64://QUJD", "file:///tmp/a.png"] {
-        let error = forward::render(&store, &[node(file)], 20)
-            .await
-            .unwrap_err();
-        assert_eq!(
-            error,
-            ActionError::Unsupported(UnsupportedKind::ForwardMedia)
-        );
-    }
+#[tokio::test]
+async fn rejects_local_images_from_nested_cached_nodes() {
+    let store = memory_store();
+    let service = service().await;
+    let bridge = service.bridge(store.clone());
+    let id = cached(
+        &store,
+        json!({"message": [{"type": "node", "data": {"content": [
+            {"type": "image", "data": {"file": "file:///tmp/should-never-be-read.png"}}
+        ]}}]}),
+    )
+    .await;
+    let error = forward::render(&bridge, &[Node::Reference(id)], 20)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error,
+        ActionError::Unsupported(UnsupportedKind::ForwardMedia)
+    );
 }
 
 #[tokio::test]
 async fn rejects_missing_cache_and_unsupported_segments() {
-    let store = memory_store();
-    let error = forward::render(&store, &[Node::Reference(999)], 20)
+    let service = service().await;
+    let bridge = service.bridge(memory_store());
+    let error = forward::render(&bridge, &[Node::Reference(999)], 20)
         .await
         .unwrap_err();
     assert_eq!(error, ActionError::NotFound(NotFoundKind::MessageNotCached));
@@ -130,13 +203,14 @@ async fn rejects_missing_cache_and_unsupported_segments() {
         "1",
         Message(vec![Segment::Record(media("https://example.com/a.silk"))]),
     );
-    let error = forward::render(&store, &[node], 20).await.unwrap_err();
+    let error = forward::render(&bridge, &[node], 20).await.unwrap_err();
     assert_eq!(error, ActionError::Unsupported(UnsupportedKind::Segment));
 }
 
 #[tokio::test]
 async fn empty_node_lists_are_rejected() {
-    let store = memory_store();
-    let error = forward::render(&store, &[], 20).await.unwrap_err();
+    let service = service().await;
+    let bridge = service.bridge(memory_store());
+    let error = forward::render(&bridge, &[], 20).await.unwrap_err();
     assert!(matches!(error, ActionError::BadParam(_)));
 }

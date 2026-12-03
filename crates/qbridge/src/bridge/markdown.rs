@@ -3,6 +3,9 @@
 use linkify::{LinkFinder, LinkKind};
 use std::borrow::Cow;
 
+mod content;
+pub(super) use content::resolve_images;
+
 const TEXT_SPECIALS: &str = "\\`*_{}[]()#+-.!|~";
 
 pub(super) fn escape(text: &str) -> String {

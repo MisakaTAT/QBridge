@@ -12,10 +12,17 @@ async fn sends_cq_mentions_and_multiple_images_in_order_with_native_reply() {
         .unwrap();
     let reply = cached_inbound(&store, Conversation::Group(group), "IN", Some("REF"), now()).await;
     let bridge = service.bridge(store);
+    let image = service.image_url();
+    service.fake.respond_to("/v2/media-images/prepare", 200, json!({"upload_id":"U", "presigned_url":format!("{}/media", service.base), "expires_in":3600}));
+    service.fake.respond_to("/media", 200, json!({}));
+    service.fake.respond_to(
+        "/v2/media-images/complete",
+        200,
+        json!({"url":"qqbot-media://image/v1/T"}),
+    );
     service.fake.respond(200, json!({"id": "OUT"}));
-
     let message = format!(
-        "[CQ:reply,id={reply}][CQ:at,qq={member}]*前*[CQ:image,file=https://example.com/p(1).png]中[CQ:image,file=https://example.com/b.png][CQ:at,qq=all][CQ:image,file=https://example.com/c.png]后"
+        "[CQ:reply,id={reply}][CQ:at,qq={member}]*前*[CQ:image,file={image}]中[CQ:image,file={image}][CQ:at,qq=all][CQ:image,file={image}]后"
     );
     run(
         &bridge,
@@ -26,17 +33,19 @@ async fn sends_cq_mentions_and_multiple_images_in_order_with_native_reply() {
     .unwrap();
 
     let requests = service.fake.requests();
-    assert_eq!(requests.len(), 1);
-    assert_eq!(requests[0].path, "/v2/groups/GROUP/messages");
+    let request = requests.last().unwrap();
+    assert_eq!(request.path, "/v2/groups/GROUP/messages");
+    let image = "![图片 #64px #64px](qqbot-media://image/v1/T)";
     assert_eq!(
-        requests[0].body,
+        request.body,
         json!({
             "msg_type": 2,
-            "markdown": {"content": r#"<qqbot-at-user id="MEMBER" />\*前\*![图片](https://example.com/p%281%29.png)中![图片](https://example.com/b.png)<qqbot-at-everyone />![图片](https://example.com/c.png)后"#},
+            "markdown": {"content": format!(r#"<qqbot-at-user id="MEMBER" />\*前\*{image}中{image}<qqbot-at-everyone />{image}后"#)},
             "msg_id": "IN", "msg_seq": 1,
             "message_reference": {"message_id": "REF"}
         })
     );
+    assert_eq!(requests.iter().filter(|r| r.path == "/media").count(), 1);
 }
 
 #[tokio::test]

@@ -242,6 +242,20 @@ fn parses_media_sources() {
 }
 
 #[test]
+fn image_file_alias_uses_the_remote_url() {
+    let mut image = media("attachment.image");
+    image.url = Some("https://example.com/download?id=123".into());
+    let message = Message(vec![Segment::Image(image.clone())]);
+    let Body::Media { media, .. } = plan_message(message, json!({})).unwrap().body else {
+        panic!("expected single image");
+    };
+    assert_eq!(media.source, MediaSource::Url(image.url.clone().unwrap()));
+
+    image.url = Some("file:///tmp/file.png".into());
+    assert!(plan_message(Message(vec![Segment::Image(image)]), json!({})).is_err());
+}
+
+#[test]
 fn parses_markdown_and_keyboard() {
     let message = Message(vec![
         other("markdown", json!({"content": "# title"})),

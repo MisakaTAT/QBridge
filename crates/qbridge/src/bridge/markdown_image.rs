@@ -3,7 +3,10 @@
 use super::{Bridge, markdown::link_destination, plan::MediaSource};
 use crate::error::ActionError;
 use base64::{Engine, engine::general_purpose::STANDARD};
-use std::path::Path;
+use std::{
+    collections::{HashMap, hash_map::Entry},
+    path::Path,
+};
 
 pub(super) struct MarkdownImage {
     pub url: String,
@@ -18,13 +21,45 @@ pub(super) fn render(url: &str, dimensions: Option<(u32, u32)>) -> String {
     }
 }
 
+/// 同一条消息内重复引用相同 URL 时共用 QQ 素材。
+#[derive(Default)]
+pub(super) struct RemoteImages(HashMap<String, MarkdownImage>);
+
+impl RemoteImages {
+    pub(super) async fn get(
+        &mut self,
+        bridge: &Bridge,
+        url: &str,
+    ) -> Result<&MarkdownImage, ActionError> {
+        Ok(match self.0.entry(url.to_owned()) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => {
+                let image = super::remote_image::download(
+                    &bridge.image_http()?,
+                    url,
+                    qbridge_qq::limits::MARKDOWN_IMAGE_MAX_BYTES,
+                )
+                .await?;
+                entry.insert(MarkdownImage {
+                    url: image.upload(bridge, None).await?.url,
+                    dimensions: Some(image.dimensions),
+                })
+            }
+        })
+    }
+}
+
 pub(super) async fn resolve(
     bridge: &Bridge,
+    images: &mut RemoteImages,
     source: &MediaSource,
     file_name: &str,
 ) -> Result<String, ActionError> {
     let data = match source {
-        MediaSource::Url(url) => return Ok(render(url, None)),
+        MediaSource::Url(url) => {
+            let image = images.get(bridge, url).await?;
+            return Ok(render(&image.url, image.dimensions));
+        }
         MediaSource::Base64(encoded) => STANDARD
             .decode(encoded)
             .map_err(|error| ActionError::BadParam(format!("invalid image base64: {error}")))?,
@@ -65,7 +100,7 @@ pub(super) async fn upload(
     Ok(MarkdownImage { url, dimensions })
 }
 
-fn content_type(file_name: &str) -> &'static str {
+pub(super) fn content_type(file_name: &str) -> &'static str {
     match file_name
         .rsplit('.')
         .next()
@@ -76,6 +111,13 @@ fn content_type(file_name: &str) -> &'static str {
         "jpg" | "jpeg" => "image/jpeg",
         "gif" => "image/gif",
         "webp" => "image/webp",
+        "bmp" => "image/bmp",
+        "ico" => "image/vnd.microsoft.icon",
+        "tiff" => "image/tiff",
+        "avif" => "image/avif",
+        "heif" => "image/heif",
+        "jxl" => "image/jxl",
+        "bin" => "application/octet-stream",
         _ => "image/png",
     }
 }

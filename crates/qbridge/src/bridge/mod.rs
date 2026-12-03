@@ -10,6 +10,7 @@ mod markdown_image;
 pub(crate) mod notices;
 pub mod plan;
 pub mod query;
+mod remote_image;
 pub mod send;
 
 pub use commands::IdentityCommandOptions;
@@ -107,6 +108,7 @@ impl Default for CachePolicy {
 }
 
 pub struct Bridge {
+    image_client: std::sync::OnceLock<Result<reqwest::Client, ActionError>>,
     pub(crate) qq: Arc<Client>,
     group_member_mentions: bool,
     pub(crate) store: Store,
@@ -193,6 +195,7 @@ impl Bridge {
         Self {
             qq,
             group_member_mentions: true,
+            image_client: Default::default(),
             store,
             self_id,
             state: BotState::new(online),
@@ -201,6 +204,28 @@ impl Bridge {
             identity_commands: IdentityCommandOptions::default(),
             mapping_file: None,
         }
+    }
+
+    /// 使用指定的网络地址解析图片服务域名。
+    pub fn with_image_host(mut self, host: &str, address: std::net::SocketAddr) -> Self {
+        let client = remote_image::client_builder()
+            .resolve(host, address)
+            .build()
+            .map_err(qbridge_qq::diagnostics::http)
+            .map_err(ActionError::BadParam);
+        self.image_client = client.into();
+        self
+    }
+
+    fn image_http(&self) -> Result<reqwest::Client, ActionError> {
+        self.image_client
+            .get_or_init(|| {
+                remote_image::client_builder()
+                    .build()
+                    .map_err(qbridge_qq::diagnostics::http)
+                    .map_err(ActionError::BadParam)
+            })
+            .clone()
     }
 
     pub fn with_group_member_mentions(mut self, enabled: bool) -> Self {

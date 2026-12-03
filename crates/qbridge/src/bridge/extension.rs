@@ -708,6 +708,16 @@ async fn upload_media_image(
         .and_then(Value::as_str)
         .filter(|name| !name.trim().is_empty())
         .map(str::to_owned);
+    if super::remote_image::is_http_url(file) {
+        let image = super::remote_image::download(
+            &bridge.image_http()?,
+            file,
+            qbridge_qq::limits::MARKDOWN_IMAGE_MAX_BYTES,
+        )
+        .await?;
+        let uploaded = image.upload(bridge, override_name.as_deref()).await?;
+        return Ok(serde_json::to_value(uploaded).unwrap_or(Value::Null));
+    }
     let (data, default_name) = if let Some(encoded) = file.strip_prefix("base64://") {
         let data = STANDARD.decode(encoded).map_err(|error| {
             ActionError::BadParam(format!("invalid media image base64: {error}"))
@@ -729,7 +739,7 @@ async fn upload_media_image(
         (data, name)
     } else {
         return Err(ActionError::BadParam(
-            "upload_media_image file must use base64:// or file://".into(),
+            "upload_media_image file must use HTTP(S), base64:// or file://".into(),
         ));
     };
     if data.is_empty() || data.len() > 10_000_000 {

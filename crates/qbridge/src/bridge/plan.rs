@@ -445,7 +445,7 @@ fn direct_media(kind: MediaKind, media: &Media) -> Result<MediaPlan, ActionError
     if flag(&media.extra, "magic")?.unwrap_or(false) {
         return Err(ActionError::Unsupported(UnsupportedKind::SegmentOption));
     }
-    let (source, mut file_name) = media_source(kind, &media.file)?;
+    let (source, mut file_name) = media_source(kind, media)?;
     if let Some(name) = media.extra.get("name").and_then(Value::as_str)
         && !name.trim().is_empty()
     {
@@ -458,8 +458,8 @@ fn direct_media(kind: MediaKind, media: &Media) -> Result<MediaPlan, ActionError
     })
 }
 
-fn media_source(kind: MediaKind, file: &str) -> Result<(MediaSource, String), ActionError> {
-    if let Some(encoded) = file.strip_prefix("base64://") {
+fn media_source(kind: MediaKind, media: &Media) -> Result<(MediaSource, String), ActionError> {
+    if let Some(encoded) = media.file.strip_prefix("base64://") {
         let bytes = STANDARD
             .decode(encoded)
             .map_err(|error| ActionError::BadParam(format!("invalid media base64: {error}")))?;
@@ -480,8 +480,19 @@ fn media_source(kind: MediaKind, file: &str) -> Result<(MediaSource, String), Ac
         };
         return Ok((MediaSource::Base64(encoded.to_owned()), file_name.into()));
     }
-    let url = Url::parse(file)
-        .map_err(|error| ActionError::BadParam(format!("invalid media URL: {error}")))?;
+    let url = match (Url::parse(&media.file), kind, media.url.as_deref()) {
+        (Err(url::ParseError::RelativeUrlWithoutBase), MediaKind::Image, Some(remote)) => {
+            let url = Url::parse(remote)
+                .map_err(|error| ActionError::BadParam(format!("invalid image URL: {error}")))?;
+            if !matches!(url.scheme(), "http" | "https") {
+                return Err(ActionError::BadParam("image URL must use HTTP(S)".into()));
+            }
+            url
+        }
+        (parsed, _, _) => {
+            parsed.map_err(|error| ActionError::BadParam(format!("invalid media URL: {error}")))?
+        }
+    };
     if !url.username().is_empty() || url.password().is_some() || url.fragment().is_some() {
         return Err(ActionError::BadParam(
             "media URL must not contain credentials or a fragment".into(),

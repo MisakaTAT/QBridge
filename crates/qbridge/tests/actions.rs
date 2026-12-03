@@ -990,3 +990,32 @@ async fn manages_media_images() {
     assert_eq!(requests[4].method, "DELETE");
     assert_eq!(requests[4].path, "/v2/media-images/IMG-1/delete");
 }
+
+#[tokio::test]
+async fn uploads_a_url_image_to_the_media_library() {
+    let service = service().await;
+    let bridge = service.bridge(memory_store());
+    service.fake.respond(
+        200,
+        json!({"upload_id":"U", "presigned_url":format!("{}/put", service.base)}),
+    );
+    service.fake.respond(200, json!({}));
+    service.fake.respond(
+        200,
+        json!({"image_id":"I", "url":"qqbot-media://image/v1/T"}),
+    );
+    let result = run(
+        &bridge,
+        "upload_media_image",
+        json!({"file":service.image_url()}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(result["image_id"], "I");
+    let requests = service.fake.requests();
+    assert_eq!(
+        requests[0].body["file_size"],
+        include_bytes!("../examples/assets/test.png").len()
+    );
+    assert_eq!(requests[0].body["content_type"], "image/png");
+}
