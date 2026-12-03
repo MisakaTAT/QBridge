@@ -6,11 +6,11 @@ use crate::{
     bridge::Bridge,
     config::{Config, Error as ConfigError, Secret, WebConfig},
     server::Hub,
-    store::{CustomMappings, Error as StoreError, IdentityKind, UnregisterOutcome},
+    store::{CustomMappings, Error as StoreError, IdentityKind, KnownIdentity, UnregisterOutcome},
 };
 use axum::{
     Json, Router,
-    extract::State,
+    extract::{Query, State},
     http::{HeaderMap, StatusCode, header},
     response::{Html, IntoResponse, Response},
     routing::{get, post},
@@ -165,6 +165,7 @@ pub fn router(state: WebState) -> Router {
             "/api/mappings",
             get(get_mappings).post(add_mapping).delete(delete_mapping),
         )
+        .route("/api/mappings/identities", get(get_known_identities))
         .route("/api/restart", post(restart))
         .with_state(state)
 }
@@ -544,11 +545,17 @@ struct MappingEntry {
     id: i64,
 }
 
-#[derive(Debug, Serialize)]
-struct KnownIdentityDto {
-    entity_id: i64,
-    kind: String,
-    openid: String,
+#[derive(Deserialize)]
+struct MappingListQuery {
+    include_known: Option<bool>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct IdentityPageQuery {
+    q: String,
+    offset: i64,
+    limit: Option<u32>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -582,7 +589,44 @@ fn resolve_mapping_context(
     }
 }
 
-async fn get_mappings(State(state): State<WebState>, headers: HeaderMap) -> Response {
+async fn get_known_identities(
+    State(state): State<WebState>,
+    headers: HeaderMap,
+    Query(query): Query<IdentityPageQuery>,
+) -> Response {
+    if let Some(response) = authorize(&state, &headers).await {
+        return response;
+    }
+    let limit = query.limit.unwrap_or(50);
+    if !(1..=100).contains(&limit) || query.offset < 0 {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "limit 必须在 1 至 100 之间，offset 必须为非负整数"})),
+        )
+            .into_response();
+    }
+    let runtime = state.runtime.read().await.clone();
+    let mut rows = match runtime {
+        RuntimeState::Running { bridge, .. } => match bridge
+            .store()
+            .known_identities(query.q.trim().to_owned(), query.offset, limit + 1)
+            .await
+        {
+            Ok(rows) => rows,
+            Err(error) => return internal_error(error),
+        },
+        RuntimeState::Setup { .. } => Vec::new(),
+    };
+    let has_more = rows.len() > limit as usize;
+    rows.truncate(limit as usize);
+    Json(json!({"known_identities": rows, "has_more": has_more})).into_response()
+}
+
+async fn get_mappings(
+    State(state): State<WebState>,
+    headers: HeaderMap,
+    Query(query): Query<MappingListQuery>,
+) -> Response {
     if let Some(response) = authorize(&state, &headers).await {
         return response;
     }
@@ -614,18 +658,20 @@ async fn get_mappings(State(state): State<WebState>, headers: HeaderMap) -> Resp
         }
     };
     let known_identities = match runtime {
-        RuntimeState::Running { bridge, .. } => match bridge.store().export_identities().await {
-            Ok(records) => records,
-            Err(error) => return internal_error(error),
+        RuntimeState::Running { bridge, .. } if query.include_known.unwrap_or(true) => {
+            match bridge.store().export_identities().await {
+                Ok(records) => records,
+                Err(error) => return internal_error(error),
+            }
+            .into_iter()
+            .map(|record| KnownIdentity {
+                entity_id: record.entity_id,
+                kind: record.target_kind,
+                openid: record.external_id,
+            })
+            .collect()
         }
-        .into_iter()
-        .map(|record| KnownIdentityDto {
-            entity_id: record.entity_id,
-            kind: record.target_kind,
-            openid: record.external_id,
-        })
-        .collect(),
-        RuntimeState::Setup { .. } => Vec::new(),
+        _ => Vec::new(),
     };
     let groups: Vec<MappingEntry> = mappings
         .groups

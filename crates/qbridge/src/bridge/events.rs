@@ -22,7 +22,41 @@ use qbridge_qq::{
 };
 use serde_json::{Map, Value};
 
+use std::ops::ControlFlow;
+
 pub async fn translate(bridge: &Bridge, envelope: Envelope) -> Option<Event> {
+    match prepare(bridge, envelope).await {
+        ControlFlow::Continue(event) => event,
+        ControlFlow::Break(reply) => {
+            reply.send(bridge).await;
+            None
+        }
+    }
+}
+
+/// 完成本地处理，命中内置指令时交给事件源安排被动回复。
+pub(crate) async fn prepare(
+    bridge: &Bridge,
+    envelope: Envelope,
+) -> ControlFlow<super::commands::CommandReply, Option<Event>> {
+    let command = match &envelope.dispatch {
+        Dispatch::C2cMessage(message) => super::commands::prepare_c2c(bridge, message).await,
+        Dispatch::GroupAtMessage(message) | Dispatch::GroupMessage(message) => {
+            super::commands::prepare_group(bridge, message).await
+        }
+        _ => Ok(None),
+    };
+    match command {
+        Ok(Some(reply)) => ControlFlow::Break(reply),
+        Ok(None) => ControlFlow::Continue(translate_event(bridge, envelope).await),
+        Err(reason) => {
+            tracing::warn!(reason, "QQ event was skipped");
+            ControlFlow::Continue(None)
+        }
+    }
+}
+
+async fn translate_event(bridge: &Bridge, envelope: Envelope) -> Option<Event> {
     let event_id = envelope.id.clone();
     let result = match envelope.dispatch {
         Dispatch::C2cMessage(message) => translate_c2c(bridge, event_id.as_deref(), message).await,
@@ -177,9 +211,6 @@ async fn translate_c2c(
     event_id: Option<&str>,
     message: C2cMessage,
 ) -> Result<Option<Event>, String> {
-    if super::commands::try_handle_c2c(bridge, &message).await {
-        return Ok(None);
-    }
     let time = parse_time(Some(&message.timestamp))?;
     let openid = message
         .author
@@ -241,9 +272,6 @@ async fn translate_group(
     event_type: &'static str,
     message: GroupMessage,
 ) -> Result<Option<Event>, String> {
-    if super::commands::try_handle_group(bridge, &message).await {
-        return Ok(None);
-    }
     let time = parse_time(Some(&message.timestamp))?;
     let group_openid = message.group_openid.as_str();
     let member_openid = message

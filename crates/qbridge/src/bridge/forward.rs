@@ -8,7 +8,21 @@ use crate::{
 use base64::{Engine, engine::general_purpose::STANDARD};
 use qbridge_ob11::{Media, Message, Node, Segment};
 use serde_json::Value;
-use std::{collections::HashMap, net::IpAddr, time::Duration};
+use std::{
+    collections::HashMap,
+    net::IpAddr,
+    sync::LazyLock,
+    time::{Duration, Instant},
+};
+
+const PROBE_BYTES: usize = 256 * 1024;
+const PROBE_TIMEOUT: Duration = Duration::from_millis(800);
+static IMAGE_CLIENT: LazyLock<Option<reqwest::Client>> = LazyLock::new(|| {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .ok()
+});
 
 /// 在发送和缓存之前丢弃自定义节点的作者字段。
 pub(super) fn discard_authors(node: &mut Node) {
@@ -41,6 +55,7 @@ pub async fn render(store: &Store, nodes: &[Node], now: i64) -> Result<String, A
         now,
         output: String::new(),
         image_sizes: HashMap::new(),
+        probe_deadline: None,
     };
     for node in nodes {
         renderer.render_node(node).await?;
@@ -138,6 +153,7 @@ struct Renderer<'a> {
     now: i64,
     output: String,
     image_sizes: HashMap<String, Option<(u32, u32)>>,
+    probe_deadline: Option<Instant>,
 }
 
 impl Renderer<'_> {
@@ -197,7 +213,7 @@ impl Renderer<'_> {
                     } else if let Some(dimensions) = self.image_sizes.get(&url) {
                         *dimensions
                     } else {
-                        let dimensions = image_dimensions(&url).await;
+                        let dimensions = image_dimensions(&url, &mut self.probe_deadline).await;
                         self.image_sizes.insert(url.clone(), dimensions);
                         dimensions
                     };
@@ -225,7 +241,7 @@ impl Renderer<'_> {
     }
 }
 
-async fn image_dimensions(url: &str) -> Option<(u32, u32)> {
+async fn image_dimensions(url: &str, deadline: &mut Option<Instant>) -> Option<(u32, u32)> {
     let parsed = url::Url::parse(url).ok()?;
     if !matches!(parsed.scheme(), "http" | "https") {
         return None;
@@ -247,26 +263,53 @@ async fn image_dimensions(url: &str) -> Option<(u32, u32)> {
             }
         }
     }
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_millis(800))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
+    probe_dimensions(IMAGE_CLIENT.as_ref()?, parsed, deadline).await
+}
+
+async fn probe_dimensions(
+    client: &reqwest::Client,
+    url: url::Url,
+    deadline: &mut Option<Instant>,
+) -> Option<(u32, u32)> {
+    let deadline = deadline.get_or_insert_with(|| Instant::now() + PROBE_TIMEOUT);
+    let remaining = deadline.checked_duration_since(Instant::now())?;
+    let response = client
+        .get(url)
+        .header(
+            reqwest::header::RANGE,
+            format!("bytes=0-{}", PROBE_BYTES - 1),
+        )
+        .timeout(remaining)
+        .send()
+        .await
         .ok()?;
-    let response = client.get(url).send().await.ok()?;
+    response_dimensions(response).await
+}
+
+async fn response_dimensions(mut response: reqwest::Response) -> Option<(u32, u32)> {
     if !response.status().is_success() {
         return None;
     }
-    if response
-        .content_length()
-        .is_some_and(|length| length > 15 * 1024 * 1024)
-    {
-        return None;
+    let mut header = Vec::new();
+    let mut next_check = 1;
+    while header.len() < PROBE_BYTES {
+        let Ok(Some(chunk)) = response.chunk().await else {
+            break;
+        };
+        let take = chunk.len().min(PROBE_BYTES - header.len());
+        header.extend_from_slice(&chunk[..take]);
+        if header.len() >= next_check {
+            if let Some(size) = dimensions(&header) {
+                return Some(size);
+            }
+            next_check = (header.len() * 2).min(PROBE_BYTES);
+        }
     }
-    let bytes = response.bytes().await.ok()?;
-    if bytes.len() > 15 * 1024 * 1024 {
-        return None;
-    }
-    let size = imagesize::blob_size(&bytes).ok()?;
+    dimensions(&header)
+}
+
+fn dimensions(header: &[u8]) -> Option<(u32, u32)> {
+    let size = imagesize::blob_size(header).ok()?;
     let width = u32::try_from(size.width).ok()?;
     let height = u32::try_from(size.height).ok()?;
     (width > 0 && height > 0).then_some((width, height))
@@ -282,3 +325,6 @@ fn forward_image_url(media: &qbridge_ob11::Media) -> Result<String, ActionError>
     }
     Err(ActionError::Unsupported(UnsupportedKind::ForwardMedia))
 }
+
+#[cfg(test)]
+mod tests;

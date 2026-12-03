@@ -374,8 +374,9 @@ HTTP API 的动作参数支持 JSON、query 和表单；HTTP POST 上报事件�
 - **消息缓存**：入站和机器人发出的消息都会写入 SQLite，供 `get_msg`、`get_image`、引用和撤回使用；TTL 与清理间隔可在 `[cache]` 中配置，入站消息缓存时长与 QQ 被动回复窗口解耦。
 - **身份映射**：QQ OpenID 持久化在数据库中，群号与 QQ 号命名空间独立；支持通过独立映射文件（`[identity].mapping_file`，默认 `data/mappings.toml`）持久化自定义群号与 QQ 号映射，删库重建后会自动从映射文件恢复，手动编辑该文件后需重启 QBridge（或调用 `set_restart`）生效。可在 `[identity.commands]` 中按需开启内置命令 `/getopenid`（群聊获取群、`me` 或 `@成员` OpenID，私聊获取用户 OpenID；已绑定映射时同时输出真实号码）和 `/registermapping`（群聊支持 `<群号>`、`me <QQ号>`、`@成员 <QQ号>` 及 `unbind [me|@成员]`，私聊支持 `<QQ号>` 与 `unbind`，通过命令修改即时生效），支持自定义命令名；仅 `admin_openids` 中的管理员可操作群和他人，非管理员默认全部拒绝（`admin_openids` 为空时同理），开启 `allow_self_mapping` 后允许非管理员自助查询、绑定或解绑自己。
 - **profile 缓存**：好友列表和群成员列表会读取昵称/名片缓存，减少重复接口调用。
+- **Web 身份映射**。打开映射页后，可按 OpenID 或数字 ID 搜索已知身份，每页显示 50 条。
 - **大文件**：本地媒体流式读取，按 QQ `upload_prepare`/分片流程上传。
-- **Markdown 图片**：支持 `![说明 #宽px #高px](url)`；合并转发节点图片会读取真实宽高后写入。
+- **Markdown 图片**：支持 `![说明 #宽px #高px](url)`；合并转发优先使用节点提供的宽高。本地图片从文件读取尺寸，公网图片仅探测文件头；无法确定尺寸时按原 URL 展示。
 - **群聊提及**。`[CQ:at,qq=成员ID]` 使用 `<qqbot-at-user id="member_openid" />`，整条消息用 Markdown 发送。`[CQ:at,qq=all]` 使用 `<qqbot-at-everyone />`，单独发送或仅搭配文本时使用文本消息。两种提及都可以与文本、一张或多张图片混排。QBridge 按段顺序发送一条 Markdown 消息，并支持 `reply` 引用。
 - **多图消息**。群聊和私聊都支持直接发送多个 `image` 段，可在图片之间插入文本。即使没有 `at`，两张及以上图片也会合成一条 Markdown 消息。
 - **群成员提及开关**。`[qq].group_member_mentions` 默认为 `true`。设为 `false` 后，包含指定成员 `at` 段的群发送请求返回 `UNSUPPORTED_SEGMENT`。`@全体` 仍可使用。也可在 Web 管理页的「QQ 官方 → 群成员提及」中修改。
@@ -390,7 +391,7 @@ HTTP API 的动作参数支持 JSON、query 和表单；HTTP POST 上报事件�
 - QQ 的 `GROUP_MEMBER_ADD` / `GROUP_MEMBER_REMOVE` 事件不包含操作者，无法仅凭事件区分群主操作和成员主动退出。
 - `get_msg` / `get_image` 只查询本地缓存，不访问 QQ 历史消息。
 - HTTP POST 使用内存队列和有限重试，队列满、重试耗尽或进程退出时可能丢失事件。可通过 `get_status` 查看队列积压和丢弃计数。
-- Gateway 的持久化 Resume 检查点在桥接处理与本地分发尝试之后推进。若进程在消息写入缓存后、分发前退出，缓存去重仍可能拦截重放。
+- Gateway 等待 QQ 回复内置指令时，同一会话的事件保持顺序，其他会话可在有限窗口内先行投递。进程重启后从连续处理完成的检查点 Resume。若进程在消息写入缓存后、分发前退出，缓存去重仍可能拦截重放。
 - 自动测试只使用本地模拟 QQ 服务，发布前仍需真实 QQ 验收。
 
 ## 数据库
@@ -403,7 +404,7 @@ data/qbridge.sqlite
 
 数据库保存身份、消息缓存、Gateway 会话和 profile 缓存。
 
-数据库结构版本独立于程序版本记录；结构变化时不会自动迁移，需要删除数据库后重新建立。删除后消息缓存和本地数字 ID 会重新生成。
+Beta 阶段只支持当前数据库结构版本。若版本不匹配，QBridge 会提示手动删除数据库。重启后会创建新库，原有消息缓存和自动分配的 ID 随删库清除。
 
 ## 开发
 

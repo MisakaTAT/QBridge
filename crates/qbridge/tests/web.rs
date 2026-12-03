@@ -23,6 +23,9 @@ use std::{
 use tokio::{net::TcpListener, sync::mpsc};
 use tokio_util::sync::CancellationToken;
 
+#[path = "web/identities.rs"]
+mod identities;
+
 struct TempDir {
     path: PathBuf,
 }

@@ -1,0 +1,150 @@
+//! 按会话调度 Gateway 事件，按接收顺序确认本地检查点。
+
+use crate::{
+    bridge::{Bridge, events},
+    server::Hub,
+};
+use qbridge_qq::{
+    Dispatch, Envelope, Peer,
+    gateway::{GatewayAcknowledgement, GatewayStream},
+};
+use std::{collections::VecDeque, ops::ControlFlow, sync::Arc};
+use tokio::task::{Id, JoinSet};
+
+struct Entry {
+    peer: Option<Peer>,
+    barrier: bool,
+    envelope: Option<Envelope>,
+    reply: Option<Id>,
+    acknowledgement: Option<GatewayAcknowledgement>,
+}
+
+impl Entry {
+    fn done(&self) -> bool {
+        self.envelope.is_none() && self.reply.is_none()
+    }
+}
+
+/// 如果早先的命令还在回复，保留同会话的原事件。READY 和可能修改映射的
+/// 命令需要等之前的本地转换完成，并在本地变更生效之前阻挡之后的事件。
+fn next_ready(window: &VecDeque<Entry>) -> Option<usize> {
+    let mut waiting = false;
+    for (index, entry) in window.iter().enumerate() {
+        if entry.envelope.is_none() {
+            continue;
+        }
+        let busy = entry.peer.is_some()
+            && window
+                .iter()
+                .take(index)
+                .any(|prior| !prior.done() && prior.peer == entry.peer);
+        if !(busy || entry.barrier && waiting) {
+            return Some(index);
+        }
+        if entry.barrier {
+            break;
+        }
+        waiting = true;
+    }
+    None
+}
+
+pub(super) async fn pump(
+    mut stream: GatewayStream,
+    bridge: Arc<Bridge>,
+    hub: &Hub,
+    capacity: usize,
+) {
+    // 已完成但前面还有缺口的事件也占用位置。仅 QQ 回复在独立任务中等待 HTTP。
+    let capacity = capacity.clamp(1, 32);
+    let mut window = VecDeque::<Entry>::new();
+    let mut replies = JoinSet::new();
+    let mut open = true;
+    loop {
+        while window.front().is_some_and(Entry::done) {
+            if let Some(ack) = window.pop_front().and_then(|entry| entry.acknowledgement) {
+                ack.acknowledge().await;
+            }
+        }
+        if let Some(index) = next_ready(&window) {
+            let entry = &mut window[index];
+            let envelope = entry
+                .envelope
+                .take()
+                .expect("next_ready returns a waiting event");
+            match events::prepare(&bridge, envelope).await {
+                ControlFlow::Continue(Some(event)) => hub.publish(event),
+                ControlFlow::Continue(None) => {}
+                ControlFlow::Break(reply) => {
+                    let bridge = bridge.clone();
+                    entry.peer = Some(reply.peer.clone());
+                    let task = replies.spawn(async move { reply.send(&bridge).await });
+                    entry.reply = Some(task.id());
+                }
+            }
+            continue;
+        }
+        tokio::select! {
+            biased;
+            Some(result) = replies.join_next_with_id(), if !replies.is_empty() => {
+                let id = match result {
+                    Ok((id, ())) => id,
+                    Err(error) => {
+                        tracing::warn!(reason = %error, "identity command reply task stopped");
+                        error.id()
+                    }
+                };
+                if let Some(entry) = window.iter_mut().find(|entry| entry.reply == Some(id)) {
+                    entry.reply = None;
+                }
+            }
+            item = stream.next_dispatch(), if open && window.len() < capacity => {
+                let Some((envelope, acknowledgement)) = item else {
+                    open = false;
+                    continue;
+                };
+                let peer = if window.is_empty() {
+                    None
+                } else {
+                    dispatch_peer(&envelope.dispatch)
+                };
+                let barrier = !window.is_empty() && (bridge.may_change_mapping(&envelope.dispatch)
+                    || matches!(&envelope.dispatch, Dispatch::Unknown { t, .. } if t == "READY"));
+                window.push_back(Entry {
+                    peer,
+                    barrier,
+                    envelope: Some(envelope),
+                    reply: None,
+                    acknowledgement,
+                });
+            }
+            else => break,
+        }
+    }
+}
+
+fn dispatch_peer(dispatch: &Dispatch) -> Option<Peer> {
+    use qbridge_qq::{GroupOpenId, UserOpenId};
+    let group = |id: &str| GroupOpenId::new(id).ok().map(Peer::Group);
+    let user = |id: &str| UserOpenId::new(id).ok().map(Peer::User);
+    match dispatch {
+        Dispatch::C2cMessage(msg) => user(msg.author.user_openid()?),
+        Dispatch::GroupMessage(msg) | Dispatch::GroupAtMessage(msg) => group(&msg.group_openid),
+        Dispatch::FriendAdd(e)
+        | Dispatch::FriendDel(e)
+        | Dispatch::C2cMsgReceive(e)
+        | Dispatch::C2cMsgReject(e) => user(&e.openid),
+        Dispatch::GroupAddRobot(e)
+        | Dispatch::GroupDelRobot(e)
+        | Dispatch::GroupMsgReceive(e)
+        | Dispatch::GroupMsgReject(e) => group(&e.group_openid),
+        Dispatch::GroupMemberAdd(e) | Dispatch::GroupMemberRemove(e) => group(&e.group_openid),
+        Dispatch::GroupJoinRequest(e) => group(&e.group_openid),
+        Dispatch::Interaction(e) => match e.chat_type {
+            Some(1) => group(e.group_openid.as_deref()?),
+            Some(2) => user(e.user_openid.as_deref()?),
+            _ => None,
+        },
+        Dispatch::Unknown { .. } => None,
+    }
+}

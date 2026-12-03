@@ -3,6 +3,9 @@ use qbridge_qq::{Session, limits::GROUP_PASSIVE_WINDOW_SECS};
 use serde_json::{Value, json};
 use std::path::PathBuf;
 
+#[path = "store/images.rs"]
+mod images;
+
 fn event(time: i64, message: Value) -> Value {
     json!({
         "time": time,
@@ -92,12 +95,23 @@ async fn database_is_bound_to_its_app_id_and_schema_version() {
     ));
 
     let connection = rusqlite::Connection::open(&path).unwrap();
+    let version: i64 = connection
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(version, 20261203);
     connection.execute_batch("PRAGMA user_version=99;").unwrap();
     drop(connection);
-    assert!(matches!(
-        Store::open(&path, "app"),
-        Err(Error::SchemaVersion(99))
-    ));
+    let Err(error) = Store::open(&path, "app") else {
+        panic!("an unsupported schema must be rejected");
+    };
+    assert!(matches!(error, Error::SchemaVersion(99)));
+    assert!(error.to_string().contains("delete the database"));
+    let connection = rusqlite::Connection::open(&path).unwrap();
+    let version: i64 = connection
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(version, 99);
+    drop(connection);
     let _ = std::fs::remove_dir_all(path.parent().unwrap());
 }
 

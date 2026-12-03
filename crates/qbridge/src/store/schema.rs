@@ -1,7 +1,7 @@
 //! 数据库结构与内容写入辅助。
 
 use super::{Error, database};
-use rusqlite::{Connection, TransactionBehavior, params};
+use rusqlite::{Connection, Transaction, TransactionBehavior, params};
 use serde_json::Value;
 
 const SCHEMA_VERSION: i64 = 20261203;
@@ -97,6 +97,13 @@ fn initialize(connection: &mut Connection) -> Result<(), Error> {
              );
              CREATE INDEX message_expiry ON message(expires);
              CREATE INDEX message_reply ON message(scope, target, inbound, created DESC, id DESC);
+             CREATE TABLE message_image (
+                alias TEXT NOT NULL,
+                message_id INTEGER NOT NULL REFERENCES message(id) ON DELETE CASCADE,
+                url TEXT NOT NULL,
+                PRIMARY KEY(alias, message_id)
+             ) WITHOUT ROWID;
+             CREATE INDEX message_image_message ON message_image(message_id);
              CREATE TABLE gateway_session (
                 shard_id INTEGER PRIMARY KEY CHECK(shard_id>=0),
                 session_id TEXT NOT NULL,
@@ -147,8 +154,14 @@ pub(super) fn store_content(
     Ok(id)
 }
 
-pub(super) fn image_in(event: &Value, file: &str) -> Option<String> {
-    let segments = event.get("message")?.as_array()?;
+pub(super) fn index_images(
+    transaction: &Transaction<'_>,
+    id: i32,
+    event: &Value,
+) -> Result<(), Error> {
+    let Some(segments) = event.get("message").and_then(Value::as_array) else {
+        return Ok(());
+    };
     for segment in segments {
         if segment.get("type").and_then(Value::as_str) != Some("image") {
             continue;
@@ -156,21 +169,29 @@ pub(super) fn image_in(event: &Value, file: &str) -> Option<String> {
         let Some(data) = segment.get("data").and_then(Value::as_object) else {
             continue;
         };
-        let candidate = data
-            .get("file")
-            .and_then(Value::as_str)
-            .or_else(|| data.get("url").and_then(Value::as_str))?;
-        let url = data
-            .get("url")
-            .and_then(Value::as_str)
+        let file = data.get("file").and_then(Value::as_str);
+        let raw_url = data.get("url").and_then(Value::as_str);
+        let Some(url) = raw_url
             .filter(|url| is_http(url))
-            .or_else(|| is_http(candidate).then_some(candidate))?;
-        if candidate == file || data.get("url").and_then(Value::as_str) == Some(file) || url == file
+            .or_else(|| file.filter(|url| is_http(url)))
+        else {
+            continue;
+        };
+        // 保留同一消息内第一个命中的图片段。
+        let mut insert = transaction
+            .prepare_cached(
+                "INSERT INTO message_image(alias, message_id, url) VALUES (?1, ?2, ?3) \
+                 ON CONFLICT(alias, message_id) DO NOTHING",
+            )
+            .map_err(database)?;
+        for alias in [file, raw_url.filter(|alias| Some(*alias) != file)]
+            .into_iter()
+            .flatten()
         {
-            return Some(url.to_owned());
+            insert.execute(params![alias, id, url]).map_err(database)?;
         }
     }
-    None
+    Ok(())
 }
 
 fn is_http(value: &str) -> bool {

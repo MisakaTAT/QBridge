@@ -345,143 +345,49 @@ pub fn plan(
         }
     }
 
-    if active && reply.is_some() {
-        return Err(ActionError::Unsupported(
-            UnsupportedKind::MessageCombination,
-        ));
-    }
-    if card.is_some()
-        && (!text.is_empty()
-            || media.is_some()
-            || markdown.is_some()
-            || ark.is_some()
-            || input_notify.is_some()
-            || !nodes.is_empty())
+    let standalone = [
+        markdown.is_some(),
+        card.is_some(),
+        ark.is_some(),
+        input_notify.is_some(),
+        !nodes.is_empty(),
+    ]
+    .into_iter()
+    .filter(|present| *present)
+    .count();
+    // 独立正文不能与文字混排。富媒体和流式消息可以带文字，但不能互相混用。
+    let body_count = standalone + usize::from(media.is_some()) + usize::from(stream.is_some());
+    let private_only = stream.is_some() || input_notify.is_some() || wakeup;
+    if body_count > 1
+        || (standalone > 0 && !text.is_empty())
+        || (keyboard.is_some() && markdown.is_none())
+        || (matches!(target, Target::Group(_)) && private_only)
+        || (reply.is_some() && (active || wakeup || stream.is_some()))
+        || (stream.is_some() && inline_images)
     {
         return Err(ActionError::Unsupported(
             UnsupportedKind::MessageCombination,
         ));
     }
-    if ark.is_some()
-        && (!text.is_empty()
-            || media.is_some()
-            || markdown.is_some()
-            || keyboard.is_some()
-            || card.is_some()
-            || input_notify.is_some()
-            || stream.is_some()
-            || !nodes.is_empty())
-    {
-        return Err(ActionError::Unsupported(
-            UnsupportedKind::MessageCombination,
-        ));
-    }
-    if input_notify.is_some()
-        && (matches!(target, Target::Group(_))
-            || !text.is_empty()
-            || media.is_some()
-            || markdown.is_some()
-            || card.is_some()
-            || ark.is_some()
-            || !nodes.is_empty())
-    {
-        return Err(ActionError::Unsupported(
-            UnsupportedKind::MessageCombination,
-        ));
-    }
-    if stream.is_some()
-        && (matches!(target, Target::Group(_))
-            || media.is_some()
-            || inline_images
-            || markdown.is_some()
-            || card.is_some()
-            || ark.is_some()
-            || input_notify.is_some()
-            || !nodes.is_empty()
-            || reply.is_some())
-    {
-        return Err(ActionError::Unsupported(
-            UnsupportedKind::MessageCombination,
-        ));
-    }
-    if wakeup {
-        if !matches!(target, Target::Private(_)) || reply.is_some() {
-            return Err(ActionError::Unsupported(
-                UnsupportedKind::MessageCombination,
-            ));
-        }
-        active = true;
-    }
-    if keyboard.is_some() && markdown.is_none() {
-        return Err(ActionError::Unsupported(
-            UnsupportedKind::MessageCombination,
-        ));
-    }
-    if markdown.is_some() && (!text.is_empty() || media.is_some()) {
-        return Err(ActionError::Unsupported(
-            UnsupportedKind::MessageCombination,
-        ));
-    }
-    if !nodes.is_empty() {
-        if !text.is_empty() || media.is_some() || markdown.is_some() {
-            return Err(ActionError::Unsupported(
-                UnsupportedKind::MessageCombination,
-            ));
-        }
-        return Ok(Plan {
-            body: Body::Forward { nodes },
-            reply,
-            active,
-            wakeup,
-        });
-    }
-    if let Some(state) = stream {
+    let body = if !nodes.is_empty() {
+        Body::Forward { nodes }
+    } else if let Some(state) = stream {
         if text.is_empty() {
             return Err(ActionError::BadParam("stream message requires text".into()));
         }
-        return Ok(Plan {
-            body: Body::Stream { state, text },
-            reply,
-            active,
-            wakeup,
-        });
-    }
-    if let Some(card) = card {
-        return Ok(Plan {
-            body: Body::Card(card),
-            reply,
-            active,
-            wakeup,
-        });
-    }
-    if let Some(ark) = ark {
-        return Ok(Plan {
-            body: Body::Ark(ark),
-            reply,
-            active,
-            wakeup,
-        });
-    }
-    if let Some((input_type, input_second)) = input_notify {
-        return Ok(Plan {
-            body: Body::InputNotify {
-                input_type,
-                input_second,
-            },
-            reply,
-            active,
-            wakeup,
-        });
-    }
-    if let Some(markdown) = markdown {
-        return Ok(Plan {
-            body: Body::Markdown { markdown, keyboard },
-            reply,
-            active,
-            wakeup,
-        });
-    }
-    if let Some(media) = media {
+        Body::Stream { state, text }
+    } else if let Some(card) = card {
+        Body::Card(card)
+    } else if let Some(ark) = ark {
+        Body::Ark(ark)
+    } else if let Some((input_type, input_second)) = input_notify {
+        Body::InputNotify {
+            input_type,
+            input_second,
+        }
+    } else if let Some(markdown) = markdown {
+        Body::Markdown { markdown, keyboard }
+    } else if let Some(media) = media {
         if inline_images
             || text
                 .iter()
@@ -491,30 +397,27 @@ pub fn plan(
                 UnsupportedKind::MessageCombination,
             ));
         }
-        return Ok(Plan {
-            body: Body::Media { media, text },
-            reply,
-            active,
-            wakeup,
-        });
-    }
-    if text.is_empty() {
-        return Err(ActionError::BadParam(
-            "message must contain text, media, markdown or a forward node".into(),
-        ));
-    }
-    let format = if inline_images || text.iter().any(|part| matches!(part, TextPart::At(_))) {
-        TextFormat::Markdown
+        Body::Media { media, text }
     } else {
-        TextFormat::Plain
-    };
-    Ok(Plan {
-        body: Body::Text {
+        if text.is_empty() {
+            return Err(ActionError::BadParam(
+                "message must contain text, media, markdown or a forward node".into(),
+            ));
+        }
+        let format = if inline_images || text.iter().any(|part| matches!(part, TextPart::At(_))) {
+            TextFormat::Markdown
+        } else {
+            TextFormat::Plain
+        };
+        Body::Text {
             parts: text,
             format,
-        },
+        }
+    };
+    Ok(Plan {
+        body,
         reply,
-        active,
+        active: active || wakeup,
         wakeup,
     })
 }

@@ -13,8 +13,7 @@ use futures_util::StreamExt;
 use qbridge_ob11::event::LifecycleType;
 use qbridge_ob11::{Action, Call};
 use qbridge_qq::{
-    Client, Envelope, GatewayConfig, SessionStore, Webhook, WebhookConfig,
-    gateway::{GatewayAcknowledgement, GatewayStream},
+    Client, GatewayConfig, SessionStore, Webhook, WebhookConfig, gateway::GatewayStream,
     webhook::WebhookStream,
 };
 use serde_json::Value;
@@ -26,6 +25,8 @@ use std::{
 };
 use tokio::{net::TcpListener, sync::mpsc};
 use tokio_util::sync::CancellationToken;
+
+mod gateway;
 
 pub type AppError = Box<dyn std::error::Error + Send + Sync>;
 
@@ -471,13 +472,6 @@ impl Source {
             Self::Webhook(stream) => stream.online(),
         }
     }
-
-    async fn next(&mut self) -> Option<(Envelope, Option<GatewayAcknowledgement>)> {
-        match self {
-            Self::Gateway(stream) => stream.next_dispatch().await,
-            Self::Webhook(stream) => stream.next().await.map(|envelope| (envelope, None)),
-        }
-    }
 }
 
 async fn run_once(
@@ -588,26 +582,27 @@ async fn run_once(
     let pump_hub = hub.clone();
     let pump_bridge = bridge.clone();
     let pump_cancel = cancel.clone();
+    let capacity = config.limits.queue_capacity;
     let source_task = tokio::spawn(async move {
         let hub_cancel = pump_hub.cancellation();
-        let mut source = source;
-        loop {
-            tokio::select! {
-                _ = pump_cancel.cancelled() => break,
-                _ = hub_cancel.cancelled() => break,
-                envelope = source.next() => {
-                    let Some((envelope, acknowledgement)) = envelope else {
-                        let _ = source_end_tx.try_send(());
-                        break;
-                    };
-                    if let Some(event) = pump_bridge.translate(envelope).await {
-                        pump_hub.publish(event);
-                    }
-                    if let Some(acknowledgement) = acknowledgement {
-                        acknowledgement.acknowledge().await;
+        let pump = async {
+            match source {
+                Source::Gateway(stream) => {
+                    gateway::pump(stream, pump_bridge, &pump_hub, capacity).await
+                }
+                Source::Webhook(mut stream) => {
+                    while let Some(envelope) = stream.next().await {
+                        if let Some(event) = pump_bridge.translate(envelope).await {
+                            pump_hub.publish(event);
+                        }
                     }
                 }
             }
+        };
+        tokio::select! {
+            _ = pump_cancel.cancelled() => {},
+            _ = hub_cancel.cancelled() => {},
+            () = pump => { let _ = source_end_tx.try_send(()); },
         }
     });
     let cleanup_store = store.clone();

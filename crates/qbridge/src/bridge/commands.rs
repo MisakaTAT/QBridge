@@ -520,21 +520,39 @@ fn is_self_group_target(target: &MentionTarget, sender_openid: &str) -> bool {
     }
 }
 
-/// 若私聊消息命中已启用的内置指令，直接回复并返回 `true`（不再转发给下游 OB11）。
-pub(super) async fn try_handle_c2c(bridge: &Bridge, message: &C2cMessage) -> bool {
+impl Bridge {
+    /// 快速排除不会改变身份映射的普通事件。允许保守地等待包含命令名的普通文本。
+    pub(crate) fn may_change_mapping(&self, dispatch: &qbridge_qq::Dispatch) -> bool {
+        if !self.identity_commands.register_mapping {
+            return false;
+        }
+        let content = match dispatch {
+            qbridge_qq::Dispatch::C2cMessage(message) => &message.content,
+            qbridge_qq::Dispatch::GroupAtMessage(message)
+            | qbridge_qq::Dispatch::GroupMessage(message) => &message.content,
+            _ => return false,
+        };
+        content.contains(&self.identity_commands.register_mapping_command)
+    }
+}
+
+/// 若私聊消息命中已启用的内置指令，先应用本地变更，再返回待发送的被动回复。
+pub(super) async fn prepare_c2c(
+    bridge: &Bridge,
+    message: &C2cMessage,
+) -> Result<Option<CommandReply>, String> {
     if !bridge.identity_commands.any_enabled() {
-        return false;
+        return Ok(None);
     }
     let Some(user_openid) = message.author.user_openid() else {
-        return false;
+        return Ok(None);
     };
     let tokens = tokenize(&message.content, None);
     if match_command(&tokens, &bridge.identity_commands).is_none() {
-        return false;
+        return Ok(None);
     }
     let Ok(user) = UserOpenId::new(user_openid) else {
-        tracing::warn!("identity command skipped: invalid C2C reply peer");
-        return true;
+        return Err("identity command has invalid C2C reply peer".into());
     };
     let is_admin = bridge
         .identity_commands
@@ -559,29 +577,34 @@ pub(super) async fn try_handle_c2c(bridge: &Bridge, message: &C2cMessage) -> boo
                 execute_unregister(bridge, IdentityKind::User, user_openid).await
             }
             Some(Err(ParseCommandError::Usage(message))) => message,
-            None => return false,
+            None => return Ok(None),
         }
     };
-    send_passive_reply(bridge, &Peer::User(user), &message.id, reply).await;
-    true
+    Ok(Some(CommandReply {
+        peer: Peer::User(user),
+        msg_id: message.id.clone(),
+        content: reply,
+    }))
 }
 
-/// 若群聊消息命中已启用的内置指令，直接回复并返回 `true`（不再转发给下游 OB11）。
-pub(super) async fn try_handle_group(bridge: &Bridge, message: &GroupMessage) -> bool {
+/// 若群聊消息命中已启用的内置指令，先应用本地变更，再返回待发送的被动回复。
+pub(super) async fn prepare_group(
+    bridge: &Bridge,
+    message: &GroupMessage,
+) -> Result<Option<CommandReply>, String> {
     if !bridge.identity_commands.any_enabled() {
-        return false;
+        return Ok(None);
     }
     let Some(sender_openid) = message.author.member_openid() else {
-        return false;
+        return Ok(None);
     };
     let bot_id = bridge.state.bot_id().await;
     let tokens = tokenize(&message.content, bot_id.as_deref());
     if match_command(&tokens, &bridge.identity_commands).is_none() {
-        return false;
+        return Ok(None);
     }
     let Ok(group) = GroupOpenId::new(&message.group_openid) else {
-        tracing::warn!("identity command skipped: invalid group reply peer");
-        return true;
+        return Err("identity command has invalid group reply peer".into());
     };
     let event_mentions = extract_event_mentions(&message.mentions, bot_id.as_deref());
     let is_admin = bridge
@@ -655,11 +678,14 @@ pub(super) async fn try_handle_group(bridge: &Bridge, message: &GroupMessage) ->
                 }
             }
             Some(Err(ParseCommandError::Usage(message))) => message,
-            None => return false,
+            None => return Ok(None),
         }
     };
-    send_passive_reply(bridge, &Peer::Group(group), &message.id, reply).await;
-    true
+    Ok(Some(CommandReply {
+        peer: Peer::Group(group),
+        msg_id: message.id.clone(),
+        content: reply,
+    }))
 }
 
 async fn execute_register(
@@ -746,9 +772,17 @@ async fn execute_unregister(bridge: &Bridge, kind: IdentityKind, openid: &str) -
     }
 }
 
-async fn send_passive_reply(bridge: &Bridge, peer: &Peer, msg_id: &str, content: String) {
-    let body = OutgoingMessage::text(content).passive(msg_id, 1);
-    if let Err(error) = bridge.qq.send_message(peer, &body).await {
-        tracing::warn!(reason = %error.log_detail(), "failed to send identity command reply");
+pub(crate) struct CommandReply {
+    pub(crate) peer: Peer,
+    msg_id: String,
+    content: String,
+}
+
+impl CommandReply {
+    pub(crate) async fn send(self, bridge: &Bridge) {
+        let body = OutgoingMessage::text(self.content).passive(&self.msg_id, 1);
+        if let Err(error) = bridge.qq.send_message(&self.peer, &body).await {
+            tracing::warn!(reason = %error.log_detail(), "failed to send identity command reply");
+        }
     }
 }

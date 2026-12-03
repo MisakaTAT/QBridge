@@ -571,7 +571,8 @@ fn upsert_profile(
                     ELSE NULL
                 END,
                 updated_at = excluded.updated_at,
-                expires_at = excluded.expires_at",
+                expires_at = excluded.expires_at
+            WHERE excluded.updated_at >= profile_cache.updated_at",
             params![
                 app_id,
                 profile.entity_id,
@@ -796,6 +797,13 @@ pub struct IdentityRecord {
     pub external_id: String,
     pub first_seen: i64,
     pub last_seen: i64,
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct KnownIdentity {
+    pub entity_id: i64,
+    pub kind: String,
+    pub openid: String,
 }
 
 #[derive(Debug, Default)]
@@ -1486,6 +1494,37 @@ impl Store {
         Ok(removed)
     }
 
+    /// 以现有 identity_entity 索引的稳定顺序读取一页，搜索词按字面子串匹配。
+    pub(crate) async fn known_identities(
+        &self,
+        search: String,
+        offset: i64,
+        limit: u32,
+    ) -> Result<Vec<KnownIdentity>, Error> {
+        let app_id = self.app_id.clone();
+        self.call(move |connection| {
+            let mut statement = connection
+                .prepare_cached(
+                    "SELECT entity_id, target_kind, external_id FROM identity WHERE app_id=?1 \
+                     AND (?2='' OR instr(lower(external_id), lower(?2)) > 0 \
+                          OR instr(CAST(entity_id AS TEXT), ?2) > 0) \
+                     ORDER BY target_kind, entity_id, id LIMIT ?3 OFFSET ?4",
+                )
+                .map_err(database)?;
+            let rows = statement
+                .query_map(params![app_id.as_ref(), search, limit, offset], |row| {
+                    Ok(KnownIdentity {
+                        entity_id: row.get(0)?,
+                        kind: row.get(1)?,
+                        openid: row.get(2)?,
+                    })
+                })
+                .map_err(database)?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(database)
+        })
+        .await
+    }
+
     /// 导出全部身份映射，用于调试和运维。
     pub async fn export_identities(&self) -> Result<Vec<IdentityRecord>, Error> {
         let app_id = self.app_id.to_string();
@@ -1740,6 +1779,7 @@ impl Store {
                 return Ok(None);
             }
             let id = schema::store_content(&transaction, &content)?;
+            schema::index_images(&transaction, id, &content)?;
             transaction.commit().map_err(database)?;
             Ok(Some(id))
         })
@@ -2081,23 +2121,15 @@ impl Store {
     pub async fn image_url(&self, file: &str, now: i64) -> Result<Option<String>, Error> {
         let file = file.to_owned();
         self.call(move |connection| {
-            let mut statement = connection
-                .prepare(
-                    "SELECT content FROM message WHERE inbound=1 AND expires>?1 \
-                     ORDER BY id DESC LIMIT 1000",
+            connection
+                .query_row(
+                    "SELECT i.url FROM message_image i JOIN message m ON m.id=i.message_id \
+                     WHERE i.alias=?1 AND m.expires>?2 ORDER BY i.message_id DESC LIMIT 1",
+                    params![file, now],
+                    |row| row.get(0),
                 )
-                .map_err(database)?;
-            let rows = statement
-                .query_map(params![now], |row| row.get::<_, String>(0))
-                .map_err(database)?;
-            for row in rows {
-                let content = row.map_err(database)?;
-                let value: Value = serde_json::from_str(&content)?;
-                if let Some(url) = schema::image_in(&value, &file) {
-                    return Ok(Some(url));
-                }
-            }
-            Ok(None)
+                .optional()
+                .map_err(database)
         })
         .await
     }

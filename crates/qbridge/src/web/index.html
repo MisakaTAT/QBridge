@@ -517,7 +517,7 @@
           <div class="bg-white border border-stone-200 rounded-xl p-5 mb-6">
             <div class="flex items-center justify-between gap-3 mb-3">
               <h3 class="font-medium text-stone-900">已发现的 OpenID</h3>
-              <input id="map-search" type="text" placeholder="搜索 OpenID 或 ID"
+              <input id="map-search" type="search" aria-label="搜索 OpenID 或 ID" placeholder="搜索 OpenID 或 ID"
                 class="w-48 h-8 px-2.5 rounded-lg border border-stone-300 text-xs" />
             </div>
             <div class="overflow-x-auto">
@@ -532,6 +532,11 @@
                 </thead>
                 <tbody id="map-known" class="divide-y divide-stone-100"></tbody>
               </table>
+            </div>
+            <div class="mt-3 flex items-center justify-end gap-3 text-xs">
+              <span id="map-range" aria-live="polite" class="mr-auto text-stone-500"></span>
+              <button type="button" id="map-prev" disabled class="rounded-lg border border-stone-300 px-3 py-1.5 disabled:opacity-40">上一页</button>
+              <button type="button" id="map-next" disabled class="rounded-lg border border-stone-300 px-3 py-1.5 disabled:opacity-40">下一页</button>
             </div>
           </div>
 
@@ -723,7 +728,9 @@
       let statusTimer;
       let refreshingStatus = false;
       let configResp = null;
-      let mappings = null;
+      const knownPageSize = 50;
+      let knownOffset = 0;
+      let knownRequest, boundRequest, searchTimer;
       let rws = [];
       let posts = [];
       let dirty = false;
@@ -767,6 +774,7 @@
         for (const v of ["login", "init", "app"]) $("view-" + v).hidden = v !== name;
         clearInterval(statusTimer);
         if (name === "app") statusTimer = setInterval(refreshStatus, 5000);
+        else cancelMappingRequests();
       }
 
       /* ---------- 密钥字段组件 ---------- */
@@ -1072,7 +1080,7 @@
         markDirty();
       });
       $("settings-root").addEventListener("change", (e) => {
-        if (e.target.closest("#map-form, #sys-pwd-form")) return;
+        if (e.target.closest("#map-form, #sys-pwd-form, #map-search")) return;
         syncVisibility();
         markDirty();
       });
@@ -1203,7 +1211,7 @@
       }
 
       /* ---------- 映射管理 ---------- */
-      function renderMappings() {
+      function renderMappings(mappings) {
         $("map-file").textContent = mappings.mapping_file;
         const bound = [
           ...(mappings.groups || []).map((x) => ({ ...x, kind: "group" })),
@@ -1221,17 +1229,13 @@
               </td>
             </tr>`).join("")
           : '<tr><td colspan="4" class="py-6 text-center text-xs text-stone-400">暂无自定义映射</td></tr>';
-        renderKnown();
       }
 
-      function renderKnown() {
-        if (!mappings) return;
-        const q = ($("map-search").value || "").trim().toLowerCase();
-        const all = mappings.known_identities || [];
-        const list = all.filter((x) => !q || x.openid.toLowerCase().includes(q) || String(x.entity_id).includes(q));
-        const emptyMsg = status.mode === "running"
-          ? (all.length ? "没有匹配的记录" : "收到消息后将自动显示见过的 OpenID")
-          : "服务运行后可见";
+      function mappingRowMessage(text) {
+        return `<tr><td colspan="4" class="py-6 text-center text-xs text-stone-500">${esc(text)}</td></tr>`;
+      }
+
+      function renderKnown(list, emptyMsg) {
         $("map-known").innerHTML = list.length
           ? list.map((x) => {
             const k = x.kind === "group" ? "group" : "user";
@@ -1246,10 +1250,76 @@
               </td>
             </tr>`;
           }).join("")
-          : `<tr><td colspan="4" class="py-6 text-center text-xs text-stone-400">${emptyMsg}</td></tr>`;
+          : mappingRowMessage(emptyMsg);
       }
 
-      $("map-search").addEventListener("input", renderKnown);
+      function mappingsVisible() {
+        return !$("view-app").hidden && configResp && location.hash === "#mappings";
+      }
+
+      function cancelMappingRequests() {
+        clearTimeout(searchTimer);
+        knownRequest?.abort();
+        boundRequest?.abort();
+      }
+
+      async function loadBound() {
+        boundRequest?.abort();
+        boundRequest = new AbortController();
+        const { signal } = boundRequest;
+        $("map-file").textContent = "—";
+        $("map-bound").innerHTML = mappingRowMessage("正在加载映射…");
+        try {
+          const mappings = await api("/api/mappings?include_known=false", { signal });
+          if (!signal.aborted) renderMappings(mappings);
+        } catch (err) {
+          if (signal.aborted) return;
+          if (err instanceof Unauthorized) return toLogin();
+          $("map-bound").innerHTML = mappingRowMessage(err.message);
+        }
+      }
+
+      async function loadKnown(offset = 0) {
+        clearTimeout(searchTimer);
+        knownRequest?.abort();
+        if (!mappingsVisible()) return;
+        knownRequest = new AbortController();
+        const { signal } = knownRequest;
+        const q = $("map-search").value.trim();
+        const params = new URLSearchParams({ q, offset, limit: knownPageSize });
+        knownOffset = offset;
+        $("map-prev").disabled = $("map-next").disabled = true;
+        $("map-range").textContent = "";
+        $("map-known").innerHTML = mappingRowMessage("正在加载身份…");
+        try {
+          const page = await api("/api/mappings/identities?" + params, { signal });
+          if (signal.aborted) return;
+          const rows = page.known_identities;
+          const empty = status.mode !== "running" ? "服务运行后可见"
+            : (q || offset ? "没有匹配的记录" : "收到消息后将自动显示见过的 OpenID");
+          renderKnown(rows, empty);
+          if (rows.length) $("map-range").textContent = `第 ${offset + 1}–${offset + rows.length} 条`;
+          $("map-next").disabled = !page.has_more;
+        } catch (err) {
+          if (signal.aborted) return;
+          if (err instanceof Unauthorized) return toLogin();
+          $("map-known").innerHTML = mappingRowMessage(err.message);
+        }
+        $("map-prev").disabled = offset === 0;
+      }
+
+      async function refreshMappings() {
+        if (mappingsVisible()) await Promise.all([loadBound(), loadKnown()]);
+      }
+
+      $("map-search").addEventListener("input", () => {
+        knownRequest?.abort();
+        clearTimeout(searchTimer);
+        $("map-prev").disabled = $("map-next").disabled = true;
+        searchTimer = setTimeout(() => loadKnown(), 250);
+      });
+      $("map-prev").addEventListener("click", () => loadKnown(Math.max(0, knownOffset - knownPageSize)));
+      $("map-next").addEventListener("click", () => loadKnown(knownOffset + knownPageSize));
 
       document.querySelector('[data-page="mappings"]').addEventListener("click", async (e) => {
         const fill = e.target.closest("[data-fill]");
@@ -1269,8 +1339,7 @@
               body: JSON.stringify({ kind: unbind.dataset.kind, openid: unbind.dataset.openid }),
             });
             toast("已解除映射");
-            mappings = await api("/api/mappings");
-            renderMappings();
+            await refreshMappings();
           } catch (err) {
             if (err instanceof Unauthorized) return toLogin();
             toast(err.message, true);
@@ -1292,8 +1361,7 @@
           $("map-openid").value = "";
           $("map-id").value = "";
           toast("绑定已生效");
-          mappings = await api("/api/mappings");
-          renderMappings();
+          await refreshMappings();
         } catch (err) {
           if (err instanceof Unauthorized) return toLogin();
           toast(err.message, true);
@@ -1446,6 +1514,8 @@
           a.classList.toggle("text-stone-900", active);
           a.classList.toggle("font-medium", active);
         });
+        if (page === "mappings") return refreshMappings();
+        cancelMappingRequests();
       }
 
       window.addEventListener("hashchange", route);
@@ -1466,23 +1536,14 @@
         }
         showView("app");
         renderOverview();
-        try {
-          mappings = await api("/api/mappings");
-          renderMappings();
-        } catch (err) {
-          if (err instanceof Unauthorized) throw err;
-          mappings = null;
-          $("map-file").textContent = "—";
-          const row = `<tr><td colspan="4" class="py-3 text-red-600">${esc(err.message)}</td></tr>`;
-          $("map-bound").innerHTML = $("map-known").innerHTML = row;
-        }
         if (!dirty) fillSettings(c.config);
-        route();
+        await route();
       }
 
       async function toLogin(msg = "") {
         token = "";
         configResp = null;
+        $("map-search").value = "";
         sessionStorage.removeItem(TOKEN_KEY);
         $("login-error").hidden = !msg;
         $("login-error").textContent = msg;
