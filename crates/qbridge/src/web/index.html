@@ -10,6 +10,28 @@
     body {
       font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
     }
+    #view-app:has([data-page="logs"]:not([hidden])) {
+      height: 100dvh;
+      min-height: 0;
+    }
+    #view-app:has([data-page="logs"]:not([hidden])) > aside {
+      flex-shrink: 0;
+    }
+    #view-app:has([data-page="logs"]:not([hidden])) > main {
+      display: flex;
+      min-height: 0;
+      max-width: none;
+      padding: clamp(0.5rem, 2vw, 1rem);
+    }
+    #view-app:has([data-page="logs"]:not([hidden])) #savebar {
+      display: none;
+    }
+    #log-lines .log-level { font-weight: 600; }
+    #log-lines .log-error { color: #fca5a5; }
+    #log-lines .log-warn { color: #fcd34d; }
+    #log-lines .log-info { color: #86efac; }
+    #log-lines .log-debug { color: #93c5fd; }
+    #log-lines .log-trace { color: #d8b4fe; }
   </style>
 </head>
 <body class="bg-stone-50 text-stone-900 antialiased text-sm leading-relaxed">
@@ -191,6 +213,7 @@
         <a href="#qq" class="nav-link px-3 py-2 rounded-lg text-stone-600 hover:text-stone-900 hover:bg-stone-100 whitespace-nowrap">QQ 官方</a>
         <a href="#onebot" class="nav-link px-3 py-2 rounded-lg text-stone-600 hover:text-stone-900 hover:bg-stone-100 whitespace-nowrap">OneBot 接入</a>
         <a href="#mappings" class="nav-link px-3 py-2 rounded-lg text-stone-600 hover:text-stone-900 hover:bg-stone-100 whitespace-nowrap">ID 映射</a>
+        <a href="#logs" class="nav-link px-3 py-2 rounded-lg text-stone-600 hover:text-stone-900 hover:bg-stone-100 whitespace-nowrap">日志</a>
         <a href="#system" class="nav-link px-3 py-2 rounded-lg text-stone-600 hover:text-stone-900 hover:bg-stone-100 whitespace-nowrap">面板与高级</a>
       </nav>
 
@@ -706,6 +729,31 @@
         </section>
 
       </div>
+
+      <section data-page="logs" class="flex flex-1 min-w-0 min-h-0 flex-col gap-3" hidden>
+        <div class="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h2 class="text-xl font-semibold text-stone-900">日志</h2>
+            <p class="mt-0.5 text-xs text-stone-500">最近 500 条运行日志，每 5 秒刷新。</p>
+          </div>
+          <form id="log-level-form" class="flex flex-wrap items-center gap-3">
+            <label for="log-level" class="text-sm font-medium text-stone-800">日志级别</label>
+            <select id="log-level" class="h-9 px-2 rounded-lg border border-stone-300 bg-white font-mono text-sm">
+              <option value="off">OFF</option>
+              <option value="error">ERROR</option>
+              <option value="warn">WARN</option>
+              <option value="info" selected>INFO</option>
+              <option value="debug">DEBUG</option>
+              <option value="trace">TRACE</option>
+            </select>
+            <button id="log-level-save" type="submit" disabled
+              class="h-9 px-3 rounded-lg bg-stone-900 text-white text-xs font-medium hover:bg-stone-800 disabled:opacity-50 cursor-pointer">立即应用</button>
+          </form>
+        </div>
+        <p id="log-error" role="status" class="text-xs text-red-700" hidden></p>
+        <pre id="log-lines" tabindex="0" aria-label="最近的运行日志"
+          class="flex-1 min-h-0 overflow-auto whitespace-pre-wrap break-all rounded-xl bg-stone-900 border border-stone-800 p-4 text-xs leading-relaxed text-stone-100"></pre>
+      </section>
     </main>
 
     <!-- 底部保存栏（仅在有未保存改动时出现） -->
@@ -737,7 +785,7 @@
   <script>
     (() => {
       const TOKEN_KEY = "qbridge_web_token";
-      const PAGES = ["overview", "qq", "onebot", "mappings", "system"];
+      const PAGES = ["overview", "qq", "onebot", "mappings", "logs", "system"];
       const $ = (id) => document.getElementById(id);
       const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
       const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -746,6 +794,8 @@
       let status = null;
       let statusTimer;
       let refreshingStatus = false;
+      let refreshingLogs = false;
+      let loadedLogs = false;
       let configResp = null;
       const knownPageSize = 50;
       let knownOffset = 0;
@@ -792,9 +842,84 @@
       function showView(name) {
         for (const v of ["login", "init", "app"]) $("view-" + v).hidden = v !== name;
         clearInterval(statusTimer);
-        if (name === "app") statusTimer = setInterval(refreshStatus, 5000);
-        else cancelMappingRequests();
+        if (name === "app") {
+          statusTimer = setInterval(() => {
+            refreshStatus();
+            refreshLogs();
+          }, 5000);
+        } else {
+          cancelMappingRequests();
+          loadedLogs = false;
+          $("log-lines").textContent = "";
+          $("log-level-save").disabled = true;
+        }
       }
+
+      function logsVisible() {
+        return location.hash === "#logs" && !document.hidden && !$("view-app").hidden;
+      }
+
+      function renderLogLines(log, lines) {
+        const content = document.createDocumentFragment();
+        for (const [index, line] of lines.entries()) {
+          if (index > 0) content.append("\n");
+          const prefix = /^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} +)(ERROR|WARN|INFO|DEBUG|TRACE)(?= )/.exec(line);
+          if (!prefix) {
+            content.append(line);
+            continue;
+          }
+          const level = document.createElement("span");
+          level.className = `log-level log-${prefix[2].toLowerCase()}`;
+          level.textContent = prefix[2];
+          content.append(prefix[1], level, line.slice(prefix[0].length));
+        }
+        log.replaceChildren(lines.length ? content : "暂无日志");
+      }
+
+      async function refreshLogs() {
+        if (!logsVisible() || refreshingLogs) return;
+        refreshingLogs = true;
+        const session = configResp;
+        try {
+          const data = await api("/api/logs", { cache: "no-store" });
+          if (configResp !== session || !logsVisible()) return;
+          const log = $("log-lines");
+          const scrollTop = log.scrollTop;
+          const atBottom = log.scrollHeight - log.clientHeight - scrollTop < 10;
+          renderLogLines(log, data.lines);
+          log.scrollTop = atBottom ? log.scrollHeight : scrollTop;
+          $("log-error").hidden = true;
+          if (!loadedLogs) {
+            $("log-level").value = data.level;
+            $("log-level-save").disabled = false;
+            loadedLogs = true;
+          }
+        } catch (err) {
+          if (configResp !== session || !logsVisible()) return;
+          if (err instanceof Unauthorized) return toLogin("密码已失效，请重新登录。");
+          $("log-error").textContent = err.message;
+          $("log-error").hidden = false;
+        } finally {
+          refreshingLogs = false;
+        }
+      }
+
+      $("log-level-form").addEventListener("submit", async (event) => {
+        event.preventDefault();
+        const button = $("log-level-save");
+        button.disabled = true;
+        try {
+          const level = $("log-level").value;
+          await api("/api/logs/level", { method: "PUT", body: JSON.stringify({ level }) });
+          toast("日志级别已生效");
+          await refreshLogs();
+        } catch (err) {
+          if (err instanceof Unauthorized) return toLogin("密码已失效，请重新登录。");
+          toast(err.message, true);
+        } finally {
+          button.disabled = !loadedLogs;
+        }
+      });
 
       /* ---------- 密钥字段组件 ---------- */
       function mountSecret(name, field) {
@@ -1537,6 +1662,11 @@
         });
         if (page === "mappings") return refreshMappings();
         cancelMappingRequests();
+        if (page === "logs") {
+          loadedLogs = false;
+          $("log-level-save").disabled = true;
+          return refreshLogs();
+        }
       }
 
       window.addEventListener("hashchange", route);

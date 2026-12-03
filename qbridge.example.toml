@@ -98,6 +98,16 @@ profile_ttl_secs = 600                     # 群成员资料缓存时长（秒�
 stream_ttl_secs = 300                      # 单聊流式消息会话空闲超时（秒）
 cleanup_interval_secs = 60                 # 定期清理过期缓存间隔（秒）
 
+# ---- 日志 ----
+[logging]
+level = "info"                            # off | error | warn | info | debug | trace，默认 info
+
+[logging.file]
+enabled = true                            # 同时写入控制台和文件
+directory = "data/logs"                   # 日志目录
+rotation = "daily"                        # daily 按天 | hourly 按小时（UTC）
+max_files = 7                             # 保留文件数（含当前文件）
+
 # ---- Web 管理面板（可选）----
 # 配置文件不存在时，QBridge 会自动进入 Web 初始化模式（监听 QBRIDGE_WEB_BIND 或 127.0.0.1:5780）。
 # 省略整个 [web] 段时默认关闭（可用环境变量 QBRIDGE_WEB_ENABLED=true 开启）。

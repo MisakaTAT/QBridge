@@ -68,8 +68,75 @@ pub struct Config {
     pub limits: Limits,
     #[serde(default)]
     pub cache: CacheConfig,
+    #[serde(default, skip_serializing_if = "LoggingConfig::is_default")]
+    pub logging: LoggingConfig,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub web: Option<WebConfig>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct LoggingConfig {
+    pub level: LogLevel,
+    pub file: LogFileConfig,
+}
+
+impl LoggingConfig {
+    fn is_default(&self) -> bool {
+        self == &Self::default()
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LogLevel {
+    Off,
+    Error,
+    Warn,
+    #[default]
+    Info,
+    Debug,
+    Trace,
+}
+
+impl LogLevel {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Error => "error",
+            Self::Warn => "warn",
+            Self::Info => "info",
+            Self::Debug => "debug",
+            Self::Trace => "trace",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct LogFileConfig {
+    pub enabled: bool,
+    pub directory: PathBuf,
+    pub rotation: LogRotation,
+    pub max_files: std::num::NonZeroUsize,
+}
+
+impl Default for LogFileConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            directory: PathBuf::from("data/logs"),
+            rotation: LogRotation::Daily,
+            max_files: std::num::NonZeroUsize::new(7).unwrap(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LogRotation {
+    Hourly,
+    Daily,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -529,6 +596,7 @@ pub struct ResolvedConfig {
     pub http_post: Vec<ResolvedHttpPost>,
     pub limits: ResolvedLimits,
     pub cache: ResolvedCache,
+    pub logging: LoggingConfig,
     pub web: ResolvedWeb,
 }
 
@@ -629,7 +697,18 @@ pub(crate) fn parse_toml<T: serde::de::DeserializeOwned>(text: &str) -> Result<T
             .next()
             .filter(|line| line.starts_with("TOML parse error at line "))
             .unwrap_or("TOML parse error");
-        let reason = qbridge_qq::redact::error(error.message());
+        let message = error.message();
+        let reason = if let Some((prefix, variant)) = message.split_once("unknown variant `") {
+            let suffix = variant
+                .rsplit_once("`, expected ")
+                .map_or("", |(_, expected)| expected);
+            format!("{prefix}unknown variant [REDACTED], expected {suffix}")
+        } else if let Some((prefix, quoted)) = message.split_once('"') {
+            let suffix = quoted.rsplit_once('"').map_or("", |(_, suffix)| suffix);
+            format!("{prefix}[REDACTED]{suffix}")
+        } else {
+            message.to_owned()
+        };
         serde::de::Error::custom(format!("{location}: {reason}"))
     })
 }
@@ -677,6 +756,7 @@ impl Config {
             identity: IdentityConfig::default(),
             limits: Limits::default(),
             cache: CacheConfig::default(),
+            logging: LoggingConfig::default(),
             web: Some(WebConfig {
                 enabled: true,
                 bind: web_bind,
@@ -714,6 +794,9 @@ impl Config {
     }
 
     pub fn resolve(&self) -> Result<ResolvedConfig, Error> {
+        if self.logging.file.enabled && self.logging.file.directory.as_os_str().is_empty() {
+            return Err(Error::Invalid("logging.file.directory is empty".into()));
+        }
         let app_id = self.qq.app_id.trim();
         if app_id.is_empty() {
             return Err(Error::Invalid("qq.app_id is empty".into()));
@@ -882,6 +965,7 @@ impl Config {
             },
         };
         Ok(ResolvedConfig {
+            logging: self.logging.clone(),
             qq: ResolvedQq {
                 app_id: app_id.to_owned(),
                 group_member_mentions: self.qq.group_member_mentions,

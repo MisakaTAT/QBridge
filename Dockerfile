@@ -5,7 +5,7 @@ ENV QBRIDGE_VERSION=${QBRIDGE_VERSION}
 
 WORKDIR /build
 
-RUN apk add --no-cache build-base pkgconf
+RUN apk add --no-cache build-base pkgconf tzdata
 
 COPY Cargo.toml Cargo.lock qbridge.example.toml ./
 COPY crates/ crates/
@@ -29,12 +29,12 @@ LABEL org.opencontainers.image.title="QBridge" \
       org.opencontainers.image.licenses="AGPL-3.0-only" \
       org.opencontainers.image.version="${QBRIDGE_VERSION}"
 
-ENV RUST_LOG=info \
-    QBRIDGE_WEB_ENABLED=true \
+ENV QBRIDGE_WEB_ENABLED=true \
     QBRIDGE_WEB_BIND=0.0.0.0:5780
 
 COPY --from=builder --chmod=0755 /usr/local/bin/qbridge /usr/local/bin/qbridge
 COPY --from=builder /build/qbridge.example.toml /app/qbridge.example.toml
+COPY --from=builder /usr/share/zoneinfo /usr/share/zoneinfo
 
 WORKDIR /app
 

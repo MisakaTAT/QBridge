@@ -103,7 +103,6 @@ target/release/qbridge
 | `QBRIDGE_QQ_SECRET` | `qbridge.example.toml` 和面板默认引用的 QQ `AppSecret` | 无 |
 | `QBRIDGE_TOKEN` | `qbridge.example.toml` 和面板默认引用的 OB11 `access_token` | 无 |
 | `QBRIDGE_POST_SECRET` | `qbridge.example.toml` 默认引用的 HTTP POST 签名密钥 | 无 |
-| `RUST_LOG` | 日志级别 | `info` |
 
 ### 手动编写配置文件
 

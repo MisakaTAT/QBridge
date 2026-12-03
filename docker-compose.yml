@@ -7,7 +7,6 @@ services:
 
     environment:
       TZ: Asia/Shanghai
-      RUST_LOG: info
       # 可选：指定 Web 管理面板初始密码；未设置时随机生成并打印在 `docker logs qbridge` 中
       # QBRIDGE_WEB_TOKEN: change-me
       # 可选：在 Web 面板中选择「改用环境变量」引用下列密钥，避免明文写入配置文件

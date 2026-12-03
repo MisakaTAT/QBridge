@@ -4,6 +4,7 @@
 /qbridge.toml
 /.env
 /.superpowers
+/AGENTS.md
 /docs
 .DS_Store
 *.log

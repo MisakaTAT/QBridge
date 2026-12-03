@@ -4,6 +4,7 @@ use crate::{
     bridge::Bridge,
     config::{Config, ResolvedConfig, ResolvedWeb},
     error::ActionError,
+    logging::Logging,
     server::{self, ActionOutcome, CallContext, Handler, Hub, HubOptions, reverse::ReverseConfig},
     store::{CustomMappings, Store},
     web::{self, RuntimeState, WebState},
@@ -23,7 +24,10 @@ use std::{
     sync::{Arc, atomic::AtomicBool},
     time::Duration,
 };
-use tokio::{net::TcpListener, sync::mpsc};
+use tokio::{
+    net::TcpListener,
+    sync::{Mutex, mpsc},
+};
 use tokio_util::sync::CancellationToken;
 
 mod gateway;
@@ -87,12 +91,26 @@ pub async fn run_with_options(
     options: StartupOptions,
     stop: Option<CancellationToken>,
 ) -> Result<(), AppError> {
+    run_inner(config_path, options, stop, None).await
+}
+
+pub async fn run_with_logging(config_path: PathBuf, logging: Logging) -> Result<(), AppError> {
+    run_inner(config_path, StartupOptions::default(), None, Some(logging)).await
+}
+
+async fn run_inner(
+    config_path: PathBuf,
+    options: StartupOptions,
+    stop: Option<CancellationToken>,
+    logging: Option<Logging>,
+) -> Result<(), AppError> {
     let (reload_tx, mut reload_rx) = mpsc::channel::<u64>(4);
     let mut web_manager = WebManager::new(
         config_path.clone(),
         options.web_bind_override,
         options.web_token_override,
         reload_tx,
+        logging.clone(),
     );
     let mut last_error: Option<String> = None;
 
@@ -102,7 +120,17 @@ pub async fn run_with_options(
         }
         while reload_rx.try_recv().is_ok() {}
 
-        match load_resolved(&config_path) {
+        let resolved = {
+            let _guard = web_manager.config_write.lock().await;
+            let result = load_resolved(&config_path);
+            if let (Ok(config), Some(logging)) = (&result, &logging)
+                && let Err(error) = logging.configure(&config.logging)
+            {
+                eprintln!("cannot configure QBridge logging: {error}");
+            }
+            result
+        };
+        match resolved {
             Ok(config) => {
                 let web_enabled = config.web.enabled;
                 if web_enabled {
@@ -256,6 +284,8 @@ struct WebManager {
     token_override: Option<String>,
     reload_tx: mpsc::Sender<u64>,
     active: Option<ActiveWeb>,
+    logging: Option<Logging>,
+    config_write: Arc<Mutex<()>>,
 }
 
 impl WebManager {
@@ -264,6 +294,7 @@ impl WebManager {
         bind_override: Option<SocketAddr>,
         token_override: Option<String>,
         reload_tx: mpsc::Sender<u64>,
+        logging: Option<Logging>,
     ) -> Self {
         Self {
             config_path,
@@ -272,6 +303,8 @@ impl WebManager {
             token_override,
             reload_tx,
             active: None,
+            logging,
+            config_write: Default::default(),
         }
     }
 
@@ -335,7 +368,7 @@ impl WebManager {
             init_mode,
             auto_generated.then_some(token.as_str()),
         );
-        let state = WebState::new(
+        let mut state = WebState::new(
             self.config_path.clone(),
             actual_bind,
             token,
@@ -343,7 +376,11 @@ impl WebManager {
             persist_session_token,
             runtime,
             self.reload_tx.clone(),
-        );
+        )
+        .with_config_write(self.config_write.clone());
+        if let Some(logging) = &self.logging {
+            state = state.with_logging(logging.clone());
+        }
         let cancel = CancellationToken::new();
         let task = tokio::spawn({
             let state = state.clone();

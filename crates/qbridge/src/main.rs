@@ -1,14 +1,9 @@
-use qbridge::{VERSION, app, config::Config};
+use qbridge::{VERSION, app, config::Config, logging::Logging};
 use std::path::PathBuf;
-use tracing_subscriber::EnvFilter;
+use tracing_subscriber::util::SubscriberInitExt;
 
 #[tokio::main]
 async fn main() {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
-        )
-        .init();
     let mut config_path = PathBuf::from("qbridge.toml");
     let mut check = false;
     let mut arguments = std::env::args().skip(1);
@@ -51,7 +46,9 @@ async fn main() {
         }
         return;
     }
-    if let Err(error) = app::run(config_path).await {
+    let (logging, subscriber) = Logging::new();
+    subscriber.init();
+    if let Err(error) = app::run_with_logging(config_path, logging).await {
         eprintln!("qbridge stopped: {error}");
         std::process::exit(1);
     }

@@ -1,4 +1,6 @@
-use qbridge::config::{Config, Error, IntentName, MessageFormatConfig, QqSource};
+use qbridge::config::{
+    Config, Error, IntentName, LogLevel, LogRotation, MessageFormatConfig, QqSource,
+};
 use qbridge_ob11::MessageFormat;
 use qbridge_qq::{Intents, ShardConfig};
 
@@ -137,6 +139,11 @@ secret = "s"
     assert!(resolved.reverse_ws.is_empty());
     assert!(resolved.http_post.is_empty());
     assert_eq!(config.message_format, MessageFormatConfig::Array);
+    assert_eq!(resolved.logging.level, LogLevel::Info);
+    assert!(resolved.logging.file.enabled);
+    assert_eq!(resolved.logging.file.directory.to_str(), Some("data/logs"));
+    assert_eq!(resolved.logging.file.rotation, LogRotation::Daily);
+    assert_eq!(resolved.logging.file.max_files.get(), 7);
 }
 
 #[test]

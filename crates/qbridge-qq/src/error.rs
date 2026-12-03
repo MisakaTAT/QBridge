@@ -434,12 +434,9 @@ impl Error {
         Self::Auth(message.into())
     }
 
-    /// QQ errors use the platform message and trace ID. Serde diagnostics may quote input values.
+    /// 日志保留原始错误说明，只截断长 Base64 载荷。
     pub fn log_detail(&self) -> String {
-        match self {
-            Self::Decode(_) => crate::redact::error(&self.to_string()),
-            _ => self.to_string(),
-        }
+        crate::redact::text(&self.to_string())
     }
 
     pub fn network(message: impl Into<String>) -> Self {

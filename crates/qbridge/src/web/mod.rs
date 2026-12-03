@@ -4,7 +4,8 @@ pub mod dto;
 
 use crate::{
     bridge::Bridge,
-    config::{Config, Error as ConfigError, Secret, WebConfig},
+    config::{Config, Error as ConfigError, LogLevel, Secret, WebConfig},
+    logging::Logging,
     server::Hub,
     store::{CustomMappings, Error as StoreError, IdentityKind, KnownIdentity, UnregisterOutcome},
 };
@@ -30,7 +31,7 @@ use std::{
 };
 use tokio::{
     net::TcpListener,
-    sync::{RwLock, mpsc},
+    sync::{Mutex, RwLock, mpsc},
 };
 use tokio_util::sync::CancellationToken;
 
@@ -104,6 +105,8 @@ pub struct WebState {
     persist_session_token: Arc<AtomicBool>,
     runtime: Arc<RwLock<RuntimeState>>,
     reload: mpsc::Sender<u64>,
+    logging: Option<Logging>,
+    config_write: Arc<Mutex<()>>,
 }
 
 impl WebState {
@@ -124,7 +127,19 @@ impl WebState {
             persist_session_token: Arc::new(AtomicBool::new(persist_session_token)),
             runtime: Arc::new(RwLock::new(runtime)),
             reload,
+            logging: None,
+            config_write: Default::default(),
         }
+    }
+
+    pub fn with_logging(mut self, logging: Logging) -> Self {
+        self.logging = Some(logging);
+        self
+    }
+
+    pub(crate) fn with_config_write(mut self, lock: Arc<Mutex<()>>) -> Self {
+        self.config_write = lock;
+        self
     }
 
     pub async fn set_runtime(&self, runtime: RuntimeState) {
@@ -161,6 +176,8 @@ pub fn router(state: WebState) -> Router {
         .route("/api/auth/change-password", post(change_password))
         .route("/api/config", get(get_config).put(save_config))
         .route("/api/config/validate", post(validate_config))
+        .route("/api/logs", get(get_logs))
+        .route("/api/logs/level", axum::routing::put(save_log_level))
         .route(
             "/api/mappings",
             get(get_mappings).post(add_mapping).delete(delete_mapping),
@@ -332,6 +349,7 @@ async fn change_password(
         )
             .into_response();
     }
+    let guard = state.config_write.clone().lock_owned().await;
     let current = state.token.read().await.clone();
     if state.must_change_password() && constant_time_eq(new_password.as_bytes(), current.as_bytes())
     {
@@ -347,6 +365,7 @@ async fn change_password(
     let web_bind = state.web_bind;
     let password_for_save = new_password.clone();
     let persisted = match tokio::task::spawn_blocking(move || {
+        let _guard = guard;
         let Some(mut config) = load_existing_config(&path).map_err(|error| error.to_string())?
         else {
             return Ok::<bool, String>(false);
@@ -496,6 +515,7 @@ async fn save_config(
     if let Some(response) = password_change_gate(&state) {
         return response;
     }
+    let guard = state.config_write.clone().lock_owned().await;
     let current_token = state.token.read().await.clone();
     let (config, resolved) = match build_and_validate_config(&state, dto, &current_token).await {
         Ok(result) => result,
@@ -504,7 +524,11 @@ async fn save_config(
         }
     };
     let path = state.config_path.clone();
-    let saved = tokio::task::spawn_blocking(move || config.save(&path)).await;
+    let saved = tokio::task::spawn_blocking(move || {
+        let _guard = guard;
+        config.save(&path)
+    })
+    .await;
     match saved {
         Ok(Ok(())) => {}
         Ok(Err(error)) => {
@@ -537,6 +561,68 @@ async fn save_config(
         "web_bind": resolved.web.bind.to_string(),
     }))
     .into_response()
+}
+
+async fn get_logs(State(state): State<WebState>, headers: HeaderMap) -> Response {
+    if let Some(response) = authorize(&state, &headers)
+        .await
+        .or_else(|| password_change_gate(&state))
+    {
+        return response;
+    }
+    let Some(logging) = &state.logging else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"error": "日志查看不可用"})),
+        )
+            .into_response();
+    };
+    (
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(logging.recent()),
+    )
+        .into_response()
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LogLevelRequest {
+    level: LogLevel,
+}
+
+async fn save_log_level(
+    State(state): State<WebState>,
+    headers: HeaderMap,
+    Json(request): Json<LogLevelRequest>,
+) -> Response {
+    if let Some(response) = authorize(&state, &headers)
+        .await
+        .or_else(|| password_change_gate(&state))
+    {
+        return response;
+    }
+    let Some(logging) = state.logging else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"error": "日志级别切换不可用"})),
+        )
+            .into_response();
+    };
+    let guard = state.config_write.lock_owned().await;
+    let result = tokio::task::spawn_blocking(move || -> Result<(), crate::app::AppError> {
+        let _guard = guard;
+        let mut config = Config::load(&state.config_path)?;
+        config.logging.level = request.level;
+        config.save(&state.config_path)?;
+        logging.set_level(request.level)?;
+        Ok(())
+    })
+    .await;
+    match result {
+        Ok(Ok(())) => Json(json!({"level": request.level})).into_response(),
+        Ok(Err(error)) => internal_error(error),
+        Err(error) => internal_error(error),
+    }
 }
 
 #[derive(Debug, Serialize)]

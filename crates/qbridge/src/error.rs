@@ -105,11 +105,11 @@ impl ActionError {
         }
     }
 
-    /// 参数解析错误可能包含请求值，写日志时脱敏。
+    /// 日志保留原始错误说明，只截断长 Base64 载荷。
     pub(crate) fn log_detail(&self) -> String {
         match self {
             Self::Platform(error) => error.log_detail(),
-            Self::BadParam(message) => qbridge_qq::redact::error(message),
+            Self::BadParam(message) => qbridge_qq::redact::text(message),
             _ => self.message(),
         }
     }

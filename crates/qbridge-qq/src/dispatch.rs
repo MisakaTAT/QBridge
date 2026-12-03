@@ -67,7 +67,7 @@ impl Dispatch {
                     Err(error) => {
                         tracing::warn!(
                             event_type,
-                            reason = %crate::redact::error(&error.to_string()),
+                            reason = %crate::redact::text(&error.to_string()),
                             "QQ event payload does not match its type; downgrading to Unknown"
                         );
                     }

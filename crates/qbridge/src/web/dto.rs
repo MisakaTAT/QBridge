@@ -364,6 +364,9 @@ impl ConfigDto {
             },
             limits: self.limits,
             cache: self.cache,
+            logging: existing
+                .map(|config| config.logging.clone())
+                .unwrap_or_default(),
             web: Some(WebConfig {
                 enabled: self.web.enabled,
                 bind: web_bind,
