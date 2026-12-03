@@ -152,7 +152,7 @@ async fn reserves_the_latest_passive_context_and_enforces_limits() {
         .unwrap();
     for (conversation, limit) in [
         (Conversation::Private(private_user), 4),
-        (Conversation::Group(group), 5),
+        (Conversation::Group(group), 50),
     ] {
         let id = store
             .save_inbound(
@@ -459,7 +459,7 @@ async fn passive_reply_enforces_passive_window_even_when_cache_lives_longer() {
             conversation,
             "in-1",
             1000,
-            1000 + 3600,
+            1000 + GROUP_PASSIVE_WINDOW + 3600,
             &text_event(1000, "hi"),
             Some("REF-IN"),
         )
@@ -753,4 +753,84 @@ async fn hash_mode_reports_collisions_instead_of_reordering() {
         }
     }
     assert!(collision);
+}
+
+#[tokio::test]
+async fn ammo_pool_uses_earliest_unexpired_messages_and_rotates_group_tiers() {
+    let store = memory_store();
+    let user = store
+        .identity(IdentityKind::User, "ammo-user")
+        .await
+        .unwrap();
+    let private = Conversation::Private(user);
+    store
+        .save_inbound(private, "P-OLD", 10, 50, &text_event(10, "expired"), None)
+        .await
+        .unwrap();
+    store
+        .save_inbound(private, "P-1", 100, 5000, &text_event(100, "p1"), None)
+        .await
+        .unwrap();
+    store
+        .save_inbound(private, "P-2", 200, 5000, &text_event(200, "p2"), None)
+        .await
+        .unwrap();
+
+    for expected_seq in 1..=4 {
+        let ctx = store.reserve_reply(private, None, 250).await.unwrap();
+        assert_eq!(ctx.official_id, "P-1");
+        assert_eq!(ctx.sequence, expected_seq);
+    }
+    for expected_seq in 1..=4 {
+        let ctx = store.reserve_reply(private, None, 250).await.unwrap();
+        assert_eq!(ctx.official_id, "P-2");
+        assert_eq!(ctx.sequence, expected_seq);
+    }
+    assert!(matches!(
+        store.reserve_reply(private, None, 250).await,
+        Err(Error::ReplyLimitExceeded)
+    ));
+
+    let group_id = store
+        .identity(IdentityKind::Group, "ammo-group")
+        .await
+        .unwrap();
+    let group = Conversation::Group(group_id);
+    let g1 = store
+        .save_inbound(group, "G-1", 100, 5000, &text_event(100, "g1"), None)
+        .await
+        .unwrap()
+        .unwrap();
+    let g2 = store
+        .save_inbound(group, "G-2", 200, 5000, &text_event(200, "g2"), None)
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Tier 0: use each message's first 5 guaranteed replies earliest-first.
+    for expected_seq in 1..=5 {
+        let ctx = store.reserve_reply(group, None, 250).await.unwrap();
+        assert_eq!(ctx.message_id, g1);
+        assert_eq!(ctx.official_id, "G-1");
+        assert_eq!(ctx.sequence, expected_seq);
+    }
+    for expected_seq in 1..=5 {
+        let ctx = store.reserve_reply(group, None, 250).await.unwrap();
+        assert_eq!(ctx.message_id, g2);
+        assert_eq!(ctx.official_id, "G-2");
+        assert_eq!(ctx.sequence, expected_seq);
+    }
+
+    // Tier 1: all messages exhausted their first 5 replies; resume earliest-first up to 50.
+    let ctx = store.reserve_reply(group, None, 250).await.unwrap();
+    assert_eq!(ctx.message_id, g1);
+    assert_eq!(ctx.official_id, "G-1");
+    assert_eq!(ctx.sequence, 6);
+
+    // Exhausting G-1 explicitly skips it and moves to G-2.
+    store.mark_reply_exhausted(g1, group).await.unwrap();
+    let ctx = store.reserve_reply(group, None, 250).await.unwrap();
+    assert_eq!(ctx.message_id, g2);
+    assert_eq!(ctx.official_id, "G-2");
+    assert_eq!(ctx.sequence, 6);
 }

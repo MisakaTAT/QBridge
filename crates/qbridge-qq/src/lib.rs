@@ -9,6 +9,7 @@ pub mod client;
 pub mod dispatch;
 pub mod error;
 pub mod gateway;
+pub mod limits;
 pub mod message;
 pub mod openid;
 pub mod redact;

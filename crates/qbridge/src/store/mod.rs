@@ -24,15 +24,19 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-/// 群聊被动回复窗口。
-pub const GROUP_PASSIVE_WINDOW: i64 = 300;
-/// 单聊被动回复窗口。
-pub const PRIVATE_PASSIVE_WINDOW: i64 = 3600;
+/// 群聊被动回复窗口（60 分钟）。
+pub const GROUP_PASSIVE_WINDOW: i64 = qbridge_qq::limits::GROUP_PASSIVE_WINDOW_SECS;
+/// 单聊被动回复窗口（60 分钟）。
+pub const PRIVATE_PASSIVE_WINDOW: i64 = qbridge_qq::limits::PRIVATE_PASSIVE_WINDOW_SECS;
 /// 机器人发送消息的本地缓存时长。
 pub const SENT_CACHE_TTL: i64 = 3600;
 
-const GROUP_REPLY_LIMIT: i64 = 5;
-const PRIVATE_REPLY_LIMIT: i64 = 4;
+/// 群聊普通群安全被动回复次数（优先轮转使用）。
+const GROUP_STANDARD_REPLY_LIMIT: i64 = qbridge_qq::limits::GROUP_STANDARD_REPLY_LIMIT;
+/// 群聊本地被动回复上限：普通群由 QQ 限制为 5 次，开发者为群主/管理员的群可达 50 次；
+/// 弹药库先按最早优先消耗完所有消息的前 5 次，再继续消耗 6~50 次。
+const GROUP_REPLY_LIMIT: i64 = qbridge_qq::limits::GROUP_ADMIN_REPLY_LIMIT;
+const PRIVATE_REPLY_LIMIT: i64 = qbridge_qq::limits::PRIVATE_REPLY_LIMIT;
 
 /// 存储错误。桥接层把它映射为 `ActionError`。
 #[derive(Debug, thiserror::Error)]
@@ -572,6 +576,13 @@ impl Conversation {
         }
     }
 
+    fn preferred_reply_limit(self) -> i64 {
+        match self {
+            Self::Group(_) => GROUP_STANDARD_REPLY_LIMIT,
+            Self::Private(_) => PRIVATE_REPLY_LIMIT,
+        }
+    }
+
     pub fn passive_window(self) -> i64 {
         match self {
             Self::Group(_) => GROUP_PASSIVE_WINDOW,
@@ -589,6 +600,7 @@ pub struct Quote {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReplyContext {
+    pub message_id: i32,
     pub openid: String,
     pub official_id: String,
     pub sequence: u32,
@@ -1745,44 +1757,81 @@ impl Store {
                 .map_err(database)?;
             let openid = openid.ok_or(Error::UnknownTarget)?;
             let passive_cutoff = now.saturating_sub(conversation.passive_window());
-            let selected: Option<(i32, String, i64)> = match reply {
-                Some(id) => transaction
-                    .query_row(
-                        "SELECT id, official_id, next_seq FROM message \
-                         WHERE id=?1 AND scope=?2 AND target=?3 AND inbound=1 \
-                         AND expires>?4 AND created>?5 AND created<=?4+30",
-                        params![
-                            id,
-                            conversation.scope(),
-                            conversation.target(),
-                            now,
-                            passive_cutoff
-                        ],
-                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-                    )
-                    .optional()
-                    .map_err(database)?,
-                None => transaction
-                    .query_row(
-                        "SELECT id, official_id, next_seq FROM message \
-                         WHERE scope=?1 AND target=?2 AND inbound=1 \
-                         AND expires>?3 AND created>?4 AND created<=?3+30 \
-                         ORDER BY created DESC, id DESC LIMIT 1",
-                        params![
-                            conversation.scope(),
-                            conversation.target(),
-                            now,
-                            passive_cutoff
-                        ],
-                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-                    )
-                    .optional()
-                    .map_err(database)?,
+            let limit = conversation.reply_limit();
+            let preferred_limit = conversation.preferred_reply_limit();
+            let (id, official_id, sequence) = match reply {
+                Some(id) => {
+                    let selected: Option<(i32, String, i64)> = transaction
+                        .query_row(
+                            "SELECT id, official_id, next_seq FROM message \
+                             WHERE id=?1 AND scope=?2 AND target=?3 AND inbound=1 \
+                             AND expires>?4 AND created>?5 AND created<=?4+30",
+                            params![
+                                id,
+                                conversation.scope(),
+                                conversation.target(),
+                                now,
+                                passive_cutoff
+                            ],
+                            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                        )
+                        .optional()
+                        .map_err(database)?;
+                    let (id, official_id, sequence) =
+                        selected.ok_or(Error::ReplyContextUnavailable)?;
+                    if sequence > limit {
+                        return Err(Error::ReplyLimitExceeded);
+                    }
+                    (id, official_id, sequence)
+                }
+                None => {
+                    let selected: Option<(i32, String, i64)> = transaction
+                        .query_row(
+                            "SELECT id, official_id, next_seq FROM message \
+                             WHERE scope=?1 AND target=?2 AND inbound=1 \
+                             AND expires>?3 AND created>?4 AND created<=?3+30 \
+                             AND next_seq<=?5 \
+                             ORDER BY CASE WHEN next_seq<=?6 THEN 0 ELSE 1 END, created ASC, id ASC \
+                             LIMIT 1",
+                            params![
+                                conversation.scope(),
+                                conversation.target(),
+                                now,
+                                passive_cutoff,
+                                limit,
+                                preferred_limit
+                            ],
+                            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                        )
+                        .optional()
+                        .map_err(database)?;
+                    if let Some(row) = selected {
+                        row
+                    } else {
+                        let has_any_in_window: Option<i64> = transaction
+                            .query_row(
+                                "SELECT 1 FROM message \
+                                 WHERE scope=?1 AND target=?2 AND inbound=1 \
+                                 AND expires>?3 AND created>?4 AND created<=?3+30 \
+                                 LIMIT 1",
+                                params![
+                                    conversation.scope(),
+                                    conversation.target(),
+                                    now,
+                                    passive_cutoff
+                                ],
+                                |row| row.get(0),
+                            )
+                            .optional()
+                            .map_err(database)?;
+                        return Err(if has_any_in_window.is_some() {
+                            Error::ReplyLimitExceeded
+                        } else {
+                            Error::ReplyContextUnavailable
+                        });
+                    }
+                }
             };
-            let (id, official_id, sequence) = selected.ok_or(Error::ReplyContextUnavailable)?;
-            if sequence > conversation.reply_limit() {
-                return Err(Error::ReplyLimitExceeded);
-            }
             transaction
                 .execute(
                     "UPDATE message SET next_seq=next_seq+1 WHERE id=?1",
@@ -1791,10 +1840,30 @@ impl Store {
                 .map_err(database)?;
             transaction.commit().map_err(database)?;
             Ok(ReplyContext {
+                message_id: id,
                 openid,
                 official_id,
                 sequence: u32::try_from(sequence).unwrap_or(u32::MAX),
             })
+        })
+        .await
+    }
+
+    /// 将某条入站消息的被动回复额度标记为已耗尽，避免后续继续选中。
+    pub async fn mark_reply_exhausted(
+        &self,
+        message_id: i32,
+        conversation: Conversation,
+    ) -> Result<(), Error> {
+        let exhausted = conversation.reply_limit().saturating_add(1);
+        self.call(move |connection| {
+            connection
+                .execute(
+                    "UPDATE message SET next_seq=MAX(next_seq, ?1) WHERE id=?2",
+                    params![exhausted, message_id],
+                )
+                .map_err(database)?;
+            Ok(())
         })
         .await
     }

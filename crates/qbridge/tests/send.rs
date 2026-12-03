@@ -1066,14 +1066,20 @@ async fn applies_custom_cache_ttls_for_sent_inbound_and_profile() {
         .unwrap() as i32;
     assert!(
         store
-            .message(inbound_id, now + 400)
+            .reserve_reply(Conversation::Group(group), Some(inbound_id), now + 400)
+            .await
+            .is_ok()
+    );
+    assert!(
+        store
+            .message(inbound_id, now + 3605)
             .await
             .unwrap()
             .is_some()
     );
     assert!(
         store
-            .reserve_reply(Conversation::Group(group), Some(inbound_id), now + 400)
+            .reserve_reply(Conversation::Group(group), Some(inbound_id), now + 3605)
             .await
             .is_err()
     );
@@ -1288,4 +1294,169 @@ async fn sends_private_card_and_ark_messages() {
     assert_eq!(requests[1].body["msg_type"], 3);
     assert_eq!(requests[1].body["ark"]["template_id"], 23);
     assert_eq!(requests[1].body["ark"]["kv"][0]["value"], "Ark Desc");
+}
+
+#[tokio::test]
+async fn falls_back_to_active_message_when_no_passive_context_exists() {
+    let service = service().await;
+    let store = memory_store();
+    let group = store.identity(IdentityKind::Group, "GROUP").await.unwrap();
+    let user = store.identity(IdentityKind::User, "USER").await.unwrap();
+    let bridge = service.bridge(store);
+
+    service.fake.respond(200, json!({"id": "ACTIVE-G"}));
+    service.fake.respond(200, json!({"id": "ACTIVE-P"}));
+
+    run(
+        &bridge,
+        "send_group_msg",
+        json!({"group_id": group, "message": "hello group"}),
+    )
+    .await
+    .unwrap();
+    run(
+        &bridge,
+        "send_private_msg",
+        json!({"user_id": user, "message": "hello user"}),
+    )
+    .await
+    .unwrap();
+
+    let requests = service.fake.requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0].path, "/v2/groups/GROUP/messages");
+    assert!(requests[0].body.get("msg_id").is_none());
+    assert!(requests[0].body.get("msg_seq").is_none());
+    assert_eq!(requests[1].path, "/v2/users/USER/messages");
+    assert!(requests[1].body.get("msg_id").is_none());
+    assert!(requests[1].body.get("msg_seq").is_none());
+}
+
+#[tokio::test]
+async fn ammo_pool_switches_and_falls_back_to_active_when_qq_rejects_passive_reply() {
+    let service = service().await;
+    let store = memory_store();
+    let group = store.identity(IdentityKind::Group, "GROUP").await.unwrap();
+    let now = common::now();
+    store
+        .save_inbound(
+            Conversation::Group(group),
+            "M-1",
+            now - 120,
+            now + 3600,
+            &json!({"message_id": 0}),
+            None,
+        )
+        .await
+        .unwrap();
+    store
+        .save_inbound(
+            Conversation::Group(group),
+            "M-2",
+            now - 60,
+            now + 3600,
+            &json!({"message_id": 0}),
+            None,
+        )
+        .await
+        .unwrap();
+    let bridge = service.bridge(store);
+
+    // 1st send uses earliest ammo M-1 (seq 1).
+    service.fake.respond(200, json!({"id": "OUT-1"}));
+    run(
+        &bridge,
+        "send_group_msg",
+        json!({"group_id": group, "message": "first"}),
+    )
+    .await
+    .unwrap();
+
+    // 2nd send: M-1 (seq 2) rejected with passive-limit code -> marks M-1 exhausted, retries with M-2 (seq 1).
+    service.fake.respond(
+        400,
+        json!({"code": 40034005, "message": "passive reply limit exceeded"}),
+    );
+    service.fake.respond(200, json!({"id": "OUT-2"}));
+    run(
+        &bridge,
+        "send_group_msg",
+        json!({"group_id": group, "message": "second"}),
+    )
+    .await
+    .unwrap();
+
+    // 3rd send: M-2 (seq 2) rejected as expired -> no ammo left, falls back to active message.
+    service
+        .fake
+        .respond(400, json!({"code": 40034128, "message": "msg_id expired"}));
+    service.fake.respond(200, json!({"id": "OUT-3"}));
+    run(
+        &bridge,
+        "send_group_msg",
+        json!({"group_id": group, "message": "third"}),
+    )
+    .await
+    .unwrap();
+
+    let requests = service.fake.requests();
+    assert_eq!(requests.len(), 5);
+    assert_eq!(requests[0].body["msg_id"], "M-1");
+    assert_eq!(requests[0].body["msg_seq"], 1);
+    assert_eq!(requests[1].body["msg_id"], "M-1");
+    assert_eq!(requests[1].body["msg_seq"], 2);
+    assert_eq!(requests[2].body["msg_id"], "M-2");
+    assert_eq!(requests[2].body["msg_seq"], 1);
+    assert_eq!(requests[3].body["msg_id"], "M-2");
+    assert_eq!(requests[3].body["msg_seq"], 2);
+    assert!(requests[4].body.get("msg_id").is_none());
+    assert!(requests[4].body.get("msg_seq").is_none());
+}
+
+#[tokio::test]
+async fn does_not_fallback_to_active_on_non_passive_or_server_errors() {
+    let service = service().await;
+    let store = memory_store();
+    let group = store.identity(IdentityKind::Group, "GROUP").await.unwrap();
+    let now = common::now();
+    store
+        .save_inbound(
+            Conversation::Group(group),
+            "M-1",
+            now - 30,
+            now + 3600,
+            &json!({"message_id": 0}),
+            None,
+        )
+        .await
+        .unwrap();
+    let bridge = service.bridge(store);
+
+    service
+        .fake
+        .respond(400, json!({"code": 304003, "message": "url not allowed"}));
+    assert!(
+        run(
+            &bridge,
+            "send_group_msg",
+            json!({"group_id": group, "message": "https://example.com"}),
+        )
+        .await
+        .is_err()
+    );
+
+    service
+        .fake
+        .respond(500, json!({"code": 500, "message": "internal error"}));
+    assert!(
+        run(
+            &bridge,
+            "send_group_msg",
+            json!({"group_id": group, "message": "retry?"}),
+        )
+        .await
+        .is_err()
+    );
+
+    assert_eq!(service.fake.requests().len(), 2);
 }

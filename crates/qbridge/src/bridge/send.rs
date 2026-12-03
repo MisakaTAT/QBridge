@@ -17,8 +17,8 @@ use qbridge_ob11::{
 use qbridge_qq::{GroupOpenId, Keyboard, Markdown, Peer, StreamRequest, UserOpenId};
 use serde_json::{Map, Value, json};
 
-const MAX_DIRECT_BYTES: usize = plan::MAX_DIRECT_BYTES;
-const MAX_CHUNKED_BYTES: usize = 200 * 1024 * 1024;
+const MAX_DIRECT_BYTES: usize = qbridge_qq::limits::DIRECT_MEDIA_MAX_BYTES;
+const MAX_CHUNKED_BYTES: usize = qbridge_qq::limits::CHUNKED_MEDIA_MAX_BYTES;
 
 pub async fn send(bridge: &Bridge, request: SendMsg, now: i64) -> Result<Value, ActionError> {
     let message = prepare_actions(bridge, request.target, request.message, now).await?;
@@ -643,23 +643,8 @@ async fn deliver(
         }
         return Ok(local_id);
     }
-    let context = if resolved.active {
-        None
-    } else {
-        Some(
-            bridge
-                .store
-                .reserve_reply(resolved.conversation, resolved.reply_inbound, now)
-                .await?,
-        )
-    };
-    let openid = context
-        .as_ref()
-        .map(|context| context.openid.as_str())
-        .unwrap_or(&resolved.openid);
-    let peer = peer(resolved.conversation, openid)?;
     let cache_message = !matches!(&resolved.body, ResolvedBody::InputNotify { .. });
-    let mut outgoing = match resolved.body {
+    let mut base_outgoing = match resolved.body {
         ResolvedBody::Text(text) => qbridge_qq::OutgoingMessage::text(text),
         ResolvedBody::Media { text, .. } => qbridge_qq::OutgoingMessage::media(
             file_info.unwrap_or_default(),
@@ -677,15 +662,63 @@ async fn deliver(
         ResolvedBody::Stream { .. } => unreachable!("stream is delivered above"),
     };
     if resolved.wakeup {
-        outgoing = outgoing.wakeup();
+        base_outgoing = base_outgoing.wakeup();
     }
-    if let Some(context) = &context {
-        outgoing = outgoing.passive(context.official_id.clone(), context.sequence);
-    }
-    if let Some(reference) = &resolved.reference {
-        outgoing = outgoing.referencing(reference.clone());
-    }
-    let sent = bridge.qq.send_message(&peer, &outgoing).await?;
+    let sent = if resolved.active {
+        let peer = peer(resolved.conversation, &resolved.openid)?;
+        let mut outgoing = base_outgoing;
+        if let Some(reference) = &resolved.reference {
+            outgoing = outgoing.referencing(reference.clone());
+        }
+        bridge.qq.send_message(&peer, &outgoing).await?
+    } else if let Some(mut context) =
+        reserve_passive_context(bridge, resolved.conversation, resolved.reply_inbound, now).await?
+    {
+        let mut attempts = 0usize;
+        loop {
+            attempts += 1;
+            let passive_peer = peer(resolved.conversation, &context.openid)?;
+            let mut outgoing = base_outgoing
+                .clone()
+                .passive(context.official_id.clone(), context.sequence);
+            if let Some(reference) = &resolved.reference {
+                outgoing = outgoing.referencing(reference.clone());
+            }
+            match bridge.qq.send_message(&passive_peer, &outgoing).await {
+                Ok(sent) => break sent,
+                Err(error) if error.is_passive_reply_rejected() => {
+                    let _ = bridge
+                        .store
+                        .mark_reply_exhausted(context.message_id, resolved.conversation)
+                        .await;
+                    let code = error.code();
+                    if attempts < MAX_PASSIVE_FALLBACK_ATTEMPTS
+                        && let Some(next_context) =
+                            reserve_passive_context(bridge, resolved.conversation, None, now)
+                                .await?
+                    {
+                        tracing::warn!(
+                            code = ?code,
+                            "QQ rejected passive reply; switching to next cached message"
+                        );
+                        context = next_context;
+                        continue;
+                    }
+                    tracing::warn!(
+                        code = ?code,
+                        "QQ rejected passive reply; falling back to active message"
+                    );
+                    let active_peer = peer(resolved.conversation, &resolved.openid)?;
+                    break bridge.qq.send_message(&active_peer, &base_outgoing).await?;
+                }
+                Err(error) => return Err(ActionError::from(error)),
+            }
+        }
+    } else {
+        tracing::warn!("no passive reply context available; falling back to active message");
+        let active_peer = peer(resolved.conversation, &resolved.openid)?;
+        bridge.qq.send_message(&active_peer, &base_outgoing).await?
+    };
     if !cache_message {
         return Ok(0);
     }
@@ -693,6 +726,37 @@ async fn deliver(
         return Err(ActionError::SendOutcomeUnknown);
     }
     record(bridge, resolved.conversation, &sent, cached_message, now).await
+}
+
+const MAX_PASSIVE_FALLBACK_ATTEMPTS: usize = 3;
+
+async fn reserve_passive_context(
+    bridge: &Bridge,
+    conversation: Conversation,
+    reply_inbound: Option<i32>,
+    now: i64,
+) -> Result<Option<crate::store::ReplyContext>, ActionError> {
+    if let Some(reply_id) = reply_inbound {
+        match bridge
+            .store
+            .reserve_reply(conversation, Some(reply_id), now)
+            .await
+        {
+            Ok(context) => return Ok(Some(context)),
+            Err(
+                crate::store::Error::ReplyContextUnavailable
+                | crate::store::Error::ReplyLimitExceeded,
+            ) => {}
+            Err(error) => return Err(ActionError::from(error)),
+        }
+    }
+    match bridge.store.reserve_reply(conversation, None, now).await {
+        Ok(context) => Ok(Some(context)),
+        Err(
+            crate::store::Error::ReplyContextUnavailable | crate::store::Error::ReplyLimitExceeded,
+        ) => Ok(None),
+        Err(error) => Err(ActionError::from(error)),
+    }
 }
 
 async fn upload(

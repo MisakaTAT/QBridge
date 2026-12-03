@@ -8,7 +8,7 @@ use serde_json::{Map, Value};
 use std::path::PathBuf;
 use url::Url;
 
-pub const MAX_DIRECT_BYTES: usize = 5 * 1024 * 1024;
+pub const MAX_DIRECT_BYTES: usize = qbridge_qq::limits::DIRECT_MEDIA_MAX_BYTES;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Plan {

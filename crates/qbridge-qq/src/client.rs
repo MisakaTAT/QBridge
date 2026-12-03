@@ -5,6 +5,7 @@
 
 use crate::{
     error::Error,
+    limits::MD5_10M_BYTES,
     message::{
         BotProfile, GroupInfo, MediaUpload, Member, MemberPage, MuteOp, OutgoingMessage,
         SentMessage, UploadedMedia, UploadedMediaImage, UserInfo,
@@ -51,7 +52,6 @@ const USER_UPLOAD_PREPARE: &str = "/v2/users/{openid}/upload_prepare";
 const GROUP_UPLOAD_PREPARE: &str = "/v2/groups/{openid}/upload_prepare";
 const USER_UPLOAD_PART_FINISH: &str = "/v2/users/{openid}/upload_part_finish";
 const GROUP_UPLOAD_PART_FINISH: &str = "/v2/groups/{openid}/upload_part_finish";
-const MD5_10M_BYTES: usize = 10_002_432;
 const USER_RECALL: &str = "/v2/users/{openid}/messages/{message_id}";
 const GROUP_RECALL: &str = "/v2/groups/{openid}/messages/{message_id}";
 const GROUP_INFO: &str = "/v2/groups/{group_openid}/info";
@@ -296,13 +296,7 @@ fn seconds_value(value: &Value) -> Option<f64> {
 }
 
 fn retryable(error: &Error) -> bool {
-    match error {
-        Error::Network(_) => true,
-        Error::Api {
-            http_status, code, ..
-        } => *http_status == 429 || *http_status >= 500 || matches!(*code, Some(40093001 | 850027)),
-        _ => false,
-    }
+    error.is_chunk_retryable()
 }
 
 async fn file_hashes(path: &Path) -> Result<(u64, String, String, String), Error> {
