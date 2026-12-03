@@ -535,6 +535,7 @@ mapping_file = "{mapping_file}"
 [identity.commands]
 get_openid = true
 register_mapping = true
+admin_openids = ["ADMIN_E2E"]
 
 [http]
 bind = "{http_address}"
