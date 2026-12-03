@@ -90,7 +90,7 @@ OneBot v11 的 38 个标准动作名中，QBridge 没有实现的会返回 `UNSU
 | --- | --- | --- |
 | `text` | 支持 | 多个文本段拼接 |
 | `at` | 群聊支持 | 指定成员时，整条群文本自动转为 Markdown（`msg_type=2`），用 `<qqbot-at-user id="member_openid" />` 提及成员。`qq=all` 使用 `<qqbot-at-everyone />`，单独或仅配文本时发 `msg_type=0`，与成员提及同发时随正文发 `msg_type=2`。@全体要求机器人是群管理员，每群每个自然日限 1 次。单聊 `at` 返回 `UNSUPPORTED_SEGMENT`。 |
-| `image` | 单个 | 支持 HTTP(S) URL、`base64://`、`file://`。群聊搭配 `at` 时内嵌到 Markdown，其余情况走富媒体（`msg_type=7`） |
+| `image` | 支持多张 | 支持 HTTP(S) URL、`base64://`、`file://`。多图或群聊 `at` 配图使用 Markdown（`msg_type=2`）。单图或单图配普通文本使用富媒体（`msg_type=7`） |
 | `record` | 单个 | 同上；QQ 文件类型为语音 |
 | `video` | 单个 | 同上；QQ 文件类型为视频 |
 | `file` | 单个 | 同上；QQ 文件类型为文件（4），`name` 可覆盖文件名 |
@@ -112,7 +112,8 @@ OneBot v11 的 38 个标准动作名中，QBridge 没有实现的会返回 `UNSU
 
 组合规则：
 
-- 一条消息最多一个媒体段，可以附带普通文本。群聊 `at`（指定成员或全体）与一张图片按原顺序渲染为一条自定义 Markdown（`msg_type=2`），支持 `reply`。公网图片 URL 直接写入正文，本地图片（最大 10 MB）和 Base64 图片（最大 5 MiB）先上传为 `qqbot-media://` 素材。`at` 与 `record`、`video` 或 `file` 混排返回 `UNSUPPORTED_MESSAGE_COMBINATION`。
+- 群聊和私聊都支持多张图片与文本混排，群聊还可搭配 `at`（指定成员或全体）。整条自定义 Markdown 按 OB11 段顺序渲染，支持 `reply`。公网图片 URL 直接写入正文，本地图片（每张最大 10 MB）和 Base64 图片（每张最大 5 MiB）先上传为 `qqbot-media://` 素材。
+- `record`、`video`、`file` 每条消息只能发送其中一个，可附普通文本。与 `at`、图片或其他媒体段混排返回 `UNSUPPORTED_MESSAGE_COMBINATION`。
 - `[qq].group_member_mentions` 默认开启。关闭后，发送含指定成员 `at` 段的群消息会返回 `UNSUPPORTED_SEGMENT`，包括带 `at_sender=true` 的群快速回复。`qq=all` 仍可使用。开启时，自动生成的 Markdown 会转义 OB11 `text` 段中的标记，保留普通文本的显示语义。
 - 显式 `markdown` 段的文字和图片应写进该段正文。与独立的 `text` 或媒体段混排会返回 `UNSUPPORTED_MESSAGE_COMBINATION`。
 - 键盘必须与 Markdown 同时出现。

@@ -143,7 +143,18 @@ pub fn plan(
     let mut active_segment = false;
     let mut text = Vec::new();
     let mut media: Option<MediaPlan> = None;
-    let mut image_position = 0;
+    let images = message
+        .0
+        .iter()
+        .filter(|segment| matches!(segment, Segment::Image(_)));
+    let inline_images = match images.take(2).count() {
+        0 => false,
+        1 => message
+            .0
+            .iter()
+            .any(|segment| matches!(segment, Segment::At(_))),
+        _ => true,
+    };
     let mut markdown: Option<Markdown> = None;
     let mut keyboard: Option<Keyboard> = None;
     let mut reply: Option<i32> = None;
@@ -174,8 +185,15 @@ pub fn plan(
                 text.push(TextPart::At(*id));
             }
             Segment::Image(value) => {
-                set_media(&mut media, direct_media(MediaKind::Image, value)?)?;
-                image_position = text.len();
+                let image = direct_media(MediaKind::Image, value)?;
+                if inline_images {
+                    text.push(TextPart::Image {
+                        source: image.source,
+                        file_name: image.file_name,
+                    });
+                } else {
+                    set_media(&mut media, image)?;
+                }
             }
             Segment::Video(value) => {
                 set_media(&mut media, direct_media(MediaKind::Video, value)?)?;
@@ -383,6 +401,7 @@ pub fn plan(
     if stream.is_some()
         && (matches!(target, Target::Group(_))
             || media.is_some()
+            || inline_images
             || markdown.is_some()
             || card.is_some()
             || ark.is_some()
@@ -475,31 +494,17 @@ pub fn plan(
         });
     }
     if let Some(media) = media {
-        let body = if text
-            .iter()
-            .any(|part| matches!(part, TextPart::At(_) | TextPart::AtAll))
+        if inline_images
+            || text
+                .iter()
+                .any(|part| matches!(part, TextPart::At(_) | TextPart::AtAll))
         {
-            if media.kind != MediaKind::Image {
-                return Err(ActionError::Unsupported(
-                    UnsupportedKind::MessageCombination,
-                ));
-            }
-            text.insert(
-                image_position,
-                TextPart::Image {
-                    source: media.source,
-                    file_name: media.file_name,
-                },
-            );
-            Body::Text {
-                parts: text,
-                format: TextFormat::Markdown,
-            }
-        } else {
-            Body::Media { media, text }
-        };
+            return Err(ActionError::Unsupported(
+                UnsupportedKind::MessageCombination,
+            ));
+        }
         return Ok(Plan {
-            body,
+            body: Body::Media { media, text },
             reply,
             active,
             wakeup,
@@ -510,7 +515,7 @@ pub fn plan(
             "message must contain text, media, markdown or a forward node".into(),
         ));
     }
-    let format = if text.iter().any(|part| matches!(part, TextPart::At(_))) {
+    let format = if inline_images || text.iter().any(|part| matches!(part, TextPart::At(_))) {
         TextFormat::Markdown
     } else {
         TextFormat::Plain

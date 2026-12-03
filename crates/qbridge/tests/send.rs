@@ -505,7 +505,7 @@ async fn invalid_combinations_fail_before_network_access() {
             "group_id": group,
             "message": [
                 {"type": "image", "data": {"file": "https://example.com/a.png"}},
-                {"type": "image", "data": {"file": "https://example.com/b.png"}}
+                {"type": "video", "data": {"file": "https://example.com/b.mp4"}}
             ]
         }),
     )

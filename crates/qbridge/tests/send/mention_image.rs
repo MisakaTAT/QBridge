@@ -2,7 +2,7 @@ use super::*;
 use base64::{Engine, engine::general_purpose::STANDARD};
 
 #[tokio::test]
-async fn sends_cq_mentions_and_image_in_order_with_native_reply() {
+async fn sends_cq_mentions_and_multiple_images_in_order_with_native_reply() {
     let service = service().await;
     let store = memory_store();
     let group = store.identity(IdentityKind::Group, "GROUP").await.unwrap();
@@ -15,7 +15,7 @@ async fn sends_cq_mentions_and_image_in_order_with_native_reply() {
     service.fake.respond(200, json!({"id": "OUT"}));
 
     let message = format!(
-        "[CQ:reply,id={reply}][CQ:at,qq={member}]*前*[CQ:image,file=https://example.com/p(1).png]后[CQ:at,qq=all]"
+        "[CQ:reply,id={reply}][CQ:at,qq={member}]*前*[CQ:image,file=https://example.com/p(1).png]中[CQ:image,file=https://example.com/b.png][CQ:at,qq=all][CQ:image,file=https://example.com/c.png]后"
     );
     run(
         &bridge,
@@ -32,7 +32,7 @@ async fn sends_cq_mentions_and_image_in_order_with_native_reply() {
         requests[0].body,
         json!({
             "msg_type": 2,
-            "markdown": {"content": r#"<qqbot-at-user id="MEMBER" />\*前\*![图片](https://example.com/p%281%29.png)后<qqbot-at-everyone />"#},
+            "markdown": {"content": r#"<qqbot-at-user id="MEMBER" />\*前\*![图片](https://example.com/p%281%29.png)中![图片](https://example.com/b.png)<qqbot-at-everyone />![图片](https://example.com/c.png)后"#},
             "msg_id": "IN", "msg_seq": 1,
             "message_reference": {"message_id": "REF"}
         })

@@ -117,15 +117,38 @@ fn group_mentions_allow_images_and_reject_other_media() {
 }
 
 #[test]
-fn rejects_multiple_media_segments() {
+fn multiple_images_plan_markdown_in_groups_and_private_chats() {
     let message = Message(vec![
         Segment::Image(media("https://example.com/a.png")),
         Segment::Image(media("https://example.com/b.png")),
     ]);
-    assert_eq!(
-        plan_message(message, json!({})).unwrap_err(),
-        ActionError::Unsupported(UnsupportedKind::MessageCombination)
-    );
+    for target in [group(), Target::Private(1)] {
+        let plan = plan::plan(target, &message, &Map::new()).unwrap();
+        assert!(
+            matches!(plan.body, Body::Text { format: TextFormat::Markdown, parts } if matches!(parts.as_slice(), [TextPart::Image { .. }, TextPart::Image { .. }]))
+        );
+    }
+}
+
+#[test]
+fn multiple_images_reject_other_media_and_streams() {
+    let image = Segment::Image(media("https://example.com/i"));
+    for segment in [
+        Segment::Record(media("https://example.com/r")),
+        Segment::Video(media("https://example.com/v")),
+        Segment::File(media("https://example.com/f")),
+        other("stream", json!({"type":"start"})),
+    ] {
+        for segments in [
+            vec![segment.clone(), image.clone(), image.clone()],
+            vec![image.clone(), image.clone(), segment.clone()],
+        ] {
+            assert_eq!(
+                plan::plan(Target::Private(1), &Message(segments), &Map::new()).unwrap_err(),
+                ActionError::Unsupported(UnsupportedKind::MessageCombination)
+            );
+        }
+    }
 }
 
 #[test]
