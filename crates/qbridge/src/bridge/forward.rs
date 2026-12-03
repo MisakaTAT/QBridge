@@ -1,7 +1,11 @@
 //! 合并转发：把 OB11 node 消息渲染为一条 QQ 自定义 Markdown。
 
 use crate::{
-    bridge::{Bridge, markdown::escape, plan::ForwardOptions},
+    bridge::{
+        Bridge,
+        markdown::{escape, link_destination, push_forward_text},
+        plan::ForwardOptions,
+    },
     error::{ActionError, NotFoundKind, UnsupportedKind},
     store::Store,
 };
@@ -29,7 +33,7 @@ pub(super) fn discard_authors(node: &mut Node) {
     }
 }
 
-/// 渲染节点集合。`options` 来自发送参数中的 `source`/`prompt`/`news`/`summary`。
+/// 渲染无标题的合并转发，保留调用方提供的提示、预览和摘要。
 pub async fn render(
     store: &Store,
     nodes: &[Node],
@@ -48,12 +52,6 @@ pub async fn render(
         has_body: false,
         image_sizes: HashMap::new(),
     };
-    let title = options
-        .source
-        .as_deref()
-        .filter(|title| !title.is_empty())
-        .unwrap_or("合并转发");
-    renderer.push(&format!("# {}\n", escape(&single_line(title))));
     if let Some(prompt) = options
         .prompt
         .as_deref()
@@ -209,10 +207,12 @@ impl Renderer<'_> {
         if text.is_empty() {
             return;
         }
-        if !self.output.ends_with('\n') {
+        if !self.output.is_empty() {
+            if !self.output.ends_with('\n') {
+                self.push("\n");
+            }
             self.push("\n");
         }
-        self.push("\n");
         if self.has_body {
             self.push("-----\n\n");
         }
@@ -249,13 +249,10 @@ impl Renderer<'_> {
                     block.clear();
                     Box::pin(self.render_node(node)).await?;
                 }
-                Segment::Text(text) => block.push_str(&escape(text)),
+                Segment::Text(text) => push_forward_text(&mut block, text),
                 Segment::Image(media) => {
                     let url = forward_image_url(media)?;
-                    let url = url
-                        .replace('\\', "%5C")
-                        .replace('(', "%28")
-                        .replace(')', "%29");
+                    let url = link_destination(&url);
                     if !block.is_empty() && !block.ends_with('\n') {
                         block.push('\n');
                     }
@@ -358,10 +355,6 @@ fn forward_image_url(media: &qbridge_ob11::Media) -> Result<String, ActionError>
         return Ok(url.to_owned());
     }
     Err(ActionError::Unsupported(UnsupportedKind::ForwardMedia))
-}
-
-fn single_line(value: &str) -> String {
-    value.replace(['\n', '\r', '\t'], " ")
 }
 
 #[cfg(test)]

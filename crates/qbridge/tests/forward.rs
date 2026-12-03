@@ -75,8 +75,33 @@ async fn renders_custom_and_cached_nodes_with_markdown() {
     assert_eq!(
         output,
         concat!(
-            "# History\nsee below\nnews\n\ncached \\[text\\]\n\n-----\n\n",
+            "see below\nnews\n\ncached \\[text\\]\n\n-----\n\n",
             "hello \\*world\\*\n\n-----\n\nnested\n\n-----\n\nBob 7\n&gt; end\n\nend"
+        )
+    );
+}
+
+#[tokio::test]
+async fn only_links_http_urls_and_preserves_surrounding_text() {
+    let node = custom(
+        "A",
+        "1",
+        Message::text(concat!(
+            "*详情* https://mikuac.com。下一条：http://example.com/wiki/A_(B)?x=1&y=2#part，结束。\n",
+            "邮箱 user@example.com，域名 www.example.com，其他协议 ftp://example.com\n",
+            "书签（HTTPS://mikuac.com#目录）"
+        )),
+    );
+    let output = forward::render(&memory_store(), &[node], &ForwardOptions::default(), 20)
+        .await
+        .unwrap();
+    assert_eq!(
+        output,
+        concat!(
+            "\\*详情\\* [https://mikuac.com](https://mikuac.com)。下一条：",
+            "[http://example.com/wiki/A\\_(B)?x=1&amp;y=2#part](http://example.com/wiki/A_%28B%29?x=1&y=2#part)，结束。\n",
+            "邮箱 user@example\\.com，域名 www\\.example\\.com，其他协议 ftp://example\\.com\n",
+            "书签（[HTTPS://mikuac.com#目录](HTTPS://mikuac.com#目录)）"
         )
     );
 }

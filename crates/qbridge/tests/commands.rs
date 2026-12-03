@@ -253,7 +253,7 @@ fn parses_default_and_custom_commands_across_scenes() {
             None,
             &options
         ),
-        Some(Err(ParseCommandError::Usage(msg))) if msg.contains("OpenID") && msg.contains("me")
+        Some(Err(ParseCommandError::Usage(msg))) if msg.contains("请在 QQ 中选择要提及的成员") && msg.contains("/getopenid me")
     ));
     assert!(matches!(
         parse(
@@ -262,7 +262,7 @@ fn parses_default_and_custom_commands_across_scenes() {
             None,
             &options
         ),
-        Some(Err(ParseCommandError::Usage(msg))) if msg.contains("OpenID")
+        Some(Err(ParseCommandError::Usage(msg))) if msg.contains("请在 QQ 中选择要提及的成员")
     ));
     assert!(matches!(
         parse("/registermapping 0", CommandScene::Group, None, &options),
@@ -373,7 +373,7 @@ async fn getopenid_replies_with_group_member_self_mentions_and_private_openids()
     assert_eq!(requests.len(), 1);
     assert_eq!(requests[0].path, "/v2/groups/GROUP_ABC/messages");
     assert_eq!(requests[0].body["msg_id"], "M1");
-    assert_eq!(requests[0].body["content"], "group_openid: GROUP_ABC");
+    assert_eq!(requests[0].body["content"], "群 OpenID：GROUP_ABC");
 
     // Mapped group openid: outputs both group_openid and mapped group_id
     service.fake.respond(200, json!({"id": "R1M"}));
@@ -400,7 +400,7 @@ async fn getopenid_replies_with_group_member_self_mentions_and_private_openids()
     assert_eq!(requests.len(), 1);
     assert_eq!(
         requests[0].body["content"],
-        "group_openid: GROUP_ABC\ngroup_id: 24680"
+        "群 OpenID：GROUP_ABC\n群号：24680"
     );
 
     // Mentioned group member via <@openid> (without '!')
@@ -418,7 +418,7 @@ async fn getopenid_replies_with_group_member_self_mentions_and_private_openids()
     );
     let requests = service.fake.take_requests();
     assert_eq!(requests.len(), 1);
-    assert_eq!(requests[0].body["content"], "member_openid: MEM_TARGET");
+    assert_eq!(requests[0].body["content"], "成员 OpenID：MEM_TARGET");
 
     // Mentioned group member via event mentions array when content has plain @Zero
     service.fake.respond(200, json!({"id": "R2B"}));
@@ -439,7 +439,7 @@ async fn getopenid_replies_with_group_member_self_mentions_and_private_openids()
     );
     let requests = service.fake.take_requests();
     assert_eq!(requests.len(), 1);
-    assert_eq!(requests[0].body["content"], "member_openid: ZERO_OPENID");
+    assert_eq!(requests[0].body["content"], "成员 OpenID：ZERO_OPENID");
 
     // Self member openid via `/getopenid me`, then bind and verify mapped user_id is shown
     service.fake.respond(200, json!({"id": "R2C"}));
@@ -456,7 +456,7 @@ async fn getopenid_replies_with_group_member_self_mentions_and_private_openids()
     );
     let requests = service.fake.take_requests();
     assert_eq!(requests.len(), 1);
-    assert_eq!(requests[0].body["content"], "member_openid: SELF_MEMBER");
+    assert_eq!(requests[0].body["content"], "成员 OpenID：SELF_MEMBER");
 
     service.fake.respond(200, json!({"id": "R2D"}));
     assert!(
@@ -487,7 +487,7 @@ async fn getopenid_replies_with_group_member_self_mentions_and_private_openids()
     assert_eq!(requests.len(), 1);
     assert_eq!(
         requests[0].body["content"],
-        "member_openid: SELF_MEMBER\nuser_id: 13579"
+        "成员 OpenID：SELF_MEMBER\nQQ 号：13579"
     );
 
     // Private user openid (unmapped)
@@ -501,7 +501,7 @@ async fn getopenid_replies_with_group_member_self_mentions_and_private_openids()
     let requests = service.fake.take_requests();
     assert_eq!(requests.len(), 1);
     assert_eq!(requests[0].path, "/v2/users/USER_PRIVATE/messages");
-    assert_eq!(requests[0].body["content"], "user_openid: USER_PRIVATE");
+    assert_eq!(requests[0].body["content"], "用户 OpenID：USER_PRIVATE");
 
     std::fs::write(&mapping_path, "invalid private contents").unwrap();
     service.fake.respond(200, json!({"id": "ERR"}));
@@ -513,7 +513,7 @@ async fn getopenid_replies_with_group_member_self_mentions_and_private_openids()
         reply[0].body["content"]
             .as_str()
             .unwrap()
-            .starts_with("Lookup failed")
+            .starts_with("查询失败")
     );
 
     let _ = std::fs::remove_dir_all(mapping_path.parent().unwrap());
@@ -542,7 +542,7 @@ async fn registermapping_binds_group_and_member_persists_and_takes_effect_immedi
     );
     let reply = service.fake.take_requests();
     assert_eq!(reply.len(), 1);
-    assert!(reply[0].body["content"].as_str().unwrap().contains("12345"));
+    assert_eq!(reply[0].body["content"], "已将本群绑定到群号 12345。");
 
     // Bind mentioned member via <@openid> to 67890
     service.fake.respond(200, json!({"id": "R2"}));
@@ -636,7 +636,7 @@ async fn registermapping_binds_group_and_member_persists_and_takes_effect_immedi
     let reply = service.fake.take_requests();
     assert_eq!(
         reply[0].body["content"],
-        "user_openid: USER_ONE\nuser_id: 99999"
+        "用户 OpenID：USER_ONE\nQQ 号：99999"
     );
 
     service.fake.respond(200, json!({"id": "R3U"}));
@@ -652,7 +652,7 @@ async fn registermapping_binds_group_and_member_persists_and_takes_effect_immedi
         reply[0].body["content"]
             .as_str()
             .unwrap()
-            .contains("Removed custom mapping")
+            .contains("已解除")
     );
     assert!(
         !CustomMappings::load(&mapping_path, 10_000)
@@ -679,7 +679,7 @@ async fn registermapping_binds_group_and_member_persists_and_takes_effect_immedi
         reply[0].body["content"]
             .as_str()
             .unwrap()
-            .contains("Removed custom mapping")
+            .contains("已解除")
     );
     service.fake.respond(200, json!({"id": "R3UG2"}));
     assert!(
@@ -694,7 +694,7 @@ async fn registermapping_binds_group_and_member_persists_and_takes_effect_immedi
             .is_none()
     );
     let reply = service.fake.take_requests();
-    assert_eq!(reply[0].body["content"], "group_openid: GROUP_ONE");
+    assert_eq!(reply[0].body["content"], "群 OpenID：GROUP_ONE");
 
     // Re-bind GROUP_ONE to 12345 so conflict check below tests live conflict
     service.fake.respond(200, json!({"id": "R3RB"}));
@@ -729,7 +729,7 @@ async fn registermapping_binds_group_and_member_persists_and_takes_effect_immedi
         reply[0].body["content"]
             .as_str()
             .unwrap()
-            .contains("No custom mapping")
+            .contains("没有自定义映射")
     );
 
     // Conflicting group registration is rejected
@@ -751,7 +751,7 @@ async fn registermapping_binds_group_and_member_persists_and_takes_effect_immedi
         reply[0].body["content"]
             .as_str()
             .unwrap()
-            .contains("already mapped")
+            .contains("已被其他群绑定")
     );
     let persisted = CustomMappings::load(&mapping_path, 10_000).unwrap();
     assert_eq!(persisted.groups.get("GROUP_ONE"), Some(&12345));
@@ -786,7 +786,7 @@ async fn admin_openids_restricts_commands_to_listed_admins() {
     );
     let reply = service.fake.take_requests();
     assert_eq!(reply.len(), 1);
-    assert_eq!(reply[0].body["content"], "Permission denied.");
+    assert_eq!(reply[0].body["content"], "权限不足。");
 
     service.fake.respond(200, json!({"id": "R2"}));
     assert!(
@@ -797,7 +797,7 @@ async fn admin_openids_restricts_commands_to_listed_admins() {
     );
     let reply = service.fake.take_requests();
     assert_eq!(reply.len(), 1);
-    assert_eq!(reply[0].body["content"], "Permission denied.");
+    assert_eq!(reply[0].body["content"], "权限不足。");
     assert!(
         CustomMappings::load(&mapping_path, 10_000)
             .unwrap()
@@ -871,7 +871,7 @@ async fn allow_self_mapping_lets_non_admins_manage_only_themselves() {
             reply[0].body["content"]
                 .as_str()
                 .unwrap()
-                .starts_with("Permission denied"),
+                .starts_with("权限不足"),
             "expected permission denied for {cmd}, got {:?}",
             reply[0].body["content"]
         );
@@ -933,7 +933,7 @@ async fn allow_self_mapping_lets_non_admins_manage_only_themselves() {
     let reply = service.fake.take_requests();
     assert_eq!(
         reply[0].body["content"],
-        "member_openid: STRANGER\nuser_id: 44445"
+        "成员 OpenID：STRANGER\nQQ 号：44445"
     );
 
     service.fake.respond(200, json!({"id": "R_UNBIND_ME"}));
@@ -1024,7 +1024,7 @@ async fn empty_admin_openids_denies_all_unless_allow_self_mapping_enabled() {
         service.fake.respond(200, json!({"id": "R_LOCK"}));
         assert!(locked_bridge.translate(env).await.is_none());
         let reply = service.fake.take_requests();
-        assert_eq!(reply[0].body["content"], "Permission denied.");
+        assert_eq!(reply[0].body["content"], "权限不足。");
     }
     assert!(
         CustomMappings::load(&mapping_path, 10_000)
@@ -1060,7 +1060,7 @@ async fn empty_admin_openids_denies_all_unless_allow_self_mapping_enabled() {
             reply[0].body["content"]
                 .as_str()
                 .unwrap()
-                .starts_with("Permission denied")
+                .starts_with("权限不足")
         );
     }
 

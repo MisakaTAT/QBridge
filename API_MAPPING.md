@@ -138,9 +138,10 @@ OneBot v11 的 38 个标准动作名中，QBridge 没有实现的会返回 `UNSU
 `send_private_forward_msg`、`send_group_forward_msg`、`send_forward_msg` 以及普通发送中的纯 node 消息，都会渲染为一条 QQ 自定义 Markdown。
 
 - 节点正文按原顺序展开，相邻节点用独占一行的 `-----` 分隔。缓存引用节点取原消息正文，嵌套节点使用相同格式。
+- 节点文本中的 `http://` 和 `https://` 网址自动渲染为 Markdown 链接，链接文字显示原网址。
 - 自定义节点接受 OB11 作者字段 `user_id` / `uin` 和 `nickname` / `name`。发送时静默丢弃这些值，`get_msg` 读取本次发送的节点时也会省略它们。
 - 支持自定义节点、本地缓存引用节点、嵌套节点、公网 URL 图片和本地/Base64 图片；本地图片会先上传为 `qqbot-media://` 素材，节点图片会读取真实宽高并写入 Markdown，失败时不设置宽高。
-- `source`、`prompt`、`news`、`summary` 是发送参数中的扩展字段。
+- 转发消息不显示标题。`source` 字段可照常传入，`prompt` 和 `news` 显示在首个节点前，`summary` 显示在末尾。
 - 本地文件、Base64 和语音/视频等非 URL 图片返回 `UNSUPPORTED_FORWARD_MEDIA` 或 `UNSUPPORTED_SEGMENT`。
 - QQ 没有提供强制客户端折叠的接口，折叠行为由客户端决定。
 

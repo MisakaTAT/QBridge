@@ -594,7 +594,7 @@ async fn pure_node_message_is_sent_as_markdown() {
     let request = service.fake.requests().remove(0);
     assert_eq!(request.body["msg_type"], 2);
     let content = request.body["markdown"]["content"].as_str().unwrap();
-    assert_eq!(content, "# History\n\nhi");
+    assert_eq!(content, "hi");
 }
 
 #[tokio::test]

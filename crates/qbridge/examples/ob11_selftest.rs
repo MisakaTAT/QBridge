@@ -627,7 +627,7 @@ async fn run_scenario(
         report.skip("5c wakeup", "仅单聊支持互动召回");
     }
 
-    // 6. 合并转发：自定义节点、URL 图片、缓存引用节点。
+    // 6. 合并转发：文本、图片、缓存引用和链接节点。
     let mut nodes = vec![
         json!({"type": "node", "data": {
             "user_id": "10000", "nickname": "QBridge",
@@ -658,12 +658,11 @@ async fn run_scenario(
     if incoming_id > 0 {
         nodes.push(json!({"type": "node", "data": {"id": incoming_id}}));
     }
+    nodes.push(json!({"type": "node", "data": {
+        "content": [{"type": "text", "data": {"text": "访问 Miku 的网站 https://mikuac.com"}}]
+    }}));
     let mut forward = conversation.target_params();
     forward.insert("messages".into(), Value::Array(nodes));
-    forward.insert("source".into(), Value::String("QBridge 自测".into()));
-    forward.insert("prompt".into(), Value::String("合并转发测试".into()));
-    forward.insert("summary".into(), Value::String("自测结束".into()));
-    forward.insert("news".into(), json!([{"text": "合并转发新闻条目"}]));
     forward.insert("active".into(), Value::Bool(true));
     call_report(
         api,

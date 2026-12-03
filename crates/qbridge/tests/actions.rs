@@ -338,7 +338,7 @@ async fn sends_forward_extension_actions() {
             "messages": [
                 {"type": "node", "data": {"user_id": "1", "nickname": "A", "content": "hi"}},
                 {"content": [{"type": "node", "data": {"uin": 2, "name": "B", "content": "bye"}}]},
-                {"user_id": null, "nickname": {}, "content": "ok"}
+                {"user_id": null, "nickname": {}, "content": "访问 Miku 的网站 https://mikuac.com"}
             ],
             "summary": "end"
         }),
@@ -351,7 +351,7 @@ async fn sends_forward_extension_actions() {
     let content = request.body["markdown"]["content"].as_str().unwrap();
     assert_eq!(
         content,
-        "# 合并转发\n\nhi\n\n-----\n\nbye\n\n-----\n\nok\n\nend"
+        "hi\n\n-----\n\nbye\n\n-----\n\n访问 Miku 的网站 [https://mikuac.com](https://mikuac.com)\n\nend"
     );
     let sent = run(
         &bridge,
@@ -367,7 +367,7 @@ async fn sends_forward_extension_actions() {
             {"type": "node", "data": {"content": [{"type": "node", "data": {
                 "content": [{"type": "text", "data": {"text": "bye"}}]
             }}]}},
-            {"type": "node", "data": {"content": [{"type": "text", "data": {"text": "ok"}}]}}
+            {"type": "node", "data": {"content": [{"type": "text", "data": {"text": "访问 Miku 的网站 https://mikuac.com"}}]}}
         ])
     );
 }

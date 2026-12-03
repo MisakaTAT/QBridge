@@ -211,7 +211,7 @@ fn parse_get_openid(
                 })
             } else {
                 Err(ParseCommandError::Usage(format!(
-                    "Usage: send {command} in private chat to get your OpenID."
+                    "在私聊中直接发送 {command} 即可查询自己的 OpenID。"
                 )))
             }
         }
@@ -223,9 +223,7 @@ fn parse_get_openid(
                 [id] => Ok(Command::GetOpenId {
                     target: MentionTarget::Member((*id).to_owned()),
                 }),
-                _ => Err(ParseCommandError::Usage(
-                    "Only one member can be queried at a time.".into(),
-                )),
+                _ => Err(ParseCommandError::Usage("每次只能查询一名成员。".into())),
             },
             [Token::Text(word)] if is_self_keyword(word) => Ok(Command::GetOpenId {
                 target: MentionTarget::SelfMember,
@@ -233,7 +231,7 @@ fn parse_get_openid(
             [Token::Mention(id)] => {
                 if MemberOpenId::new(*id).is_err() {
                     return Err(ParseCommandError::Usage(
-                        "Invalid mentioned member OpenID.".into(),
+                        "被提及成员的 OpenID 无效。".into(),
                     ));
                 }
                 Ok(Command::GetOpenId {
@@ -249,9 +247,7 @@ fn parse_get_openid(
                     })
                     .collect();
                 if inline_mentions.len() > 1 {
-                    return Err(ParseCommandError::Usage(
-                        "Only one member can be queried at a time.".into(),
-                    ));
+                    return Err(ParseCommandError::Usage("每次只能查询一名成员。".into()));
                 }
                 if matches!(args.first(), Some(Token::Text(text)) if text.starts_with('@')) {
                     return match event_mentions {
@@ -259,15 +255,13 @@ fn parse_get_openid(
                             target: MentionTarget::Member((*id).to_owned()),
                         }),
                         [] => Err(ParseCommandError::Usage(format!(
-                            "No member OpenID found in this mention (plain text @ or mentions not provided by QQ). Use a native @ mention, or send {command} me to get your own member OpenID."
+                            "未收到被提及成员的 OpenID。请在 QQ 中选择要提及的成员，或发送 {command} me 查询自己的成员 OpenID。"
                         ))),
-                        _ => Err(ParseCommandError::Usage(
-                            "Only one member can be queried at a time.".into(),
-                        )),
+                        _ => Err(ParseCommandError::Usage("每次只能查询一名成员。".into())),
                     };
                 }
                 Err(ParseCommandError::Usage(format!(
-                    "Usage: {command} (group OpenID), {command} me (your member OpenID), or {command} @member (member OpenID)."
+                    "发送 {command} 查询本群 OpenID，发送 {command} me 查询自己的成员 OpenID，或发送 {command} @成员 查询该成员的 OpenID。"
                 )))
             }
         },
@@ -294,13 +288,11 @@ fn parse_register_mapping(
         match token {
             Token::Mention(id) => {
                 if mention.is_some() {
-                    return Err(ParseCommandError::Usage(
-                        "Only one member can be mapped at a time.".into(),
-                    ));
+                    return Err(ParseCommandError::Usage("每次只能绑定一名成员。".into()));
                 }
                 if MemberOpenId::new(*id).is_err() {
                     return Err(ParseCommandError::Usage(
-                        "Invalid mentioned member OpenID.".into(),
+                        "被提及成员的 OpenID 无效。".into(),
                     ));
                 }
                 mention = Some(*id);
@@ -334,13 +326,11 @@ fn parse_register_mapping(
                 [id] => MentionTarget::Member((*id).to_owned()),
                 [] => {
                     return Err(ParseCommandError::Usage(format!(
-                        "No member OpenID found in this mention (plain text @ or mentions not provided by QQ). Use a native @ mention, or send {command} unbind me to unbind yourself."
+                        "未收到被提及成员的 OpenID。请在 QQ 中选择要提及的成员，或发送 {command} unbind me 解除自己的绑定。"
                     )));
                 }
                 _ => {
-                    return Err(ParseCommandError::Usage(
-                        "Only one member can be unbound at a time.".into(),
-                    ));
+                    return Err(ParseCommandError::Usage("每次只能解绑一名成员。".into()));
                 }
             }
         } else if self_member {
@@ -349,9 +339,7 @@ fn parse_register_mapping(
             match event_mentions {
                 [id] => MentionTarget::Member((*id).to_owned()),
                 _ => {
-                    return Err(ParseCommandError::Usage(
-                        "Only one member can be unbound at a time.".into(),
-                    ));
+                    return Err(ParseCommandError::Usage("每次只能解绑一名成员。".into()));
                 }
             }
         } else {
@@ -377,13 +365,11 @@ fn parse_register_mapping(
             [id] => *id,
             [] => {
                 return Err(ParseCommandError::Usage(format!(
-                    "No member OpenID found in this mention (plain text @ or mentions not provided by QQ). Use a native @ mention, or send {command} me <user_id> to map yourself."
+                    "未收到被提及成员的 OpenID。请在 QQ 中选择要提及的成员，或发送 {command} me <QQ号> 绑定自己。"
                 )));
             }
             _ => {
-                return Err(ParseCommandError::Usage(
-                    "Only one member can be mapped at a time.".into(),
-                ));
+                return Err(ParseCommandError::Usage("每次只能绑定一名成员。".into()));
             }
         };
         let Some(number_text) = number_text else {
@@ -409,9 +395,7 @@ fn parse_register_mapping(
         match event_mentions {
             [id] => MentionTarget::Member((*id).to_owned()),
             _ => {
-                return Err(ParseCommandError::Usage(
-                    "Only one member can be mapped at a time.".into(),
-                ));
+                return Err(ParseCommandError::Usage("每次只能绑定一名成员。".into()));
             }
         }
     } else {
@@ -458,7 +442,7 @@ fn parse_private_register_mapping(
         .filter(|id| *id > 0)
         .ok_or_else(|| {
             ParseCommandError::Usage(format!(
-                "ID must be a positive integer. {}",
+                "号码必须是正整数。{}",
                 private_register_usage(command)
             ))
         })?;
@@ -473,21 +457,18 @@ fn parse_positive_id(text: &str, command: &str) -> Result<i64, ParseCommandError
         .ok()
         .filter(|id| *id > 0)
         .ok_or_else(|| {
-            ParseCommandError::Usage(format!(
-                "ID must be a positive integer. {}",
-                register_usage(command)
-            ))
+            ParseCommandError::Usage(format!("号码必须是正整数。{}", register_usage(command)))
         })
 }
 
 fn register_usage(command: &str) -> String {
     format!(
-        "Usage: {command} <group_id>, {command} me <user_id>, {command} @member <user_id>, or {command} unbind [me|@member]."
+        "绑定本群：{command} <群号>\n绑定自己：{command} me <QQ号>\n绑定成员：{command} @成员 <QQ号>\n解绑：{command} unbind [me|@成员]（省略目标时解绑本群）"
     )
 }
 
 fn private_register_usage(command: &str) -> String {
-    format!("Usage: {command} <user_id> or {command} unbind.")
+    format!("绑定自己的 QQ 号：{command} <QQ号>\n解除绑定：{command} unbind")
 }
 
 async fn custom_mapped_id(
@@ -522,11 +503,11 @@ fn format_openid_reply(
     mapped: Result<Option<i64>, String>,
 ) -> String {
     match mapped {
-        Ok(Some(id)) => format!("{openid_label}: {openid}\n{id_label}: {id}"),
-        Ok(None) => format!("{openid_label}: {openid}"),
+        Ok(Some(id)) => format!("{openid_label}：{openid}\n{id_label}：{id}"),
+        Ok(None) => format!("{openid_label}：{openid}"),
         Err(reason) => {
             tracing::warn!(%reason, "identity command mapping lookup failed");
-            "Lookup failed: could not read the mapping file.".into()
+            "查询失败，无法读取映射文件。".into()
         }
     }
 }
@@ -559,7 +540,7 @@ pub(super) async fn try_handle_c2c(bridge: &Bridge, message: &C2cMessage) -> boo
         .identity_commands
         .is_authorized(user_openid, message.author.union_openid.as_deref());
     let reply = if !is_admin && !bridge.identity_commands.allow_self_mapping {
-        "Permission denied.".to_owned()
+        "权限不足。".to_owned()
     } else {
         match parse(
             &message.content,
@@ -569,7 +550,7 @@ pub(super) async fn try_handle_c2c(bridge: &Bridge, message: &C2cMessage) -> boo
         ) {
             Some(Ok(Command::GetOpenId { .. })) => {
                 let mapped = custom_mapped_id(bridge, IdentityKind::User, user_openid).await;
-                format_openid_reply("user_openid", user_openid, "user_id", mapped)
+                format_openid_reply("用户 OpenID", user_openid, "QQ 号", mapped)
             }
             Some(Ok(Command::RegisterMapping { target_id, .. })) => {
                 execute_register(bridge, IdentityKind::User, user_openid, target_id).await
@@ -607,7 +588,7 @@ pub(super) async fn try_handle_group(bridge: &Bridge, message: &GroupMessage) ->
         .identity_commands
         .is_authorized(sender_openid, message.author.union_openid.as_deref());
     let reply = if !is_admin && !bridge.identity_commands.allow_self_mapping {
-        "Permission denied.".to_owned()
+        "权限不足。".to_owned()
     } else {
         match parse_with_mentions(
             &message.content,
@@ -618,33 +599,32 @@ pub(super) async fn try_handle_group(bridge: &Bridge, message: &GroupMessage) ->
         ) {
             Some(Ok(Command::GetOpenId { target })) => {
                 if !is_admin && !is_self_group_target(&target, sender_openid) {
-                    "Permission denied: non-admin users can only query or bind themselves."
-                        .to_owned()
+                    "权限不足，普通用户只能查询自己的 OpenID。".to_owned()
                 } else {
                     match target {
                         MentionTarget::Default => {
                             let group_openid = message.group_openid.as_str();
                             let mapped =
                                 custom_mapped_id(bridge, IdentityKind::Group, group_openid).await;
-                            format_openid_reply("group_openid", group_openid, "group_id", mapped)
+                            format_openid_reply("群 OpenID", group_openid, "群号", mapped)
                         }
                         MentionTarget::SelfMember => {
                             let mapped =
                                 custom_mapped_id(bridge, IdentityKind::Member, sender_openid).await;
-                            format_openid_reply("member_openid", sender_openid, "user_id", mapped)
+                            format_openid_reply("成员 OpenID", sender_openid, "QQ 号", mapped)
                         }
                         MentionTarget::Member(member_openid) => {
                             let mapped =
                                 custom_mapped_id(bridge, IdentityKind::Member, &member_openid)
                                     .await;
-                            format_openid_reply("member_openid", &member_openid, "user_id", mapped)
+                            format_openid_reply("成员 OpenID", &member_openid, "QQ 号", mapped)
                         }
                     }
                 }
             }
             Some(Ok(Command::RegisterMapping { target, target_id })) => {
                 if !is_admin && !is_self_group_target(&target, sender_openid) {
-                    "Permission denied: non-admin users can only bind themselves.".to_owned()
+                    "权限不足，普通用户只能绑定自己的 QQ 号。".to_owned()
                 } else {
                     let (kind, openid) = match target {
                         MentionTarget::Default => {
@@ -660,7 +640,7 @@ pub(super) async fn try_handle_group(bridge: &Bridge, message: &GroupMessage) ->
             }
             Some(Ok(Command::UnregisterMapping { target })) => {
                 if !is_admin && !is_self_group_target(&target, sender_openid) {
-                    "Permission denied: non-admin users can only unbind themselves.".to_owned()
+                    "权限不足，普通用户只能解除自己的绑定。".to_owned()
                 } else {
                     let (kind, openid) = match target {
                         MentionTarget::Default => {
@@ -690,14 +670,14 @@ async fn execute_register(
 ) -> String {
     if target_id == bridge.self_id {
         return format!(
-            "Mapping failed: target ID cannot equal bot self_id ({}).",
+            "绑定失败，目标号码不能与机器人自身的号码（{}）相同。",
             bridge.self_id
         );
     }
     let (target_label, id_label, other_label) = match kind {
-        IdentityKind::Group => ("current group", "group_id", "another group"),
-        IdentityKind::User => ("user", "user_id", "another user"),
-        IdentityKind::Member => ("member", "user_id", "another user"),
+        IdentityKind::Group => ("本群", "群号", "其他群"),
+        IdentityKind::User => ("该用户", "QQ 号", "其他用户"),
+        IdentityKind::Member => ("该成员", "QQ 号", "其他用户"),
     };
     match bridge
         .store
@@ -712,58 +692,56 @@ async fn execute_register(
     {
         Ok(change) => {
             if !change.changed {
-                format!("{target_label} is already mapped to {id_label} {target_id}.")
+                format!("{target_label}已绑定到{id_label} {target_id}。")
             } else if let Some(previous) = change.previous_id {
-                format!("Mapped {target_label} to {id_label} {target_id} (previous: {previous}).")
+                format!("已将{target_label}绑定的{id_label}从 {previous} 改为 {target_id}。")
             } else {
-                format!("Mapped {target_label} to {id_label} {target_id}.")
+                format!("已将{target_label}绑定到{id_label} {target_id}。")
             }
         }
         Err(StoreError::MappingConflict) => {
-            format!("Mapping failed: {id_label} {target_id} is already mapped to {other_label}.")
+            format!("绑定失败，{id_label} {target_id} 已被{other_label}绑定。")
         }
         Err(StoreError::MappingFile(reason)) => {
             tracing::warn!(reason = %reason, "failed to persist custom identity mapping");
-            "Mapping failed: could not write mapping file. Check server logs and file permissions."
-                .into()
+            "绑定失败，无法写入映射文件。请检查服务日志和文件权限。".into()
         }
         Err(error) => {
             tracing::warn!(reason = %error, "failed to update custom identity mapping");
-            "Mapping failed: internal storage error.".into()
+            "绑定失败，存储服务出现错误。".into()
         }
     }
 }
 
 async fn execute_unregister(bridge: &Bridge, kind: IdentityKind, openid: &str) -> String {
     let (target_label, id_label) = match kind {
-        IdentityKind::Group => ("current group", "group_id"),
-        IdentityKind::User => ("user", "user_id"),
-        IdentityKind::Member => ("member", "user_id"),
+        IdentityKind::Group => ("本群", "群号"),
+        IdentityKind::User => ("该用户", "QQ 号"),
+        IdentityKind::Member => ("该成员", "QQ 号"),
     };
     match bridge
         .store
         .unregister_custom_mapping(kind, openid, bridge.mapping_file.as_deref(), bridge.self_id)
         .await
     {
-        Ok(UnregisterOutcome::NotMapped) => format!("No custom mapping found for {target_label}."),
+        Ok(UnregisterOutcome::NotMapped) => format!("{target_label}没有自定义映射。"),
         Ok(UnregisterOutcome::Unbound {
             previous_id,
             new_id: Some(new_id),
         }) => format!(
-            "Removed custom mapping for {target_label} (was {id_label} {previous_id}, now {new_id})."
+            "已解除{target_label}的绑定。原绑定的{id_label}为 {previous_id}，当前映射号码为 {new_id}。"
         ),
         Ok(UnregisterOutcome::Unbound {
             previous_id,
             new_id: None,
-        }) => format!("Removed custom mapping for {target_label} (was {id_label} {previous_id})."),
+        }) => format!("已解除{target_label}的绑定。原绑定的{id_label}为 {previous_id}。"),
         Err(StoreError::MappingFile(reason)) => {
             tracing::warn!(reason = %reason, "failed to persist custom identity mapping");
-            "Unbind failed: could not write mapping file. Check server logs and file permissions."
-                .into()
+            "解绑失败，无法写入映射文件。请检查服务日志和文件权限。".into()
         }
         Err(error) => {
             tracing::warn!(reason = %error, "failed to remove custom identity mapping");
-            "Unbind failed: internal storage error.".into()
+            "解绑失败，存储服务出现错误。".into()
         }
     }
 }
