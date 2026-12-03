@@ -2,15 +2,17 @@
 
 use crate::{
     bridge::{
-        Bridge, forward,
-        plan::{self, Body, MediaKind, MediaPlan, MediaSource, Plan, StreamState, TextPart},
+        Bridge, forward, group, markdown,
+        plan::{
+            self, Body, MediaKind, MediaPlan, MediaSource, Plan, StreamState, TextFormat, TextPart,
+        },
     },
-    error::{ActionError, NotFoundKind},
+    error::{ActionError, NotFoundKind, UnsupportedKind},
     store::Conversation,
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use qbridge_ob11::{
-    Event, EventKind, Message, MessageFormat, Segment, Target,
+    AtTarget, Event, EventKind, Message, MessageFormat, Segment, Target,
     action::SendMsg,
     event::{GroupSubType, MessageEvent, MessageScene, PrivateSubType, Sender},
 };
@@ -18,6 +20,18 @@ use qbridge_qq::{GroupOpenId, Keyboard, Markdown, Peer, StreamRequest, UserOpenI
 use serde_json::{Map, Value, json};
 
 pub async fn send(bridge: &Bridge, request: SendMsg, now: i64) -> Result<Value, ActionError> {
+    if !bridge.group_member_mentions
+        && matches!(request.target, Target::Group(_))
+        && request
+            .message
+            .0
+            .iter()
+            .any(|segment| matches!(segment, Segment::At(AtTarget::User(_))))
+    {
+        return Err(ActionError::Unsupported(
+            UnsupportedKind::GroupMemberMentionsDisabled,
+        ));
+    }
     let message = prepare_actions(bridge, request.target, request.message, now).await?;
     if message.0.is_empty() {
         return Ok(json!({"message_id": 0}));
@@ -343,10 +357,19 @@ async fn resolve(
     }
 
     let body = match plan.body {
-        Body::Text(parts) => ResolvedBody::Text(resolve_text(bridge, &parts).await?),
+        Body::Text { parts, format } => {
+            let content = resolve_text(bridge, &parts, format).await?;
+            match format {
+                TextFormat::Plain => ResolvedBody::Text(content),
+                TextFormat::Markdown => ResolvedBody::Markdown {
+                    markdown: Markdown::Content { content },
+                    keyboard: None,
+                },
+            }
+        }
         Body::Media { media, text } => ResolvedBody::Media {
             media,
-            text: resolve_text(bridge, &text).await?,
+            text: resolve_text(bridge, &text, TextFormat::Plain).await?,
         },
         Body::Markdown { markdown, keyboard } => ResolvedBody::Markdown {
             markdown,
@@ -374,7 +397,7 @@ async fn resolve(
         },
         Body::Stream { state, text } => ResolvedBody::Stream {
             state,
-            text: resolve_text(bridge, &text).await?,
+            text: resolve_text(bridge, &text, TextFormat::Plain).await?,
         },
         Body::Forward { nodes, options } => {
             let nodes = forward::prepare_media(bridge, nodes).await?;
@@ -473,18 +496,27 @@ async fn resolve_keyboard(
     Ok(keyboard)
 }
 
-async fn resolve_text(bridge: &Bridge, parts: &[TextPart]) -> Result<String, ActionError> {
+async fn resolve_text(
+    bridge: &Bridge,
+    parts: &[TextPart],
+    format: TextFormat,
+) -> Result<String, ActionError> {
     let mut text = String::new();
+    let append_literal = |text: &mut String, value: &str| match format {
+        TextFormat::Plain => text.push_str(value),
+        TextFormat::Markdown => text.push_str(&markdown::escape(value)),
+    };
     for part in parts {
         match part {
-            TextPart::Text(value) => text.push_str(value),
+            TextPart::Text(value) => append_literal(&mut text, value),
+            TextPart::AtAll => text.push_str("<qqbot-at-everyone />"),
             TextPart::Avatar(id) => {
                 let openid = bridge
                     .store
                     .openid(crate::store::IdentityKind::User, *id)
                     .await?
                     .ok_or(ActionError::NotFound(NotFoundKind::UnknownTarget))?;
-                text.push_str(&bridge.qq.avatar_url(&openid));
+                append_literal(&mut text, &bridge.qq.avatar_url(&openid));
             }
             TextPart::GroupInfo { group_id, field } => {
                 let openid = bridge
@@ -495,7 +527,7 @@ async fn resolve_text(bridge: &Bridge, parts: &[TextPart]) -> Result<String, Act
                 let group = qbridge_qq::GroupOpenId::new(openid)
                     .map_err(|_| ActionError::NotFound(NotFoundKind::UnknownTarget))?;
                 let info = bridge.qq.group_info(&group).await?;
-                text.push_str(&match field.as_str() {
+                let value = match field.as_str() {
                     "group_name" => info.group_name,
                     "group_brief" => info.group_finger_memo.unwrap_or_default(),
                     "member_count" => info.group_member_num.unwrap_or(0).to_string(),
@@ -506,17 +538,14 @@ async fn resolve_text(bridge: &Bridge, parts: &[TextPart]) -> Result<String, Act
                                 .into(),
                         ));
                     }
-                });
+                };
+                append_literal(&mut text, &value);
             }
             TextPart::At(id) => {
-                let openid = bridge
-                    .store
-                    .openid(crate::store::IdentityKind::Member, *id)
-                    .await?
-                    .ok_or(ActionError::NotFound(NotFoundKind::UnknownTarget))?;
-                text.push_str("<@!");
-                text.push_str(&openid);
-                text.push('>');
+                let member = group::member_openid(bridge, *id).await?;
+                text.push_str("<qqbot-at-user id=\"");
+                text.push_str(member.as_str());
+                text.push_str("\" />");
             }
         }
     }

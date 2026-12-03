@@ -323,6 +323,8 @@ async fn config_never_leaks_secrets_and_preserves_http_post_secrets_on_removal()
         .await
         .unwrap();
     let mut cfg = initial["config"].clone();
+    assert_eq!(cfg["qq"]["group_member_mentions"], true);
+    cfg["qq"]["group_member_mentions"] = json!(false);
     assert_eq!(cfg["http_enabled"], false);
     assert_eq!(cfg["forward_ws_enabled"], false);
     assert!(cfg["reverse_ws"].as_array().unwrap().is_empty());
@@ -380,6 +382,13 @@ async fn config_never_leaks_secrets_and_preserves_http_post_secrets_on_removal()
 
     // Delete first http_post item and save; second item must keep post-secret-2 via source_index.
     let mut updated = serde_json::from_str::<Value>(&text).unwrap()["config"].clone();
+    assert_eq!(
+        updated["qq"]
+            .as_object_mut()
+            .unwrap()
+            .remove("group_member_mentions"),
+        Some(json!(false))
+    );
     let second_item = updated["http_post"][1].clone();
     updated["http_post"] = json!([second_item]);
     let save2 = client
@@ -392,6 +401,7 @@ async fn config_never_leaks_secrets_and_preserves_http_post_secrets_on_removal()
     assert_eq!(save2.status(), 200);
 
     let on_disk = Config::load(&config_path).unwrap().resolve().unwrap();
+    assert!(!on_disk.qq.group_member_mentions);
     assert_eq!(on_disk.qq.secret, "qq-secret-val");
     assert_eq!(on_disk.access_token.as_deref(), Some("ob11-secret-val"));
     assert_eq!(on_disk.http_post.len(), 1);

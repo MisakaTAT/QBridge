@@ -218,6 +218,7 @@ app_id = "1234"
 secret = "{SECRET}"
 source = "webhook"
 intents = ["group_and_c2c", "group_member", "interaction"]
+group_member_mentions = false
 
 [qq.webhook]
 bind = "{webhook_address}"
@@ -374,6 +375,37 @@ rate_limit_ms = 10
     let member_id = added["user_id"].as_i64().unwrap();
     assert!(added["operator_id"].is_null());
     assert_eq!(added["qq"]["event_type"], "GROUP_MEMBER_ADD");
+
+    let before_mentions = qq.fake.requests().len();
+    let disabled: Value = http
+        .post(format!("{api_url}/send_group_msg"))
+        .bearer_auth("OB11TOKEN")
+        .json(&json!({"group_id": group_id, "message": format!("[CQ:at,qq={member_id}] hello")}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(disabled["reason"], "UNSUPPORTED_SEGMENT");
+    assert_eq!(qq.fake.requests().len(), before_mentions);
+
+    qq.fake.respond(200, json!({"id": "OUT-ALL"}));
+    let all: Value = http
+        .post(format!("{api_url}/send_group_msg"))
+        .bearer_auth("OB11TOKEN")
+        .json(&json!({"group_id": group_id, "message": "[CQ:at,qq=all] 公告", "active": true}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(all["status"], "ok");
+    assert_eq!(
+        qq.fake.requests().last().unwrap().body,
+        json!({"msg_type": 0, "content": "<qqbot-at-everyone /> 公告"})
+    );
 
     let remove = json!({
         "id": "EVENT-REMOVE",

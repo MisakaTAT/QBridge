@@ -511,6 +511,7 @@ async fn run_once(
             online.clone(),
             config.cache.policy(),
         )
+        .with_group_member_mentions(config.qq.group_member_mentions)
         .with_identity_commands(
             config.identity_commands.clone(),
             Some(config.mapping_file.clone()),

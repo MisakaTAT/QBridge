@@ -89,7 +89,7 @@ OneBot v11 的 38 个标准动作名中，QBridge 没有实现的会返回 `UNSU
 | 段 | 发送支持 | 说明 |
 | --- | --- | --- |
 | `text` | 支持 | 多个文本段拼接 |
-| `at` | 群聊支持 | 普通成员转成 `<@!openid>`；`at all` 转成 `<qqbot-at-everyone />`（需群管理员，每群每天 1 次）；单聊 `at` 返回 `UNSUPPORTED_SEGMENT` |
+| `at` | 群聊支持 | 指定成员时，整条群文本自动转为 Markdown（`msg_type=2`），用 `<qqbot-at-user id="member_openid" />` 提及成员。`qq=all` 使用 `<qqbot-at-everyone />`，单独或仅配文本时发 `msg_type=0`，与成员提及同发时随正文发 `msg_type=2`。@全体要求机器人是群管理员，每群每个自然日限 1 次。单聊 `at` 返回 `UNSUPPORTED_SEGMENT`。 |
 | `image` | 单个 | HTTP(S) URL、`base64://`、`file://`；`file://` 超过 5 MiB 自动分片上传（最大 200 MiB） |
 | `record` | 单个 | 同上；QQ 文件类型为语音 |
 | `video` | 单个 | 同上；QQ 文件类型为视频 |
@@ -112,7 +112,8 @@ OneBot v11 的 38 个标准动作名中，QBridge 没有实现的会返回 `UNSU
 
 组合规则：
 
-- 一条消息最多一个媒体段；媒体段可以附带文本。
+- 一条消息最多一个媒体段，媒体段可以附带普通文本。`at` 段与 `image`、`record`、`video` 或 `file` 混排时，上传前返回 `UNSUPPORTED_MESSAGE_COMBINATION`。
+- `[qq].group_member_mentions` 默认开启。关闭后，发送含指定成员 `at` 段的群消息会返回 `UNSUPPORTED_SEGMENT`，包括带 `at_sender=true` 的群快速回复。`qq=all` 仍可使用。开启时，自动生成的 Markdown 会转义 OB11 `text` 段中的标记，保留普通文本的显示语义。
 - Markdown 不能与独立文本、图片或其他媒体段混排；文字和图片应写进 Markdown 正文。
 - 键盘必须与 Markdown 同时出现。
 - `reply` 与 `active=true` 不能同时使用。
@@ -157,7 +158,7 @@ OneBot v11 的 38 个标准动作名中，QBridge 没有实现的会返回 `UNSU
 | `INTERACTION_CREATE` | `notice` / `interaction`，子类型 `button` |
 
 - 附件按 MIME 转为 `image`、`record`、`video`；其他类型转为 `qq_attachment` 扩展段。
-- 入站消息附加 `to_me` 布尔字段（私聊与 `GROUP_AT_MESSAGE_CREATE` 为 `true`，`GROUP_MESSAGE_CREATE` 仅在提及机器人时为 `true`）；群消息自动剔除 `@机器人` 与紧随的前导空白，并将 `<@!member_openid>` / `<qqbot-at-everyone />` 还原为 OB11 `at` 段。
+- 入站消息附加 `to_me` 布尔字段（私聊与 `GROUP_AT_MESSAGE_CREATE` 为 `true`，`GROUP_MESSAGE_CREATE` 仅在提及机器人时为 `true`）。群消息自动剔除 `@机器人` 与紧随的前导空白，并将 `<qqbot-at-user id="member_openid" />` 和 `<qqbot-at-everyone />` 还原为 OB11 `at` 段。接收时也兼容旧成员标签 `<@openid>` 和 `<@!openid>`。
 - 入站消息解析发送者昵称、群内昵称（`member_nickname` → `sender.card`）与头像并自动写入 `profile_cache`；群聊事件与群资料显式保留 `union_group_openid`。
 - `qq` 扩展字段保留官方消息 ID、作者、`message_scene` 和原始事件数据。
 - 群成员和入群申请事件需要 Gateway intent `group_member`（1<<24）；入群申请的 `flag` 格式为 `qq_group:{group_id}:{user_id}:{join_request_id}`，`set_group_add_request` 会解析它。

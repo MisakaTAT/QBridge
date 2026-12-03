@@ -5,6 +5,7 @@ pub mod events;
 pub mod extension;
 pub mod forward;
 pub mod group;
+mod markdown;
 pub(crate) mod notices;
 pub mod plan;
 pub mod query;
@@ -106,6 +107,7 @@ impl Default for CachePolicy {
 
 pub struct Bridge {
     pub(crate) qq: Arc<Client>,
+    group_member_mentions: bool,
     pub(crate) store: Store,
     pub(crate) self_id: i64,
     pub(crate) state: BotState,
@@ -189,6 +191,7 @@ impl Bridge {
     ) -> Self {
         Self {
             qq,
+            group_member_mentions: true,
             store,
             self_id,
             state: BotState::new(online),
@@ -197,6 +200,11 @@ impl Bridge {
             identity_commands: IdentityCommandOptions::default(),
             mapping_file: None,
         }
+    }
+
+    pub fn with_group_member_mentions(mut self, enabled: bool) -> Self {
+        self.group_member_mentions = enabled;
+        self
     }
 
     /// 配置内置身份映射指令与独立持久化映射文件路径。

@@ -1,7 +1,7 @@
 //! 合并转发：把 OB11 node 消息渲染为一条 QQ 自定义 Markdown。
 
 use crate::{
-    bridge::{Bridge, plan::ForwardOptions},
+    bridge::{Bridge, markdown::escape, plan::ForwardOptions},
     error::{ActionError, NotFoundKind, UnsupportedKind},
     store::Store,
 };
@@ -389,26 +389,6 @@ fn author_title(name: Option<&str>, id: Option<&str>) -> String {
 
 fn single_line(value: &str) -> String {
     value.replace(['\n', '\r', '\t'], " ")
-}
-
-fn escape(text: &str) -> String {
-    let mut result = String::new();
-    for character in text.chars() {
-        match character {
-            '&' => result.push_str("&amp;"),
-            '<' => result.push_str("&lt;"),
-            '>' => result.push_str("&gt;"),
-            '\r' => {}
-            character if character.is_control() && character != '\n' && character != '\t' => {}
-            character => {
-                if "\\`*_{}[]()#+-.!|~".contains(character) {
-                    result.push('\\');
-                }
-                result.push(character);
-            }
-        }
-    }
-    result
 }
 
 #[cfg(test)]

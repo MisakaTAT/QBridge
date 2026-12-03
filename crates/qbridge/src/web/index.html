@@ -266,6 +266,14 @@
             </div>
 
             <div class="py-5 grid sm:grid-cols-3 gap-3 items-start">
+              <label for="f-group-member-mentions" class="font-medium text-stone-800">群成员提及</label>
+              <label class="sm:col-span-2 flex items-center gap-2 cursor-pointer">
+                <input id="f-group-member-mentions" type="checkbox" class="w-4 h-4 accent-stone-900" />
+                允许通过 OneBot at 段 @指定群成员
+              </label>
+            </div>
+
+            <div class="py-5 grid sm:grid-cols-3 gap-3 items-start">
               <div>
                 <label for="f-source" class="font-medium text-stone-800">事件来源</label>
                 <p class="text-xs text-stone-400 mt-0.5">无公网域名请选 Gateway</p>
@@ -917,6 +925,7 @@
 
       function fillSettings(c) {
         $("f-appid").value = c.qq.app_id || "";
+        $("f-group-member-mentions").checked = c.qq.group_member_mentions ?? true;
         mountSecret("qq-secret", c.qq.secret);
         $("f-source").value = c.qq.source || "gateway";
         const intentSet = new Set(c.qq.intents || []);
@@ -993,6 +1002,7 @@
           }),
           qq: {
             app_id: $("f-appid").value.trim(),
+            group_member_mentions: $("f-group-member-mentions").checked,
             secret: readSecret("qq-secret"),
             source: $("f-source").value,
             intents: [...document.querySelectorAll("[data-intent]")].filter((cb) => cb.checked).map((cb) => cb.dataset.intent),

@@ -111,6 +111,7 @@ pub struct HttpPostDto {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct QqDto {
     pub app_id: String,
+    pub group_member_mentions: Option<bool>,
     pub secret: SecretField,
     pub source: QqSource,
     pub intents: Vec<IntentName>,
@@ -193,6 +194,7 @@ impl ConfigDto {
                 .collect(),
             qq: QqDto {
                 app_id: config.qq.app_id.clone(),
+                group_member_mentions: Some(config.qq.group_member_mentions),
                 secret: SecretField::from_secret(Some(&config.qq.secret)),
                 source: config.qq.source,
                 intents: config.qq.intents.clone(),
@@ -323,6 +325,9 @@ impl ConfigDto {
             http_post,
             qq: QqConfig {
                 app_id: self.qq.app_id.trim().to_owned(),
+                group_member_mentions: self.qq.group_member_mentions.unwrap_or_else(|| {
+                    existing.is_none_or(|config| config.qq.group_member_mentions)
+                }),
                 source: self.qq.source,
                 intents: self.qq.intents,
                 shards,

@@ -155,6 +155,25 @@ secret = "s"
 }
 
 #[test]
+fn group_member_mentions_defaults_on_and_round_trips() {
+    let with_option = |line: &str| SAMPLE.replace("[qq]", &format!("[qq]\n{line}"));
+    for (line, expected) in [
+        ("", true),
+        ("group_member_mentions = true", true),
+        ("group_member_mentions = false", false),
+    ] {
+        let config = Config::parse(&with_option(line)).unwrap();
+        assert_eq!(config.resolve().unwrap().qq.group_member_mentions, expected);
+        let saved = config.to_toml_string().unwrap();
+        assert!(saved.contains(&format!("group_member_mentions = {expected}")));
+    }
+    assert!(matches!(
+        Config::parse(&with_option(r#"group_member_mentions = "true""#)),
+        Err(Error::Toml(_))
+    ));
+}
+
+#[test]
 fn rejects_unknown_fields() {
     let error = Config::parse(
         r#"

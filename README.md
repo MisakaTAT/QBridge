@@ -197,7 +197,7 @@ docker logs qbridge
 - [x] 撤回群成员消息（需权限）
 - [x] 快速操作
 - [x] 本地文件分片上传
-- [x] 群聊 `@全体成员`
+- [x] 群聊 `@成员` 和 `@全体成员`
 
 ### 群管理
 
@@ -376,7 +376,8 @@ HTTP API 的动作参数支持 JSON、query 和表单；HTTP POST 上报事件�
 - **profile 缓存**：好友列表和群成员列表会读取昵称/名片缓存，减少重复接口调用。
 - **大文件**：本地媒体流式读取，按 QQ `upload_prepare`/分片流程上传。
 - **Markdown 图片**：支持 `![说明 #宽px #高px](url)`；合并转发节点图片会读取真实宽高后写入。
-- **群聊 @全体**：`[CQ:at,qq=all]` 转换为 `<qqbot-at-everyone />`。
+- **群聊提及**。`[CQ:at,qq=成员ID]` 可直接与文本拼接。QBridge 自动用 Markdown 发送，并将成员 ID 转为 `<qqbot-at-user id="member_openid" />`。`[CQ:at,qq=all]` 使用 `<qqbot-at-everyone />`，只提及全体时可直接发文本。含 `at` 的消息不能与媒体段混发。
+- **群成员提及开关**。`[qq].group_member_mentions` 默认为 `true`。设为 `false` 后，包含指定成员 `at` 段的群发送请求返回 `UNSUPPORTED_SEGMENT`。`@全体` 仍可使用。也可在 Web 管理页的「QQ 官方 → 群成员提及」中修改。
 
 ## 已知限制
 

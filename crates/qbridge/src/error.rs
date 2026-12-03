@@ -8,6 +8,7 @@ use qbridge_qq::Error as QqError;
 pub enum UnsupportedKind {
     Action,
     Segment,
+    GroupMemberMentionsDisabled,
     MessageCombination,
     SegmentOption,
     ForwardMedia,
@@ -72,7 +73,9 @@ impl ActionError {
             Self::UnknownAction => "UNKNOWN_ACTION",
             Self::Unsupported(kind) => match kind {
                 UnsupportedKind::Action => "UNSUPPORTED_ACTION",
-                UnsupportedKind::Segment => "UNSUPPORTED_SEGMENT",
+                UnsupportedKind::Segment | UnsupportedKind::GroupMemberMentionsDisabled => {
+                    "UNSUPPORTED_SEGMENT"
+                }
                 UnsupportedKind::MessageCombination => "UNSUPPORTED_MESSAGE_COMBINATION",
                 UnsupportedKind::SegmentOption => "UNSUPPORTED_SEGMENT_OPTION",
                 UnsupportedKind::ForwardMedia => "UNSUPPORTED_FORWARD_MEDIA",
@@ -110,6 +113,9 @@ impl ActionError {
             Self::Unsupported(kind) => match kind {
                 UnsupportedKind::Action => "this action is not supported".into(),
                 UnsupportedKind::Segment => "this message segment is not supported".into(),
+                UnsupportedKind::GroupMemberMentionsDisabled => {
+                    "group member mentions are disabled by qq.group_member_mentions".into()
+                }
                 UnsupportedKind::MessageCombination => {
                     "this combination of message segments is not supported".into()
                 }

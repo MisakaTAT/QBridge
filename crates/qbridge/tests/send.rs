@@ -125,7 +125,7 @@ async fn uploads_media_before_sending() {
 }
 
 #[tokio::test]
-async fn converts_group_mentions_to_openid_placeholders() {
+async fn sends_group_member_mentions_in_markdown() {
     let service = service().await;
     let store = memory_store();
     let group = store.identity(IdentityKind::Group, "GROUP").await.unwrap();
@@ -144,15 +144,25 @@ async fn converts_group_mentions_to_openid_placeholders() {
         json!({
             "group_id": group,
             "message": [
+                {"type": "text", "data": {"text": "hello "}},
                 {"type": "at", "data": {"qq": member}},
-                {"type": "text", "data": {"text": " hello"}}
+                {"type": "text", "data": {"text": " *literal* <qqbot-at-everyone /> "}},
+                {"type": "at", "data": {"qq": "all"}}
             ]
         }),
     )
     .await
     .unwrap();
     let request = service.fake.requests().remove(0);
-    assert_eq!(request.body["content"], "<@!MEMBER> hello");
+    assert_eq!(
+        request.body,
+        json!({
+            "msg_type": 2,
+            "markdown": {"content": r#"hello <qqbot-at-user id="MEMBER" /> \*literal\* &lt;qqbot\-at\-everyone /&gt; <qqbot-at-everyone />"#},
+            "msg_id": "IN",
+            "msg_seq": 1
+        })
+    );
 }
 
 #[tokio::test]
@@ -817,6 +827,7 @@ async fn sends_group_at_all_as_qqbot_tag() {
     .await
     .unwrap();
     let request = &service.fake.requests()[0];
+    assert_eq!(request.body["msg_type"], 0);
     assert_eq!(request.body["content"], "<qqbot-at-everyone /> 公告");
 }
 

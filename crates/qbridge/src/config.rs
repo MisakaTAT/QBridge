@@ -74,6 +74,9 @@ pub struct Config {
 #[serde(deny_unknown_fields)]
 pub struct QqConfig {
     pub app_id: String,
+    /// 是否允许通过 OB11 `at` 段提及指定群成员。
+    #[serde(default = "default_true")]
+    pub group_member_mentions: bool,
     #[serde(default)]
     pub source: QqSource,
     #[serde(default = "default_intents")]
@@ -504,6 +507,7 @@ pub struct ResolvedWeb {
 
 pub struct ResolvedQq {
     pub app_id: String,
+    pub group_member_mentions: bool,
     pub secret: String,
     pub source: QqSource,
     pub intents: Intents,
@@ -610,6 +614,7 @@ impl Config {
             http_post: Vec::new(),
             qq: QqConfig {
                 app_id: String::new(),
+                group_member_mentions: true,
                 source: QqSource::Gateway,
                 intents: default_intents(),
                 shards: ShardSetting::default(),
@@ -830,6 +835,7 @@ impl Config {
         Ok(ResolvedConfig {
             qq: ResolvedQq {
                 app_id: app_id.to_owned(),
+                group_member_mentions: self.qq.group_member_mentions,
                 secret,
                 source: self.qq.source,
                 intents,

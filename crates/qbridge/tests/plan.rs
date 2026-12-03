@@ -1,4 +1,4 @@
-use qbridge::bridge::plan::{self, Body, MediaKind, MediaSource, Plan, TextPart};
+use qbridge::bridge::plan::{self, Body, MediaKind, MediaSource, Plan, TextFormat, TextPart};
 use qbridge::error::{ActionError, UnsupportedKind};
 use qbridge_ob11::{AtTarget, Media, Message, Node, Segment, Target};
 use qbridge_qq::{Keyboard, Markdown};
@@ -28,7 +28,7 @@ fn plan_message(message: Message, extra: serde_json::Value) -> Result<Plan, Acti
 }
 
 #[test]
-fn texts_and_group_mentions_become_text_parts() {
+fn texts_and_group_member_mentions_plan_markdown() {
     let message = Message(vec![
         Segment::Text("hello ".into()),
         Segment::At(AtTarget::User(7)),
@@ -37,27 +37,35 @@ fn texts_and_group_mentions_become_text_parts() {
     let plan = plan_message(message, json!({})).unwrap();
     assert_eq!(
         plan.body,
-        Body::Text(vec![
-            TextPart::Text("hello ".into()),
-            TextPart::At(7),
-            TextPart::Text("!".into())
-        ])
+        Body::Text {
+            format: TextFormat::Markdown,
+            parts: vec![
+                TextPart::Text("hello ".into()),
+                TextPart::At(7),
+                TextPart::Text("!".into())
+            ]
+        }
     );
     assert!(!plan.active);
 }
 
 #[test]
 fn rejects_private_mentions_and_maps_group_at_all() {
-    let message = Message(vec![Segment::At(AtTarget::User(7))]);
-    assert_eq!(
-        plan::plan(Target::Private(1), &message, &Map::new()).unwrap_err(),
-        ActionError::Unsupported(UnsupportedKind::Segment)
-    );
+    for target in [AtTarget::User(7), AtTarget::All] {
+        let message = Message(vec![Segment::At(target)]);
+        assert_eq!(
+            plan::plan(Target::Private(1), &message, &Map::new()).unwrap_err(),
+            ActionError::Unsupported(UnsupportedKind::Segment)
+        );
+    }
     let message = Message(vec![Segment::At(AtTarget::All)]);
     let plan = plan_message(message, json!({})).unwrap();
     assert_eq!(
         plan.body,
-        Body::Text(vec![TextPart::Text("<qqbot-at-everyone />".into())])
+        Body::Text {
+            format: TextFormat::Plain,
+            parts: vec![TextPart::AtAll]
+        }
     );
 }
 
@@ -78,6 +86,24 @@ fn allows_one_media_segment_with_text() {
         MediaSource::Url("https://example.com/a.png".into())
     );
     assert_eq!(text, vec![TextPart::Text("look".into())]);
+}
+
+#[test]
+fn rejects_media_captions_with_group_mentions() {
+    for target in [AtTarget::User(7), AtTarget::All] {
+        for media in [
+            Segment::Image(media("https://example.com/i")),
+            Segment::Record(media("https://example.com/r")),
+            Segment::Video(media("https://example.com/v")),
+            Segment::File(media("https://example.com/f")),
+        ] {
+            let message = Message(vec![media, Segment::At(target)]);
+            assert_eq!(
+                plan_message(message, json!({})).unwrap_err(),
+                ActionError::Unsupported(UnsupportedKind::MessageCombination)
+            );
+        }
+    }
 }
 
 #[test]
@@ -383,7 +409,13 @@ fn plans_file_card_input_and_wakeup_segments() {
     .unwrap();
     assert!(wakeup.wakeup);
     assert!(wakeup.active);
-    assert!(matches!(wakeup.body, Body::Text(_)));
+    assert!(matches!(
+        wakeup.body,
+        Body::Text {
+            format: TextFormat::Plain,
+            ..
+        }
+    ));
 
     let active = plan_message(
         Message(vec![
@@ -396,7 +428,10 @@ fn plans_file_card_input_and_wakeup_segments() {
     assert!(active.active);
     assert_eq!(
         active.body,
-        Body::Text(vec![TextPart::Text("broadcast".into())])
+        Body::Text {
+            format: TextFormat::Plain,
+            parts: vec![TextPart::Text("broadcast".into())]
+        }
     );
 
     assert_eq!(

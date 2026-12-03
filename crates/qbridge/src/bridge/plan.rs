@@ -18,7 +18,10 @@ pub struct Plan {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Body {
-    Text(Vec<TextPart>),
+    Text {
+        parts: Vec<TextPart>,
+        format: TextFormat,
+    },
     Media {
         media: MediaPlan,
         text: Vec<TextPart>,
@@ -62,8 +65,15 @@ pub struct CardPlan {
 pub enum TextPart {
     Text(String),
     At(i64),
+    AtAll,
     Avatar(i64),
     GroupInfo { group_id: i64, field: String },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextFormat {
+    Plain,
+    Markdown,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -147,7 +157,7 @@ pub fn plan(
                 if !matches!(target, Target::Group(_)) {
                     return Err(ActionError::Unsupported(UnsupportedKind::Segment));
                 }
-                text.push(TextPart::Text("<qqbot-at-everyone />".into()));
+                text.push(TextPart::AtAll);
             }
             Segment::At(AtTarget::User(id)) => {
                 if !matches!(target, Target::Group(_)) {
@@ -456,6 +466,14 @@ pub fn plan(
         });
     }
     if let Some(media) = media {
+        if text
+            .iter()
+            .any(|part| matches!(part, TextPart::At(_) | TextPart::AtAll))
+        {
+            return Err(ActionError::Unsupported(
+                UnsupportedKind::MessageCombination,
+            ));
+        }
         return Ok(Plan {
             body: Body::Media { media, text },
             reply,
@@ -468,8 +486,16 @@ pub fn plan(
             "message must contain text, media, markdown or a forward node".into(),
         ));
     }
+    let format = if text.iter().any(|part| matches!(part, TextPart::At(_))) {
+        TextFormat::Markdown
+    } else {
+        TextFormat::Plain
+    };
     Ok(Plan {
-        body: Body::Text(text),
+        body: Body::Text {
+            parts: text,
+            format,
+        },
         reply,
         active,
         wakeup,
