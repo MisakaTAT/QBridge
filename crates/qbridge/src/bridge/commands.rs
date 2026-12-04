@@ -5,7 +5,7 @@ use crate::{
         Bridge,
         events::{GroupMention, next_group_mention},
     },
-    store::{CustomMappings, Error as StoreError, IdentityKind, UnregisterOutcome},
+    store::{Error as StoreError, IdentityKind, UnregisterOutcome},
 };
 use qbridge_qq::{
     GroupOpenId, MemberOpenId, OutgoingMessage, Peer, UserOpenId,
@@ -476,24 +476,11 @@ async fn custom_mapped_id(
     kind: IdentityKind,
     openid: &str,
 ) -> Result<Option<i64>, String> {
-    let Some(path) = bridge.mapping_file.clone() else {
-        return Ok(None);
-    };
-    let self_id = bridge.self_id;
-    let mappings = tokio::task::spawn_blocking(move || CustomMappings::load(&path, self_id))
+    bridge
+        .store
+        .custom_number(kind, openid)
         .await
-        .map_err(|error| {
-            if error.is_cancelled() {
-                "mapping lookup task cancelled"
-            } else {
-                "mapping lookup task panicked"
-            }
-        })?
-        .map_err(|error| error.to_string())?;
-    Ok(match kind {
-        IdentityKind::Group => mappings.groups.get(openid).copied(),
-        IdentityKind::User | IdentityKind::Member => mappings.users.get(openid).copied(),
-    })
+        .map_err(|error| error.to_string())
 }
 
 fn format_openid_reply(
@@ -507,7 +494,7 @@ fn format_openid_reply(
         Ok(None) => format!("{openid_label}：{openid}"),
         Err(reason) => {
             tracing::warn!(%reason, "identity command mapping lookup failed");
-            "查询失败，无法读取映射文件。".into()
+            "查询失败，无法读取映射。".into()
         }
     }
 }
@@ -633,13 +620,12 @@ pub(super) async fn prepare_group(
                         }
                         MentionTarget::SelfMember => {
                             let mapped =
-                                custom_mapped_id(bridge, IdentityKind::Member, sender_openid).await;
+                                custom_mapped_id(bridge, IdentityKind::User, sender_openid).await;
                             format_openid_reply("成员 OpenID", sender_openid, "QQ 号", mapped)
                         }
                         MentionTarget::Member(member_openid) => {
                             let mapped =
-                                custom_mapped_id(bridge, IdentityKind::Member, &member_openid)
-                                    .await;
+                                custom_mapped_id(bridge, IdentityKind::User, &member_openid).await;
                             format_openid_reply("成员 OpenID", &member_openid, "QQ 号", mapped)
                         }
                     }
@@ -653,10 +639,8 @@ pub(super) async fn prepare_group(
                         MentionTarget::Default => {
                             (IdentityKind::Group, message.group_openid.as_str())
                         }
-                        MentionTarget::SelfMember => (IdentityKind::Member, sender_openid),
-                        MentionTarget::Member(ref openid) => {
-                            (IdentityKind::Member, openid.as_str())
-                        }
+                        MentionTarget::SelfMember => (IdentityKind::User, sender_openid),
+                        MentionTarget::Member(ref openid) => (IdentityKind::User, openid.as_str()),
                     };
                     execute_register(bridge, kind, openid, target_id).await
                 }
@@ -669,10 +653,8 @@ pub(super) async fn prepare_group(
                         MentionTarget::Default => {
                             (IdentityKind::Group, message.group_openid.as_str())
                         }
-                        MentionTarget::SelfMember => (IdentityKind::Member, sender_openid),
-                        MentionTarget::Member(ref openid) => {
-                            (IdentityKind::Member, openid.as_str())
-                        }
+                        MentionTarget::SelfMember => (IdentityKind::User, sender_openid),
+                        MentionTarget::Member(ref openid) => (IdentityKind::User, openid.as_str()),
                     };
                     execute_unregister(bridge, kind, openid).await
                 }
@@ -703,7 +685,6 @@ async fn execute_register(
     let (target_label, id_label, other_label) = match kind {
         IdentityKind::Group => ("本群", "群号", "其他群"),
         IdentityKind::User => ("该用户", "QQ 号", "其他用户"),
-        IdentityKind::Member => ("该成员", "QQ 号", "其他用户"),
     };
     match bridge
         .store
@@ -719,7 +700,7 @@ async fn execute_register(
         Ok(change) => {
             if !change.changed {
                 format!("{target_label}已绑定到{id_label} {target_id}。")
-            } else if let Some(previous) = change.previous_id {
+            } else if let Some(previous) = change.previous_custom_id {
                 format!("已将{target_label}绑定的{id_label}从 {previous} 改为 {target_id}。")
             } else {
                 format!("已将{target_label}绑定到{id_label} {target_id}。")
@@ -743,7 +724,6 @@ async fn execute_unregister(bridge: &Bridge, kind: IdentityKind, openid: &str) -
     let (target_label, id_label) = match kind {
         IdentityKind::Group => ("本群", "群号"),
         IdentityKind::User => ("该用户", "QQ 号"),
-        IdentityKind::Member => ("该成员", "QQ 号"),
     };
     match bridge
         .store
@@ -753,14 +733,11 @@ async fn execute_unregister(bridge: &Bridge, kind: IdentityKind, openid: &str) -
         Ok(UnregisterOutcome::NotMapped) => format!("{target_label}没有自定义映射。"),
         Ok(UnregisterOutcome::Unbound {
             previous_id,
-            new_id: Some(new_id),
+            new_id,
         }) => format!(
             "已解除{target_label}的绑定。原绑定的{id_label}为 {previous_id}，当前映射号码为 {new_id}。"
         ),
-        Ok(UnregisterOutcome::Unbound {
-            previous_id,
-            new_id: None,
-        }) => format!("已解除{target_label}的绑定。原绑定的{id_label}为 {previous_id}。"),
+        Err(StoreError::MappingConflict) => format!("解绑失败，自动分配的{id_label}已被占用。"),
         Err(StoreError::MappingFile(reason)) => {
             tracing::warn!(reason = %reason, "failed to persist custom identity mapping");
             "解绑失败，无法写入映射文件。请检查服务日志和文件权限。".into()

@@ -150,7 +150,7 @@ queue_capacity = 4
     assert_eq!(auth["op"], 2);
     send(
         &mut ws,
-        json!({"op":0,"s":1,"t":"READY","d":{"session_id":"session"}}),
+        json!({"op":0,"s":1,"t":"READY","d":{"session_id":"session","user":{"id":"BOT"}}}),
     )
     .await;
     send(&mut ws, group(2, "A", "/registermapping me 54321")).await;
@@ -161,8 +161,12 @@ queue_capacity = 4
     let mut earlier = group(3, "A", "same group");
     earlier["d"]["timestamp"] = json!(earlier["d"]["timestamp"].as_i64().unwrap() - 20);
     earlier["d"]["author"]["nickname"] = json!("Earlier");
-    let mut later = group(4, "B", "other group");
+    let mut later = group(4, "B", "<@BOT> <@BOT_FLAG> other group");
+    later["id"] = json!("gateway-event-4");
     later["d"]["author"]["nickname"] = json!("Latest");
+    later["d"]["mentions"] = json!([{"member_openid":"BOT_FLAG","is_you":true}]);
+    later["d"]["future_field"] = json!([true, null, {"number":42}]);
+    let raw_group_message = later["d"].clone();
     send(&mut ws, earlier).await;
     let other_started = std::time::Instant::now();
     send(&mut ws, later).await;
@@ -176,6 +180,7 @@ queue_capacity = 4
     );
     assert_eq!(other["raw_message"], "other group");
     assert_eq!(other["user_id"], 54321);
+    assert!(other["qq"]["data"]["mentions"][0].get("is_you").is_none());
     send(&mut ws, group(5, "C", "last in window")).await;
     assert_eq!(
         timeout(DEADLINE, out_rx.recv()).await.unwrap().unwrap()["raw_message"],
@@ -231,16 +236,30 @@ queue_capacity = 4
         rusqlite::Connection::open_with_flags(&db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
             .unwrap();
     assert_eq!(checkpoint(&store).unwrap(), 7);
+    let (raw, event_type, event_id, bot_id, author): (String, String, String, String, String) = store.query_row(
+        "SELECT content,event_type,event_id,bot_mention_id,user_openid FROM message
+         WHERE type='group' AND group_openid='B' AND official_id='msg-4' AND outbound_onebot_content IS NULL",
+        [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+    ).unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&raw).unwrap(),
+        raw_group_message
+    );
+    assert_eq!(event_type, "GROUP_AT_MESSAGE_CREATE");
+    assert_eq!(event_id, "gateway-event-4");
+    assert_eq!(bot_id, "BOT");
+    assert_eq!(author, "MEMBER");
     let nickname: String = store
         .query_row(
-            "SELECT display_name FROM profile_cache WHERE entity_id = 54321",
+            "SELECT p.nickname FROM group_profile_cache p JOIN user_mapping u ON p.user_openid=u.openid
+             WHERE p.group_openid='B' AND u.onebot_id=54321",
             [],
             |row| row.get(0),
         )
         .unwrap();
     assert_eq!(
         nickname, "Latest",
-        "an older message overwrote a newer profile"
+        "a message from another group overwrote the group's profile"
     );
     let already_cached: bool = store
         .query_row(

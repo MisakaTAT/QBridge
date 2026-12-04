@@ -3,22 +3,27 @@
 use crate::{
     bridge::Bridge,
     error::{ActionError, NotFoundKind, UnsupportedKind},
-    store::{IdentityKind, ProfileUpdate},
+    store::{
+        IdentityKind,
+        profile::{GroupMemberProfile, GroupProfileUpdate},
+    },
 };
 use chrono::{DateTime, SecondsFormat};
 use qbridge_ob11::action::{
     GetGroupInfo, GetGroupMemberInfo, GetGroupMemberList, SetGroupAddRequest, SetGroupBan,
     SetGroupKick,
 };
-use qbridge_qq::{GroupOpenId, MemberOpenId, MuteOp};
+use qbridge_qq::{GroupOpenId, Member, MemberOpenId, MuteOp, Peer};
 use serde_json::{Value, json};
+use std::collections::HashSet;
 
 pub async fn info(bridge: &Bridge, request: GetGroupInfo) -> Result<Value, ActionError> {
     let openid = group_openid(bridge, request.group_id).await?;
     let info = bridge.qq.group_info(&openid).await?;
     let count = info.group_member_num;
+    let group_id = bridge.store.number(&Peer::Group(openid)).await?;
     let mut result = json!({
-        "group_id": request.group_id,
+        "group_id": group_id,
         "group_name": info.group_name,
         "qq": info,
     });
@@ -31,82 +36,113 @@ pub async fn info(bridge: &Bridge, request: GetGroupInfo) -> Result<Value, Actio
 pub async fn member(bridge: &Bridge, request: GetGroupMemberInfo) -> Result<Value, ActionError> {
     let group = group_openid(bridge, request.group_id).await?;
     let member = member_openid(bridge, request.user_id).await?;
-    let info = bridge.qq.group_member(&group, &member).await?;
-    let member_id = bridge
+    let (query, cached) = bridge
         .store
-        .identity(IdentityKind::Member, &info.member_openid)
+        .start_group_member_query(group.clone(), member.clone(), !request.no_cache)
         .await?;
-    bridge
-        .store
-        .save_profile(
-            profile_update_from_member(member_id, &info),
-            bridge.cache.profile_ttl_secs,
-            crate::bridge::unix_now(),
-        )
-        .await?;
-    Ok(json!({
-        "group_id": request.group_id,
-        "user_id": member_id,
-        "nickname": info.username.clone().unwrap_or_default(),
-        "role": info.member_role.clone().unwrap_or_else(|| "member".into()),
-        "qq": info,
-    }))
+    let cached = match cached {
+        Some(row) if row.expires_at > query.started_at => return Ok(member_data(row)),
+        stale => stale,
+    };
+    let profile = match bridge.qq.group_member(&group, &member).await {
+        Ok(info) => {
+            bridge
+                .store
+                .finish_group_member_query(
+                    query,
+                    member_update(info),
+                    bridge.cache.profile_ttl_secs,
+                )
+                .await?
+        }
+        Err(error) => bridge
+            .store
+            .group_member_fallback(query, cached, request.no_cache)
+            .await?
+            .ok_or(error)?,
+    };
+    Ok(member_data(profile))
 }
 
 pub async fn members(bridge: &Bridge, request: GetGroupMemberList) -> Result<Value, ActionError> {
     let group = group_openid(bridge, request.group_id).await?;
-    let mut raw = Vec::new();
-    let mut cursor: Option<String> = None;
-    loop {
-        let page = bridge.qq.group_members(&group, cursor.as_deref()).await?;
-        raw.extend(page.members);
-        if page.next_cursor.is_empty() {
-            break;
-        }
-        if cursor.as_deref() == Some(page.next_cursor.as_str()) {
-            return Err(ActionError::BadParam(
-                "QQ group member cursor did not advance".into(),
-            ));
-        }
-        cursor = Some(page.next_cursor);
-    }
-    let openids = raw
-        .iter()
-        .map(|member| member.member_openid.clone())
-        .collect::<Vec<_>>();
-    let ids = bridge
+    let query = bridge
         .store
-        .identity_batch(IdentityKind::Member, &openids)
+        .start_profile_query(Peer::Group(group.clone()))
         .await?;
-    let profiles = raw
-        .iter()
-        .filter_map(|member| {
-            ids.get(&member.member_openid)
-                .map(|id| profile_update_from_member(*id, member))
-        })
-        .collect::<Vec<_>>();
-    bridge
+    let mut updates = Vec::new();
+    let mut members = HashSet::new();
+    let mut cursors = HashSet::new();
+    let mut cursor = None;
+    let complete = loop {
+        let page = match bridge.qq.group_members(&group, cursor.as_deref()).await {
+            Ok(page) => page,
+            Err(error) => {
+                tracing::debug!(code = ?error.code(), "QQ member pagination stopped before the final page");
+                break false;
+            }
+        };
+        let next = page.next_cursor;
+        if !next.is_empty() && !cursors.insert(next.clone()) {
+            tracing::warn!("QQ member pagination repeated a cursor");
+            break false;
+        }
+        for member in page.members {
+            if members.insert(member.member_openid.clone()) {
+                updates.push((member.member_openid.clone(), member_update(member)));
+            }
+        }
+        if next.is_empty() {
+            break true;
+        }
+        cursor = Some(next);
+    };
+    let profiles = bridge
         .store
-        .save_profiles(
-            &profiles,
-            bridge.cache.profile_ttl_secs,
-            crate::bridge::unix_now(),
-        )
+        .finish_group_members_query(query, updates, bridge.cache.profile_ttl_secs, complete)
         .await?;
-    let mut members = Vec::with_capacity(raw.len());
-    for member in raw {
-        let user_id = *ids
-            .get(&member.member_openid)
-            .ok_or(ActionError::NotFound(NotFoundKind::UnknownTarget))?;
-        members.push(json!({
-            "group_id": request.group_id,
-            "user_id": user_id,
-            "nickname": member.username.clone().unwrap_or_default(),
-            "role": member.member_role.clone().unwrap_or_else(|| "member".into()),
-            "qq": member,
-        }));
+    Ok(Value::Array(
+        profiles.into_iter().map(member_data).collect(),
+    ))
+}
+
+fn member_data(profile: GroupMemberProfile) -> Value {
+    let seconds = |value: Option<i64>| value.and_then(|time| i32::try_from(time).ok()).unwrap_or(0);
+    json!({
+        "group_id": profile.group_id,
+        "user_id": profile.user_id,
+        "nickname": profile.nickname.unwrap_or_default(),
+        "card": profile.card.unwrap_or_default(),
+        "role": profile.role.as_deref().unwrap_or("member"),
+        "join_time": seconds(profile.join_time),
+        "last_sent_time": seconds(profile.last_sent_time),
+        "sex": "unknown",
+        "age": 0,
+        "area": "",
+        "level": "",
+        "title": "",
+        "title_expire_time": 0,
+        "unfriendly": false,
+        "card_changeable": false,
+    })
+}
+
+fn member_update(member: Member) -> GroupProfileUpdate {
+    GroupProfileUpdate {
+        nickname: member
+            .username
+            .filter(|name| !name.trim().is_empty())
+            .or(member.nickname),
+        role: member.member_role,
+        join_time: member
+            .joined_at
+            .as_deref()
+            .and_then(|time| DateTime::parse_from_rfc3339(time).ok())
+            .map(|time| time.timestamp()),
+        union_openid: member.union_openid,
+        is_bot: member.bot,
+        ..GroupProfileUpdate::default()
     }
-    Ok(Value::Array(members))
 }
 
 pub async fn kick(bridge: &Bridge, request: SetGroupKick) -> Result<Value, ActionError> {
@@ -181,20 +217,6 @@ pub async fn ban(bridge: &Bridge, request: SetGroupBan, now: i64) -> Result<Valu
     Ok(Value::Null)
 }
 
-fn profile_update_from_member(entity_id: i64, member: &qbridge_qq::Member) -> ProfileUpdate {
-    ProfileUpdate {
-        entity_id,
-        display_name: member.username.clone(),
-        card: None,
-        avatar_url: None,
-        qq_id: None,
-        member_openid: Some(member.member_openid.clone()),
-        union_openid: member.union_openid.clone(),
-        member_role: member.member_role.clone(),
-        is_bot: member.bot,
-    }
-}
-
 pub(super) async fn group_openid(
     bridge: &Bridge,
     group_id: i64,
@@ -213,7 +235,7 @@ pub(super) async fn member_openid(
 ) -> Result<MemberOpenId, ActionError> {
     let openid = bridge
         .store
-        .openid(IdentityKind::Member, user_id)
+        .openid(IdentityKind::User, user_id)
         .await?
         .ok_or(ActionError::NotFound(NotFoundKind::UnknownTarget))?;
     MemberOpenId::new(openid).map_err(|_| ActionError::NotFound(NotFoundKind::UnknownTarget))

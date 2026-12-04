@@ -279,19 +279,20 @@ rate_limit_ms = 10
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 
-    let body = json!({
+    let payload = json!({
         "id": "EVENT-1",
         "op": 0,
         "t": "C2C_MESSAGE_CREATE",
         "d": {
             "id": "IN-1",
             "content": "hello",
-            "timestamp": timestamp(),
+            "timestamp": now(),
             "author": {"user_openid": "USER", "username": "Alice"},
-            "message_scene": {"ext": ["msg_idx=REF-IN"]}
+            "message_scene": {"ext": ["msg_idx=REF-IN"]},
+            "future_field": {"enabled": false, "number": 17}
         }
-    })
-    .to_string();
+    });
+    let body = payload.to_string();
     let response = http
         .post(format!("http://{webhook_address}/qq/webhook"))
         .headers(signature(SECRET, "1725442341", body.as_bytes()))
@@ -519,6 +520,22 @@ rate_limit_ms = 10
         after_restart["message"].is_string(),
         "message_format did not change after restart: {after_restart}"
     );
+    let cached: Value = http
+        .get(format!("{api_url}/get_msg"))
+        .query(&[
+            ("access_token", "OB11TOKEN".to_owned()),
+            ("message_id", message_id.to_string()),
+        ])
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(cached["retcode"], 0);
+    assert_eq!(cached["data"]["user_id"], user_id);
+    assert_eq!(cached["data"]["message"][0]["data"]["text"], "hello");
+    assert_eq!(cached["data"]["qq"]["event_id"], "EVENT-1");
 
     cancel.cancel();
     let result = tokio::time::timeout(Duration::from_secs(5), app_task)
@@ -527,6 +544,17 @@ rate_limit_ms = 10
         .expect("the application task panicked");
     result.expect("the application returned an error");
     post_task.abort();
+    let db = rusqlite::Connection::open(&storage).unwrap();
+    let raw: String = db
+        .query_row(
+            "SELECT content FROM message WHERE id=?1 AND type='private' AND user_openid='USER'
+         AND group_openid IS NULL AND outbound_onebot_content IS NULL",
+            [message_id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(serde_json::from_str::<Value>(&raw).unwrap(), payload["d"]);
+    drop(db);
     let _ = std::fs::remove_file(&config_path);
     let _ = std::fs::remove_file(&storage);
 }

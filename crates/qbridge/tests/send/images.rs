@@ -158,7 +158,7 @@ async fn rejects_oversized_single_image_and_keeps_caption_and_reply() {
     let service = service().await;
     let store = memory_store();
     let group = store.identity(IdentityKind::Group, "GROUP").await.unwrap();
-    let reply = cached_inbound(&store, Conversation::Group(group), "IN", Some("REF"), now()).await;
+    let reply = cached_inbound(&store, group, "IN", Some("REF"), now()).await;
     let bridge = service.bridge(store);
     let (url, _, origin) = image_origin(IMAGE_DOWNLOAD_MAX_BYTES + 1).await;
     let reply = json!({"type": "reply", "data": {"id": reply}});

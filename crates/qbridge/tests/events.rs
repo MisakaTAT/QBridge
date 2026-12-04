@@ -1,13 +1,83 @@
 mod common;
 
 use common::*;
-use qbridge::store::{Conversation, IdentityKind};
-use qbridge_ob11::{Event, EventKind, MessageFormat};
+use qbridge::{
+    bridge::Bridge,
+    store::{IdentityKind, Store},
+};
+use qbridge_ob11::{Action, Event, EventKind, MessageFormat, action::GetGroupMemberInfo};
 use qbridge_qq::Envelope;
 use serde_json::{Value, json};
 
 fn event_value(event: &Event) -> Value {
     event.to_value(MessageFormat::Array)
+}
+
+#[tokio::test]
+async fn rereads_inbound_numbers_after_reopen_and_old_number_reuse() {
+    let service = service().await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("messages.sqlite");
+    let store = Store::open(&path, "app").unwrap();
+    let mut mappings = qbridge::store::CustomMappings::default();
+    mappings.groups.insert("GROUP".into(), 300);
+    mappings.users.insert("AUTHOR".into(), 31);
+    mappings.users.insert("MENTION".into(), 32);
+    store
+        .apply_custom_mappings(&mappings, 10_000)
+        .await
+        .unwrap();
+    let bridge = service.bridge(store.clone());
+    bridge.state().set_bot_id("BOT_AT_RECEIVE").await;
+    let incoming = Envelope::parse(
+        Some("OUTER-EVENT".into()),
+        "GROUP_MESSAGE_CREATE",
+        json!({
+            "id":"QQ-MESSAGE", "group_openid":"GROUP", "timestamp":now(),
+            "author":{"member_openid":"AUTHOR","username":"Alice","member_nickname":"名片"},
+            "content":"<@BOT_AT_RECEIVE> <@FLAGGED_BOT> hello <@MENTION>",
+            "mentions":[{"member_openid":"FLAGGED_BOT","is_you":true}],
+        }),
+    );
+    let pushed = event_value(&bridge.translate(incoming).await.unwrap());
+    let message_id = i32::try_from(pushed["message_id"].as_i64().unwrap()).unwrap();
+    assert_eq!(pushed["user_id"], 31);
+    assert_eq!(pushed["group_id"], 300);
+    assert_eq!(pushed["raw_message"], "hello [CQ:at,qq=32]");
+
+    mappings
+        .groups
+        .extend([("GROUP".into(), 301), ("OTHER_GROUP".into(), 300)]);
+    mappings.users.extend([
+        ("AUTHOR".into(), 41),
+        ("MENTION".into(), 42),
+        ("OTHER".into(), 32),
+    ]);
+    store
+        .apply_custom_mappings(&mappings, 10_000)
+        .await
+        .unwrap();
+    drop(bridge);
+    drop(store);
+
+    let reopened = service.bridge(Store::open(&path, "app").unwrap());
+    let cached = qbridge::bridge::query::get_msg(
+        &reopened,
+        qbridge_ob11::action::MessageRef { message_id },
+        now(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(cached["message_id"], message_id);
+    assert_eq!(cached["group_id"], 301);
+    assert_eq!(cached["user_id"], 41);
+    assert_eq!(cached["sender"]["user_id"], 41);
+    assert_eq!(cached["sender"]["card"], "名片");
+    assert_eq!(cached["raw_message"], "hello [CQ:at,qq=42]");
+    assert_eq!(cached["to_me"], true);
+    assert_eq!(cached["qq"]["event_id"], "OUTER-EVENT");
+    assert!(cached["qq"]["data"]["mentions"][0].get("is_you").is_none());
+    assert!(service.fake.requests().is_empty());
 }
 
 #[tokio::test]
@@ -53,15 +123,18 @@ async fn translates_c2c_messages_and_caches_content() {
     assert_eq!(value["qq"]["author"]["user_openid"], "USER");
 
     let id = value["message_id"].as_i64().unwrap() as i32;
-    let cached = store.message(id, 0).await.unwrap().unwrap();
+    let cached = qbridge::bridge::query::get_msg(
+        &bridge,
+        qbridge_ob11::action::MessageRef { message_id: id },
+        0,
+    )
+    .await
+    .unwrap();
     assert_eq!(cached["message_id"], id);
     assert_eq!(cached["message"][0]["data"]["text"], "hello");
     let user = store.identity(IdentityKind::User, "USER").await.unwrap();
     assert_eq!(value["user_id"], user);
-    let quote = store
-        .quote(Conversation::Private(user), id, 0)
-        .await
-        .unwrap();
+    let quote = store.quote(&private_peer("USER"), id, 0).await.unwrap();
     assert_eq!(quote.reference.as_deref(), Some("REF"));
 }
 
@@ -91,17 +164,11 @@ async fn translates_group_messages_with_member_identity_and_reference() {
     assert_eq!(value["to_me"], true);
     assert_eq!(value["qq"]["event_type"], "GROUP_AT_MESSAGE_CREATE");
     let group = store.identity(IdentityKind::Group, "GROUP").await.unwrap();
-    let member = store
-        .identity(IdentityKind::Member, "MEMBER")
-        .await
-        .unwrap();
+    let member = store.identity(IdentityKind::User, "MEMBER").await.unwrap();
     assert_eq!(value["group_id"], group);
     assert_eq!(value["user_id"], member);
     let id = value["message_id"].as_i64().unwrap() as i32;
-    let quote = store
-        .quote(Conversation::Group(group), id, 0)
-        .await
-        .unwrap();
+    let quote = store.quote(&group_peer("GROUP"), id, 0).await.unwrap();
     assert_eq!(quote.reference.as_deref(), Some("REF-G"));
 }
 
@@ -241,12 +308,13 @@ async fn translates_group_member_and_join_request_events() {
     let service = service().await;
     let store = memory_store();
     let bridge = service.bridge(store.clone());
+    let joined = now() - 30;
     let add = Envelope::from_json(&json!({
         "t": "GROUP_MEMBER_ADD",
         "d": {
             "group_openid": "GROUP",
             "member_openid": "MEMBER",
-            "timestamp": "2099-01-01T00:00:00Z"
+            "timestamp": joined
         }
     }))
     .unwrap();
@@ -255,12 +323,13 @@ async fn translates_group_member_and_join_request_events() {
     assert_eq!(value["sub_type"], "approve");
     assert_eq!(value["qq"]["event_type"], "GROUP_MEMBER_ADD");
     let group = store.identity(IdentityKind::Group, "GROUP").await.unwrap();
-    let member = store
-        .identity(IdentityKind::Member, "MEMBER")
-        .await
-        .unwrap();
+    let member = store.identity(IdentityKind::User, "MEMBER").await.unwrap();
     assert_eq!(value["group_id"], group);
     assert_eq!(value["user_id"], member);
+    assert_eq!(
+        member_profile(&bridge, group, member).await["join_time"],
+        joined
+    );
 
     let remove = Envelope::from_json(&json!({
         "t": "GROUP_MEMBER_REMOVE",
@@ -276,6 +345,15 @@ async fn translates_group_member_and_join_request_events() {
     assert_eq!(value["sub_type"], "leave");
     assert_eq!(value["time"], 1795140226);
     assert!(value["operator_id"].is_null());
+    assert_eq!(
+        bridge
+            .execute(Action::GetGroupMemberList(
+                qbridge_ob11::action::GetGroupMemberList { group_id: group }
+            ))
+            .await
+            .unwrap(),
+        json!([])
+    );
 
     let join = Envelope::from_json(&json!({
         "t": "GROUP_JOIN_REQUEST",
@@ -294,7 +372,7 @@ async fn translates_group_member_and_join_request_events() {
     assert_eq!(value["sub_type"], "add");
     assert_eq!(value["comment"], "注意安全");
     let applicant = store
-        .identity(IdentityKind::Member, "APPLICANT")
+        .identity(IdentityKind::User, "APPLICANT")
         .await
         .unwrap();
     assert_eq!(value["user_id"], applicant);
@@ -435,11 +513,7 @@ async fn group_message_scene_reference_is_stored_for_quotes() {
         panic!("unexpected event")
     };
     let quote = store
-        .quote(
-            Conversation::Group(message.scene_group_id()),
-            message.message_id,
-            0,
-        )
+        .quote(&group_peer("GROUP"), message.message_id, 0)
         .await
         .unwrap();
     assert_eq!(quote.reference.as_deref(), Some("REF"));
@@ -471,7 +545,7 @@ async fn group_messages_set_to_me_strip_bot_mention_and_map_member_mentions() {
     .unwrap();
     let value = event_value(&bridge.translate(at_msg).await.unwrap());
     let other_id = store
-        .identity(IdentityKind::Member, "OTHER_MEMBER")
+        .identity(IdentityKind::User, "OTHER_MEMBER")
         .await
         .unwrap();
     assert_eq!(value["to_me"], true);
@@ -558,18 +632,28 @@ async fn inbound_messages_capture_member_nickname_avatar_and_union_group_openid(
         group_value["qq"]["data"]["union_group_openid"],
         "UNION-GROUP-1"
     );
-    let member_id = store
-        .identity(IdentityKind::Member, "MEMBER")
-        .await
-        .unwrap();
-    let group_profile = store
-        .profile(member_id, 4_070_908_800)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(group_profile.display_name, "Bob");
-    assert_eq!(group_profile.card, "群主Bob");
-    assert_eq!(group_profile.avatar_url, "https://example.com/bob.png");
+    let member_id = group_value["user_id"].as_i64().unwrap();
+    let group_id = group_value["group_id"].as_i64().unwrap();
+    let profile = member_profile(&bridge, group_id, member_id).await;
+    assert_eq!(profile["nickname"], "Bob");
+    assert_eq!(profile["card"], "群主Bob");
+    assert_eq!(profile["role"], "owner");
+
+    let other_group = Envelope::parse(
+        None,
+        "GROUP_MESSAGE_CREATE",
+        json!({
+            "id": "G-PROF-2", "timestamp": "2099-01-01T00:00:00Z",
+            "group_openid": "OTHER", "author": {"member_openid": "MEMBER", "member_nickname": "新人", "member_role": "admin"}
+        }),
+    );
+    let other = event_value(&bridge.translate(other_group).await.unwrap());
+    assert_eq!(other["user_id"], member_id);
+    let other_profile =
+        member_profile(&bridge, other["group_id"].as_i64().unwrap(), member_id).await;
+    assert_eq!(other_profile["nickname"], "");
+    assert_eq!(other_profile["card"], "新人");
+    assert_eq!(other_profile["role"], "admin");
 
     let c2c_msg = Envelope::from_json(&json!({
         "t": "C2C_MESSAGE_CREATE",
@@ -578,7 +662,7 @@ async fn inbound_messages_capture_member_nickname_avatar_and_union_group_openid(
             "content": "hello",
             "timestamp": "2099-01-01T00:00:00Z",
             "author": {
-                "user_openid": "USER",
+                "user_openid": "MEMBER",
                 "nickname": "Alice",
                 "avatar": "https://example.com/alice.png"
             }
@@ -587,14 +671,30 @@ async fn inbound_messages_capture_member_nickname_avatar_and_union_group_openid(
     .unwrap();
     let c2c_value = event_value(&bridge.translate(c2c_msg).await.unwrap());
     assert_eq!(c2c_value["sender"]["nickname"], "Alice");
-    let user_id = store.identity(IdentityKind::User, "USER").await.unwrap();
-    let user_profile = store
-        .profile(user_id, 4_070_908_800)
+    assert_eq!(c2c_value["user_id"], member_id);
+    let friends = bridge.execute(Action::GetFriendList).await.unwrap();
+    assert_eq!(
+        friends,
+        json!([{"user_id": member_id, "nickname": "Alice", "remark": ""}])
+    );
+    assert_eq!(member_profile(&bridge, group_id, member_id).await, profile);
+
+    store
+        .register_custom_mapping(IdentityKind::Group, "GROUP", 25, None, 10_000)
         .await
-        .unwrap()
         .unwrap();
-    assert_eq!(user_profile.display_name, "Alice");
-    assert_eq!(user_profile.avatar_url, "https://example.com/alice.png");
+    store
+        .register_custom_mapping(IdentityKind::User, "MEMBER", 25, None, 10_000)
+        .await
+        .unwrap();
+    let mut expected = profile;
+    expected["group_id"] = json!(25);
+    expected["user_id"] = json!(25);
+    assert_eq!(member_profile(&bridge, 25, 25).await, expected);
+    assert_eq!(
+        bridge.execute(Action::GetFriendList).await.unwrap(),
+        json!([{"user_id":25,"nickname":"Alice","remark":""}])
+    );
 }
 
 #[tokio::test]
@@ -614,8 +714,8 @@ async fn group_messages_map_angle_bracket_and_qqbot_at_user_mentions() {
     }))
     .unwrap();
     let value = event_value(&bridge.translate(envelope).await.unwrap());
-    let mem_a = store.identity(IdentityKind::Member, "MEM_A").await.unwrap();
-    let mem_b = store.identity(IdentityKind::Member, "MEM_B").await.unwrap();
+    let mem_a = store.identity(IdentityKind::User, "MEM_A").await.unwrap();
+    let mem_b = store.identity(IdentityKind::User, "MEM_B").await.unwrap();
     assert_eq!(
         value["message"],
         json!([
@@ -650,19 +750,32 @@ async fn translates_group_add_robot_with_integer_unix_timestamp() {
     assert_eq!(value["qq"]["event_type"], "GROUP_ADD_ROBOT");
 }
 
+async fn member_profile(bridge: &Bridge, group_id: i64, user_id: i64) -> Value {
+    bridge
+        .execute(Action::GetGroupMemberInfo(GetGroupMemberInfo {
+            group_id,
+            user_id,
+            no_cache: false,
+        }))
+        .await
+        .unwrap()
+}
+
 #[tokio::test]
 async fn group_message_caches_all_group_user_fields_for_author_and_mentions() {
     let service = service().await;
-    let store = memory_store();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("store.sqlite");
+    let store = Store::open(&path, "app").unwrap();
     let bridge = service.bridge(store.clone());
-    bridge.state().set_bot_id("BOT_OPENID").await;
+    let time = now();
 
     let envelope = Envelope::from_json(&json!({
         "t": "GROUP_MESSAGE_CREATE",
         "d": {
             "id": "G-FULL-1",
-            "content": "<@MENTION_MEMBER> hi <@all>",
-            "timestamp": "2099-01-01T00:00:00Z",
+            "content": "<@BOT_OPENID> <@MENTION_MEMBER> <@ID_ONLY> hi <@all>",
+            "timestamp": time,
             "group_openid": "GROUP_FULL",
             "author": {
                 "id": "AUTHOR_ID",
@@ -683,9 +796,8 @@ async fn group_message_caches_all_group_user_fields_for_author_and_mentions() {
                     "is_you": true,
                     "scope": "single"
                 },
-                {
-                    "scope": "all"
-                },
+                {"scope": "all"},
+                {"member_openid": "ID_ONLY", "is_you": false, "scope": "single"},
                 {
                     "id": "MENTION_ID",
                     "username": "Bob",
@@ -702,98 +814,92 @@ async fn group_message_caches_all_group_user_fields_for_author_and_mentions() {
         }
     }))
     .unwrap();
-    let _ = bridge.translate(envelope).await.unwrap();
-
-    let author_id = store
-        .identity(IdentityKind::Member, "AUTHOR_MEMBER")
-        .await
-        .unwrap();
-    let author_profile = store
-        .profile(author_id, 4_070_908_800)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(author_profile.display_name, "Alice");
-    assert_eq!(author_profile.card, "群主Alice");
-    assert_eq!(author_profile.avatar_url, "https://example.com/alice.png");
-    assert_eq!(author_profile.qq_id.as_deref(), Some("AUTHOR_ID"));
-    assert_eq!(
-        author_profile.member_openid.as_deref(),
-        Some("AUTHOR_MEMBER")
-    );
-    assert_eq!(author_profile.union_openid.as_deref(), Some("AUTHOR_UNION"));
-    assert_eq!(author_profile.member_role.as_deref(), Some("owner"));
-    assert_eq!(author_profile.is_bot, Some(false));
-
+    let event = event_value(&bridge.translate(envelope).await.unwrap());
+    assert_eq!(event["to_me"], true);
+    assert!(event["qq"]["data"]["mentions"][0].get("is_you").is_none());
+    let group_id = event["group_id"].as_i64().unwrap();
+    let author_id = event["user_id"].as_i64().unwrap();
     let mention_id = store
-        .identity(IdentityKind::Member, "MENTION_MEMBER")
+        .identity(IdentityKind::User, "MENTION_MEMBER")
         .await
         .unwrap();
-    let mention_profile = store
-        .profile(mention_id, 4_070_908_800)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(mention_profile.display_name, "Bob");
-    assert_eq!(mention_profile.card, "管理Bob");
-    assert_eq!(mention_profile.avatar_url, "https://example.com/bob.png");
-    assert_eq!(mention_profile.qq_id.as_deref(), Some("MENTION_ID"));
-    assert_eq!(
-        mention_profile.member_openid.as_deref(),
-        Some("MENTION_MEMBER")
-    );
-    assert_eq!(
-        mention_profile.union_openid.as_deref(),
-        Some("MENTION_UNION")
-    );
-    assert_eq!(mention_profile.member_role.as_deref(), Some("admin"));
-    assert_eq!(mention_profile.is_bot, Some(false));
-
-    // 确认机器人自己与 @all 没有被写入 identity。
-    let exported = store.export_identities().await.unwrap();
-    assert!(!exported.iter().any(|item| item.external_id == "BOT_OPENID"));
-    assert!(!exported.iter().any(|item| item.external_id == "all"));
-
-    // 后续新消息立即覆盖更新字段并保留未返回的字段。
-    let followup = Envelope::from_json(&json!({
-        "t": "GROUP_MESSAGE_CREATE",
-        "d": {
-            "id": "G-FULL-2",
-            "content": "renamed",
-            "timestamp": "2099-01-01T00:01:00Z",
-            "group_openid": "GROUP_FULL",
-            "author": {
-                "member_openid": "AUTHOR_MEMBER",
-                "username": "Alice2",
-                "member_nickname": "新名片"
-            }
-        }
-    }))
-    .unwrap();
-    let _ = bridge.translate(followup).await.unwrap();
-    let updated = store
-        .profile(author_id, 4_070_908_860)
+    let id_only = store
+        .identity(IdentityKind::User, "ID_ONLY")
         .await
         .unwrap()
-        .unwrap();
-    assert_eq!(updated.display_name, "Alice2");
-    assert_eq!(updated.card, "新名片");
-    assert_eq!(updated.avatar_url, "https://example.com/alice.png");
-    assert_eq!(updated.qq_id.as_deref(), Some("AUTHOR_ID"));
-    assert_eq!(updated.union_openid.as_deref(), Some("AUTHOR_UNION"));
-    assert_eq!(updated.member_role.as_deref(), Some("owner"));
-    assert_eq!(updated.is_bot, Some(false));
-}
+        .to_string();
+    assert!(
+        event["message"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|part| { part["type"] == "at" && part["data"]["qq"] == id_only.as_str() })
+    );
+    let author = member_profile(&bridge, group_id, author_id).await;
+    assert_eq!(author["nickname"], "Alice");
+    assert_eq!(author["card"], "群主Alice");
+    assert_eq!(author["role"], "owner");
+    assert_eq!(author["last_sent_time"], time);
+    assert_eq!(author["join_time"], 0);
+    let mention = member_profile(&bridge, group_id, mention_id).await;
+    assert_eq!(mention["nickname"], "Bob");
+    assert_eq!(mention["card"], "管理Bob");
+    assert_eq!(mention["role"], "admin");
+    assert_eq!(mention["last_sent_time"], 0);
 
-trait SceneGroup {
-    fn scene_group_id(&self) -> i64;
-}
-
-impl SceneGroup for qbridge_ob11::event::MessageEvent {
-    fn scene_group_id(&self) -> i64 {
-        match self.scene {
-            qbridge_ob11::event::MessageScene::Group { group_id, .. } => group_id,
-            _ => panic!("not a group message"),
-        }
+    for (id, timestamp, nickname, card) in [
+        ("G-2", time + 60, "Alice2", "新名片"),
+        ("G-OLD", time + 30, "旧昵称", ""),
+    ] {
+        let message = Envelope::parse(
+            None,
+            "GROUP_MESSAGE_CREATE",
+            json!({
+                "id": id, "timestamp": timestamp, "group_openid": "GROUP_FULL",
+                "author": {"member_openid": "AUTHOR_MEMBER", "username": nickname, "member_nickname": card}
+            }),
+        );
+        assert!(bridge.translate(message).await.is_some());
     }
+    store.clean_expired(time + 10_000).await.unwrap();
+    let author = member_profile(&bridge, group_id, author_id).await;
+    assert_eq!(author["nickname"], "Alice2");
+    assert_eq!(author["card"], "新名片");
+    assert_eq!(author["role"], "owner");
+    assert_eq!(author["last_sent_time"], time + 60);
+    assert!(service.fake.requests().is_empty());
+
+    drop(bridge);
+    drop(store);
+    let db = rusqlite::Connection::open(path).unwrap();
+    let mut statement = db.prepare("SELECT user_openid, avatar_url, union_openid, is_bot FROM group_profile_cache ORDER BY user_openid").unwrap();
+    let rows = statement
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, bool>(3)?,
+            ))
+        })
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert_eq!(
+        rows,
+        [
+            (
+                "AUTHOR_MEMBER".into(),
+                "https://example.com/alice.png".into(),
+                "AUTHOR_UNION".into(),
+                false
+            ),
+            (
+                "MENTION_MEMBER".into(),
+                "https://example.com/bob.png".into(),
+                "MENTION_UNION".into(),
+                false
+            ),
+        ]
+    );
 }

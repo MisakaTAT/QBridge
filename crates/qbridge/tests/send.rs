@@ -8,7 +8,7 @@ use common::*;
 use qbridge::{
     bridge::Bridge,
     error::{ActionError, UnsupportedKind},
-    store::{Conversation, IdentityKind, Store},
+    store::{IdentityKind, Store},
 };
 use qbridge_ob11::{Action, Call, action::QuickOperation};
 use serde_json::{Map, Value, json};
@@ -21,23 +21,28 @@ async fn run(bridge: &Bridge, action: &str, params: Value) -> Result<Value, Acti
 
 async fn cached_inbound(
     store: &Store,
-    conversation: Conversation,
+    group_id: i64,
     official: &str,
     reference: Option<&str>,
     time: i64,
 ) -> i32 {
-    store
-        .save_inbound(
-            conversation,
-            official,
-            time,
-            time + 1000,
-            &message_event("group", conversation.target(), "hi", time),
-            reference,
-        )
+    let openid = store
+        .openid(IdentityKind::Group, group_id)
         .await
         .unwrap()
-        .unwrap()
+        .unwrap();
+    cache_inbound(
+        store,
+        &group_peer(&openid),
+        official,
+        time,
+        time + 1000,
+        &message_event("group", group_id, "hi", time),
+        reference,
+    )
+    .await
+    .unwrap()
+    .unwrap()
 }
 
 #[tokio::test]
@@ -45,8 +50,7 @@ async fn sends_group_text_with_passive_context() {
     let service = service().await;
     let store = memory_store();
     let group = store.identity(IdentityKind::Group, "GROUP").await.unwrap();
-    let conversation = Conversation::Group(group);
-    cached_inbound(&store, conversation, "IN", None, now() - 5).await;
+    cached_inbound(&store, group, "IN", None, now() - 5).await;
     service.fake.respond(200, json!({"id": "OUT"}));
     let bridge = service.bridge(store.clone());
 
@@ -67,7 +71,9 @@ async fn sends_group_text_with_passive_context() {
     assert_eq!(requests[0].body["msg_id"], "IN");
     assert_eq!(requests[0].body["msg_seq"], 1);
 
-    let cached = store.message(2, now()).await.unwrap().unwrap();
+    let cached = run(&bridge, "get_msg", json!({"message_id":2}))
+        .await
+        .unwrap();
     assert_eq!(cached["message_id"], 2);
     assert_eq!(cached["qq"]["message_id"], "OUT");
 }
@@ -129,8 +135,7 @@ async fn sends_a_single_remote_image_between_text_segments() {
     let service = service().await;
     let store = memory_store();
     let group = store.identity(IdentityKind::Group, "GROUP").await.unwrap();
-    let conversation = Conversation::Group(group);
-    cached_inbound(&store, conversation, "IN", None, now() - 5).await;
+    cached_inbound(&store, group, "IN", None, now() - 5).await;
     service.fake.respond(200, json!({"id": "OUT"}));
     let bridge = service.bridge(store.clone());
     let image_url = format!("{}/large", service.image_url());
@@ -158,7 +163,9 @@ async fn sends_a_single_remote_image_between_text_segments() {
         json!({"msg_type": 2, "markdown": {"content": format!("[https://example&#46;com/](https://example.com/)![图片 #64px #64px]({image_url})after")}, "msg_id": "IN", "msg_seq": 1})
     );
     let id = sent["message_id"].as_i64().unwrap() as i32;
-    let cached = store.message(id, now()).await.unwrap().unwrap();
+    let cached = run(&bridge, "get_msg", json!({"message_id":id}))
+        .await
+        .unwrap();
     assert_eq!(cached["message"][1]["data"]["file"], image_url);
 }
 
@@ -167,12 +174,8 @@ async fn sends_group_member_mentions_in_markdown() {
     let service = service().await;
     let store = memory_store();
     let group = store.identity(IdentityKind::Group, "GROUP").await.unwrap();
-    let member = store
-        .identity(IdentityKind::Member, "MEMBER")
-        .await
-        .unwrap();
-    let conversation = Conversation::Group(group);
-    cached_inbound(&store, conversation, "IN", None, now() - 5).await;
+    let member = store.identity(IdentityKind::User, "MEMBER").await.unwrap();
+    cached_inbound(&store, group, "IN", None, now() - 5).await;
     service.fake.respond(200, json!({"id": "OUT"}));
     let bridge = service.bridge(store);
 
@@ -213,8 +216,7 @@ async fn reply_to_inbound_uses_its_context_and_reference() {
     let service = service().await;
     let store = memory_store();
     let group = store.identity(IdentityKind::Group, "GROUP").await.unwrap();
-    let conversation = Conversation::Group(group);
-    let inbound = cached_inbound(&store, conversation, "IN", Some("REF-IN"), now() - 5).await;
+    let inbound = cached_inbound(&store, group, "IN", Some("REF-IN"), now() - 5).await;
     service.fake.respond(200, json!({"id": "OUT"}));
     let bridge = service.bridge(store);
 
@@ -242,15 +244,14 @@ async fn reply_to_bot_message_uses_latest_inbound_context() {
     let service = service().await;
     let store = memory_store();
     let group = store.identity(IdentityKind::Group, "GROUP").await.unwrap();
-    let conversation = Conversation::Group(group);
-    cached_inbound(&store, conversation, "IN", None, now() - 10).await;
+    cached_inbound(&store, group, "IN", None, now() - 10).await;
     let outbound = store
         .save_outbound(
-            conversation,
+            &group_peer("GROUP"),
             "OUT-OLD",
             now() - 5,
             now() + 1000,
-            &message_event("group", group, "bot", now() - 5),
+            &message_event("group", group, "bot", now() - 5)["message"],
             Some("REF-OUT"),
         )
         .await
@@ -436,8 +437,7 @@ async fn sends_markdown_templates_and_custom_keyboards() {
     let service = service().await;
     let store = memory_store();
     let group = store.identity(IdentityKind::Group, "GROUP").await.unwrap();
-    let conversation = Conversation::Group(group);
-    cached_inbound(&store, conversation, "IN", None, now() - 5).await;
+    cached_inbound(&store, group, "IN", None, now() - 5).await;
     service.fake.respond(200, json!({"id": "OUT"}));
     let bridge = service.bridge(store);
     run(
@@ -474,8 +474,7 @@ async fn sends_markdown_with_a_keyboard() {
     let service = service().await;
     let store = memory_store();
     let group = store.identity(IdentityKind::Group, "GROUP").await.unwrap();
-    let conversation = Conversation::Group(group);
-    cached_inbound(&store, conversation, "IN", None, now() - 5).await;
+    cached_inbound(&store, group, "IN", None, now() - 5).await;
     service.fake.respond(200, json!({"id": "OUT"}));
     let bridge = service.bridge(store);
     run(
@@ -502,8 +501,7 @@ async fn quick_operation_successfully_sends_a_reply() {
     let service = service().await;
     let store = memory_store();
     let group = store.identity(IdentityKind::Group, "GROUP").await.unwrap();
-    let conversation = Conversation::Group(group);
-    cached_inbound(&store, conversation, "IN", None, now() - 5).await;
+    cached_inbound(&store, group, "IN", None, now() - 5).await;
     service.fake.respond(200, json!({"id": "OUT"}));
     let bridge = service.bridge(store);
     let operation = QuickOperation {
@@ -564,8 +562,7 @@ async fn missing_qq_message_id_is_reported_as_an_unknown_outcome() {
     let service = service().await;
     let store = memory_store();
     let group = store.identity(IdentityKind::Group, "GROUP").await.unwrap();
-    let conversation = Conversation::Group(group);
-    cached_inbound(&store, conversation, "IN", None, now() - 5).await;
+    cached_inbound(&store, group, "IN", None, now() - 5).await;
     service.fake.respond(200, json!({}));
     let bridge = service.bridge(store);
     let error = run(
@@ -615,8 +612,7 @@ async fn pure_node_message_is_sent_as_markdown() {
     let service = service().await;
     let store = memory_store();
     let group = store.identity(IdentityKind::Group, "GROUP").await.unwrap();
-    let conversation = Conversation::Group(group);
-    cached_inbound(&store, conversation, "IN", None, now() - 5).await;
+    cached_inbound(&store, group, "IN", None, now() - 5).await;
     service.fake.respond(200, json!({"id": "OUT"}));
     let bridge = service.bridge(store);
 
@@ -646,7 +642,7 @@ async fn sends_card_input_notify_and_wakeup_messages() {
     let store = memory_store();
     let group = store.identity(IdentityKind::Group, "GROUP").await.unwrap();
     let user = store.identity(IdentityKind::User, "USER").await.unwrap();
-    let bridge = service.bridge(store);
+    let bridge = service.bridge(store.clone());
     service.fake.respond(200, json!({"id": "C1"}));
     service.fake.respond(200, json!({}));
     service.fake.respond(200, json!({"id": "W1"}));
@@ -673,7 +669,7 @@ async fn sends_card_input_notify_and_wakeup_messages() {
     .await
     .unwrap();
     assert_eq!(notify["message_id"], 0);
-    run(
+    let wakeup = run(
         &bridge,
         "send_private_msg",
         json!({
@@ -691,6 +687,19 @@ async fn sends_card_input_notify_and_wakeup_messages() {
     assert_eq!(requests[1].body["input_notify"]["input_type"], 1);
     assert_eq!(requests[2].body["is_wakeup"], true);
     assert_eq!(requests[2].body["content"], "hi");
+    store
+        .register_custom_mapping(IdentityKind::User, "USER", 43, None, 10_000)
+        .await
+        .unwrap();
+    let cached = run(
+        &bridge,
+        "get_msg",
+        json!({"message_id":wakeup["message_id"]}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(cached["message"][0]["data"]["userid"], "43");
+    assert_eq!(cached["user_id"], 10_000);
 }
 
 #[tokio::test]
@@ -757,12 +766,9 @@ async fn links_expanded_values_separately_from_adjacent_markdown_text() {
     let service = service().await;
     let store = memory_store();
     let group = store.identity(IdentityKind::Group, "GROUP").await.unwrap();
-    let member = store
-        .identity(IdentityKind::Member, "MEMBER")
-        .await
-        .unwrap();
+    let member = store.identity(IdentityKind::User, "MEMBER").await.unwrap();
     let user = store.identity(IdentityKind::User, "USER").await.unwrap();
-    let bridge = service.bridge(store);
+    let bridge = service.bridge(store.clone());
     service.fake.respond_to(
         "/v2/groups/GROUP/info",
         200,
@@ -770,7 +776,7 @@ async fn links_expanded_values_separately_from_adjacent_markdown_text() {
     );
     service.fake.respond(200, json!({"id": "OUT"}));
 
-    run(
+    let sent = run(
         &bridge,
         "send_group_msg",
         json!({"group_id": group, "active": true, "message": [
@@ -778,7 +784,7 @@ async fn links_expanded_values_separately_from_adjacent_markdown_text() {
             {"type": "text", "data": {"text": "prefix"}},
             {"type": "avatar", "data": {"user_id": user}},
             {"type": "text", "data": {"text": "$prefix"}},
-            {"type": "group_info", "data": {"group_id": group}},
+            {"type": "group_info", "data": {"group_id": group.to_string()}},
             {"type": "text", "data": {"text": "$"}}
         ]}),
     )
@@ -793,10 +799,43 @@ async fn links_expanded_values_separately_from_adjacent_markdown_text() {
             "&#36;prefix[https://example&#46;com/&#36;](https://example.com/$)&#36;"
         )
     );
+
+    store
+        .register_custom_mapping(IdentityKind::User, "MEMBER", 991, None, 10_000)
+        .await
+        .unwrap();
+    store
+        .register_custom_mapping(IdentityKind::User, "USER", 992, None, 10_000)
+        .await
+        .unwrap();
+    store
+        .register_custom_mapping(IdentityKind::Group, "GROUP", 993, None, 10_000)
+        .await
+        .unwrap();
+    store
+        .register_custom_mapping(IdentityKind::User, "RECYCLED", member, None, 10_000)
+        .await
+        .unwrap();
+    let cached = run(&bridge, "get_msg", json!({"message_id":sent["message_id"]}))
+        .await
+        .unwrap();
+    assert_eq!(cached["group_id"], 993);
+    assert_eq!(cached["user_id"], 10_000);
+    assert_eq!(cached["sender"]["user_id"], 10_000);
+    assert_eq!(cached["message"][0]["data"]["qq"], "991");
+    assert_eq!(cached["message"][2]["data"]["user_id"], 992);
+    assert_eq!(cached["message"][4]["data"]["group_id"], "993");
+    assert!(
+        cached["raw_message"]
+            .as_str()
+            .unwrap()
+            .contains("[CQ:at,qq=991]")
+    );
+    assert_eq!(service.fake.requests().len(), 2);
 }
 
 #[tokio::test]
-async fn sends_stream_start_mid_and_finish() {
+async fn sends_stream_start_mid_and_finish_across_a_number_change() {
     let service = service().await;
     let store = memory_store();
     let user = store.identity(IdentityKind::User, "USER").await.unwrap();
@@ -804,27 +843,33 @@ async fn sends_stream_start_mid_and_finish() {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_secs() as i64;
-    store
-        .save_inbound(
-            Conversation::Private(user),
-            "IN",
-            now,
-            now + 1000,
-            &message_event("private", user, "hi", now),
-            None,
-        )
-        .await
-        .unwrap();
-    let bridge = service.bridge(store);
+    cache_inbound(
+        &store,
+        &private_peer("USER"),
+        "IN",
+        now,
+        now + 1000,
+        &message_event("private", user, "hi", now),
+        None,
+    )
+    .await
+    .unwrap();
+    let bridge = service.bridge(store.clone());
     service.fake.respond(200, json!({"id": "S1"}));
     service.fake.respond(200, json!({"id": "S1"}));
     service.fake.respond(200, json!({"id": "S1"}));
     for (kind, text) in [("start", "he"), ("mid", "llo"), ("finish", "!")] {
+        if kind == "mid" {
+            store
+                .register_custom_mapping(IdentityKind::User, "USER", 123, None, 10_000)
+                .await
+                .unwrap();
+        }
         run(
             &bridge,
             "send_private_msg",
             json!({
-                "user_id": user,
+                "user_id": if kind == "start" { user } else { 123 },
                 "message": format!("[CQ:stream,type={kind}]{text}")
             }),
         )
@@ -853,10 +898,7 @@ async fn executes_set_group_and_strips_member_codes() {
     let service = service().await;
     let store = memory_store();
     let group = store.identity(IdentityKind::Group, "GROUP").await.unwrap();
-    let user = store
-        .identity(IdentityKind::Member, "MEMBER")
-        .await
-        .unwrap();
+    let user = store.identity(IdentityKind::User, "MEMBER").await.unwrap();
     let bridge = service.bridge(store);
     service.fake.respond(200, json!({}));
     service.fake.respond(200, json!({"id": "M1"}));
@@ -991,17 +1033,17 @@ async fn stream_updates_cached_message_and_preserves_reference() {
     let store = memory_store();
     let user = store.identity(IdentityKind::User, "USER").await.unwrap();
     let now = common::now();
-    store
-        .save_inbound(
-            Conversation::Private(user),
-            "IN",
-            now,
-            now + 1000,
-            &message_event("private", user, "hi", now),
-            None,
-        )
-        .await
-        .unwrap();
+    cache_inbound(
+        &store,
+        &private_peer("USER"),
+        "IN",
+        now,
+        now + 1000,
+        &message_event("private", user, "hi", now),
+        None,
+    )
+    .await
+    .unwrap();
     let bridge = service.bridge(store.clone());
     service.fake.respond(200, json!({"id": "S1"}));
     service.fake.respond(200, json!({"id": "S1"}));
@@ -1030,7 +1072,7 @@ async fn stream_updates_cached_message_and_preserves_reference() {
     assert_eq!(cached["raw_message"], "hello!");
     assert_eq!(cached["message"][0]["data"]["text"], "hello!");
     let quote = store
-        .quote(Conversation::Private(user), local_id as i32, now)
+        .quote(&private_peer("USER"), local_id as i32, now)
         .await
         .unwrap();
     assert_eq!(quote.reference.as_deref(), Some("STREAM-REF"));
@@ -1059,17 +1101,17 @@ async fn expires_idle_stream_sessions_and_cleans_them() {
     let store = memory_store();
     let user = store.identity(IdentityKind::User, "USER").await.unwrap();
     let now = common::now();
-    store
-        .save_inbound(
-            Conversation::Private(user),
-            "IN",
-            now,
-            now + 1000,
-            &message_event("private", user, "hi", now),
-            None,
-        )
-        .await
-        .unwrap();
+    cache_inbound(
+        &store,
+        &private_peer("USER"),
+        "IN",
+        now,
+        now + 1000,
+        &message_event("private", user, "hi", now),
+        None,
+    )
+    .await
+    .unwrap();
     let bridge = service.bridge_with_cache(
         store,
         qbridge::bridge::CachePolicy {
@@ -1103,17 +1145,17 @@ async fn serializes_concurrent_stream_chunks_for_the_same_user() {
     let store = memory_store();
     let user = store.identity(IdentityKind::User, "USER").await.unwrap();
     let now = common::now();
-    store
-        .save_inbound(
-            Conversation::Private(user),
-            "IN",
-            now,
-            now + 1000,
-            &message_event("private", user, "hi", now),
-            None,
-        )
-        .await
-        .unwrap();
+    cache_inbound(
+        &store,
+        &private_peer("USER"),
+        "IN",
+        now,
+        now + 1000,
+        &message_event("private", user, "hi", now),
+        None,
+    )
+    .await
+    .unwrap();
     let bridge = std::sync::Arc::new(service.bridge(store));
     service.fake.respond(200, json!({"id": "S1"}));
     service.fake.respond(200, json!({"id": "S1"}));
@@ -1154,14 +1196,11 @@ async fn serializes_concurrent_stream_chunks_for_the_same_user() {
 }
 
 #[tokio::test]
-async fn applies_custom_cache_ttls_for_sent_inbound_and_profile() {
+async fn applies_custom_cache_ttls_and_uses_fresh_group_member_observation() {
     let service = service().await;
     let store = memory_store();
     let group = store.identity(IdentityKind::Group, "GROUP").await.unwrap();
-    let member = store
-        .identity(IdentityKind::Member, "MEMBER")
-        .await
-        .unwrap();
+    let member = store.identity(IdentityKind::User, "MEMBER").await.unwrap();
     let bridge = service.bridge_with_cache(
         store.clone(),
         qbridge::bridge::CachePolicy {
@@ -1202,7 +1241,7 @@ async fn applies_custom_cache_ttls_for_sent_inbound_and_profile() {
         .unwrap() as i32;
     assert!(
         store
-            .reserve_reply(Conversation::Group(group), Some(inbound_id), now + 400)
+            .reserve_reply(&group_peer("GROUP"), Some(inbound_id), now + 400)
             .await
             .is_ok()
     );
@@ -1215,7 +1254,7 @@ async fn applies_custom_cache_ttls_for_sent_inbound_and_profile() {
     );
     assert!(
         store
-            .reserve_reply(Conversation::Group(group), Some(inbound_id), now + 3605)
+            .reserve_reply(&group_peer("GROUP"), Some(inbound_id), now + 3605)
             .await
             .is_err()
     );
@@ -1227,19 +1266,15 @@ async fn applies_custom_cache_ttls_for_sent_inbound_and_profile() {
             .is_none()
     );
 
-    service.fake.respond(
-        200,
-        json!({"member_openid": "MEMBER", "username": "Bob", "member_role": "member"}),
-    );
-    run(
+    let profile = run(
         &bridge,
         "get_group_member_info",
         json!({"group_id": group, "user_id": member}),
     )
     .await
     .unwrap();
-    assert!(store.profile(member, now + 60).await.unwrap().is_some());
-    assert!(store.profile(member, now + 100).await.unwrap().is_none());
+    assert_eq!(profile["last_sent_time"], now);
+    assert_eq!(service.fake.requests().len(), 1);
 }
 
 #[tokio::test]
@@ -1248,7 +1283,7 @@ async fn resolves_keyboard_permission_user_ids_to_openids() {
     let store = memory_store();
     let group = store.identity(IdentityKind::Group, "GROUP").await.unwrap();
     let alice = store
-        .identity(IdentityKind::Member, "ALICE_OPENID")
+        .identity(IdentityKind::User, "ALICE_OPENID")
         .await
         .unwrap();
     let bob = store
@@ -1256,9 +1291,9 @@ async fn resolves_keyboard_permission_user_ids_to_openids() {
         .await
         .unwrap();
     service.fake.respond(200, json!({"id": "OUT-KB"}));
-    let bridge = service.bridge(store);
+    let bridge = service.bridge(store.clone());
 
-    run(
+    let sent = run(
         &bridge,
         "send_group_msg",
         json!({
@@ -1297,6 +1332,22 @@ async fn resolves_keyboard_permission_user_ids_to_openids() {
     assert_eq!(
         request.body["keyboard"]["content"]["rows"][0]["buttons"][0]["action"]["permission"]["specify_user_ids"],
         json!(["ALICE_OPENID", "BOB_OPENID", "RAW_OPENID_ABC"])
+    );
+
+    store
+        .register_custom_mapping(IdentityKind::User, "ALICE_OPENID", 21, None, 10_000)
+        .await
+        .unwrap();
+    store
+        .register_custom_mapping(IdentityKind::User, "BOB_OPENID", 22, None, 10_000)
+        .await
+        .unwrap();
+    let cached = run(&bridge, "get_msg", json!({"message_id":sent["message_id"]}))
+        .await
+        .unwrap();
+    assert_eq!(
+        cached["message"][1]["data"]["content"]["rows"][0]["buttons"][0]["action"]["permission"]["specify_user_ids"],
+        json!([21, "22", "RAW_OPENID_ABC"])
     );
 
     let unknown = run(
@@ -1474,28 +1525,28 @@ async fn ammo_pool_switches_and_falls_back_to_active_when_qq_rejects_passive_rep
     let store = memory_store();
     let group = store.identity(IdentityKind::Group, "GROUP").await.unwrap();
     let now = common::now();
-    store
-        .save_inbound(
-            Conversation::Group(group),
-            "M-1",
-            now - 120,
-            now + 3600,
-            &json!({"message_id": 0}),
-            None,
-        )
-        .await
-        .unwrap();
-    store
-        .save_inbound(
-            Conversation::Group(group),
-            "M-2",
-            now - 60,
-            now + 3600,
-            &json!({"message_id": 0}),
-            None,
-        )
-        .await
-        .unwrap();
+    cache_inbound(
+        &store,
+        &group_peer("GROUP"),
+        "M-1",
+        now - 120,
+        now + 3600,
+        &json!({"message_id": 0}),
+        None,
+    )
+    .await
+    .unwrap();
+    cache_inbound(
+        &store,
+        &group_peer("GROUP"),
+        "M-2",
+        now - 60,
+        now + 3600,
+        &json!({"message_id": 0}),
+        None,
+    )
+    .await
+    .unwrap();
     let bridge = service.bridge(store);
 
     // 1st send uses earliest ammo M-1 (seq 1).
@@ -1555,17 +1606,17 @@ async fn does_not_fallback_to_active_on_non_passive_or_server_errors() {
     let store = memory_store();
     let group = store.identity(IdentityKind::Group, "GROUP").await.unwrap();
     let now = common::now();
-    store
-        .save_inbound(
-            Conversation::Group(group),
-            "M-1",
-            now - 30,
-            now + 3600,
-            &json!({"message_id": 0}),
-            None,
-        )
-        .await
-        .unwrap();
+    cache_inbound(
+        &store,
+        &group_peer("GROUP"),
+        "M-1",
+        now - 30,
+        now + 3600,
+        &json!({"message_id": 0}),
+        None,
+    )
+    .await
+    .unwrap();
     let bridge = service.bridge(store);
 
     service

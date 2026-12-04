@@ -6,15 +6,12 @@ use crate::{
         group::{group_openid, join_flag, member_openid},
         query, send,
     },
-    error::{ActionError, NotFoundKind},
-    store::{Conversation, IdentityKind},
+    error::ActionError,
+    store::IdentityKind,
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use futures_util::{StreamExt, TryStreamExt, stream};
-use qbridge_ob11::{
-    Action, Message, Segment, Target,
-    action::{MessageRef, SendMsg},
-};
+use qbridge_ob11::{Action, Message, Segment, Target, action::SendMsg};
 use serde_json::{Map, Value};
 
 pub async fn execute(
@@ -37,7 +34,7 @@ pub async fn execute(
         "get_group_member_blacklist" => member_blacklist(bridge, params).await,
         "set_group_member_blacklist" => set_member_blacklist(bridge, params).await,
         "get_group_list" => group_list(bridge).await,
-        "get_friend_list" => friend_list(bridge).await,
+        "get_friend_list" => friend_list(bridge, now).await,
         "get_avatar" => avatar(bridge, params).await,
         "get_robot_share_link" => share_link(bridge, params).await,
         "join_approval_strategy_create" => strategy_create(bridge, params).await,
@@ -235,7 +232,7 @@ async fn join_request_list(
             .ok_or_else(|| qbridge_qq::Error::decode("join request requires join_request_id"))?;
         let user_id = bridge
             .store
-            .identity(IdentityKind::Member, openid.as_str())
+            .identity(IdentityKind::User, openid.as_str())
             .await?;
         item["flag"] = join_flag(group_id, user_id, request_id).into();
         item["group_id"] = group_id.into();
@@ -276,7 +273,7 @@ async fn member_blacklist(
         let openid = response_member_openid(user)?;
         user["user_id"] = bridge
             .store
-            .identity(IdentityKind::Member, openid.as_str())
+            .identity(IdentityKind::User, openid.as_str())
             .await?
             .into();
     }
@@ -319,16 +316,15 @@ async fn set_member_blacklist(
 
 async fn group_list(bridge: &Bridge) -> Result<Value, ActionError> {
     const CONCURRENT_QUERIES: usize = 4;
-    let identities = bridge.store.identities(IdentityKind::Group).await?;
-    let groups = stream::iter(identities)
-        .map(|(id, openid)| async move {
-            let group = qbridge_qq::GroupOpenId::new(openid)
-                .map_err(|_| ActionError::NotFound(NotFoundKind::UnknownTarget))?;
+    let openids = bridge.store.group_openids().await?;
+    let groups = stream::iter(openids)
+        .map(|group| async move {
             let info = match bridge.qq.group_info(&group).await {
                 Ok(info) => info,
                 Err(error) if error.is_group_unavailable() => return Ok(None),
                 Err(error) => return Err(ActionError::from(error)),
             };
+            let id = bridge.store.number(&qbridge_qq::Peer::Group(group)).await?;
             Ok(Some(serde_json::json!({
                 "group_id": id,
                 "group_name": info.group_name,
@@ -343,26 +339,11 @@ async fn group_list(bridge: &Bridge) -> Result<Value, ActionError> {
     Ok(Value::Array(groups))
 }
 
-async fn friend_list(bridge: &Bridge) -> Result<Value, ActionError> {
-    let identities = bridge.store.identities(IdentityKind::User).await?;
-    let ids = identities.iter().map(|(id, _)| *id).collect::<Vec<_>>();
-    let profiles = bridge
-        .store
-        .profiles_for_entities(&ids, crate::bridge::unix_now())
-        .await?;
-    Ok(Value::Array(
-        identities
-            .into_iter()
-            .map(|(id, _)| {
-                let profile = profiles.get(&id);
-                serde_json::json!({
-                    "user_id": id,
-                    "nickname": profile.map(|profile| profile.display_name.as_str()).unwrap_or(""),
-                    "remark": profile.map(|profile| profile.card.as_str()).unwrap_or(""),
-                })
-            })
-            .collect(),
-    ))
+async fn friend_list(bridge: &Bridge, now: i64) -> Result<Value, ActionError> {
+    let friends = bridge.store.private_friends(now).await?;
+    Ok(Value::Array(friends.into_iter().map(|(id, nickname)| {
+        serde_json::json!({"user_id": id, "nickname": nickname, "remark": ""})
+    }).collect()))
 }
 
 async fn avatar(bridge: &Bridge, params: Map<String, Value>) -> Result<Value, ActionError> {
@@ -622,23 +603,24 @@ async fn delete_group_msg(
         None
     };
     let target = bridge.store.recall_target(message_id).await?;
-    match target.conversation {
-        Conversation::Group(group_id) => {
-            if let Some(expected) = expected_group
-                && expected != group_id
-            {
-                return Err(ActionError::BadParam(
-                    "message does not belong to the target group".into(),
-                ));
-            }
-        }
-        Conversation::Private(_) => {
-            return Err(ActionError::BadParam(
-                "delete_group_msg only supports group messages".into(),
-            ));
-        }
+    let qbridge_qq::Peer::Group(group) = &target.peer else {
+        return Err(ActionError::BadParam(
+            "delete_group_msg only supports group messages".into(),
+        ));
+    };
+    if let Some(expected) = expected_group
+        && bridge
+            .store
+            .openid(IdentityKind::Group, expected)
+            .await?
+            .as_deref()
+            != Some(group.as_str())
+    {
+        return Err(ActionError::BadParam(
+            "message does not belong to the target group".into(),
+        ));
     }
-    query::delete_msg(bridge, MessageRef { message_id }).await
+    query::recall(bridge, message_id, target).await
 }
 
 async fn group_ban(bridge: &Bridge, params: Map<String, Value>) -> Result<Value, ActionError> {
@@ -658,7 +640,7 @@ async fn group_ban(bridge: &Bridge, params: Map<String, Value>) -> Result<Value,
                 .and_then(Value::as_str)
                 .map(str::to_owned)
             {
-                let user_id = bridge.store.identity(IdentityKind::Member, &openid).await?;
+                let user_id = bridge.store.identity(IdentityKind::User, &openid).await?;
                 if let Value::Object(object) = &mut member {
                     object.insert("user_id".into(), user_id.into());
                 }

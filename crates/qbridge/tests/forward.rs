@@ -1,9 +1,9 @@
 mod common;
 
-use common::{memory_store, service};
+use common::{cache_inbound, group_peer, memory_store, service};
 use qbridge::bridge::{forward, send};
 use qbridge::error::{ActionError, NotFoundKind, UnsupportedKind};
-use qbridge::store::{Conversation, IdentityKind, Store};
+use qbridge::store::{CachedContent, IdentityKind, Store};
 use qbridge_ob11::{Media, Message, Node, Segment, Target, action::SendMsg};
 use serde_json::{Map, json};
 
@@ -25,11 +25,19 @@ fn custom(name: &str, id: &str, content: Message) -> Node {
 }
 
 async fn cached(store: &Store, value: serde_json::Value) -> i32 {
-    store
-        .save_inbound(Conversation::Group(1), "official", 10, 1000, &value, None)
-        .await
-        .unwrap()
-        .unwrap()
+    store.identity(IdentityKind::Group, "CACHE").await.unwrap();
+    cache_inbound(
+        store,
+        &group_peer("CACHE"),
+        "official",
+        10,
+        1000,
+        &value,
+        None,
+    )
+    .await
+    .unwrap()
+    .unwrap()
 }
 
 #[tokio::test]
@@ -173,11 +181,11 @@ async fn uploads_a_remote_image_once_across_nested_and_cached_nodes() {
         1
     );
     let sent_id = result["message_id"].as_i64().unwrap() as i32;
-    let sent = store.message(sent_id, 20).await.unwrap().unwrap();
-    assert_eq!(
-        sent["message"][0]["data"]["content"][1]["data"]["file"],
-        image_url
-    );
+    let CachedContent::Outbound(sent) = store.message(sent_id, 20).await.unwrap().unwrap().content
+    else {
+        panic!("expected outbound segments")
+    };
+    assert_eq!(sent[0]["data"]["content"][1]["data"]["file"], image_url);
 }
 
 #[tokio::test]
@@ -185,13 +193,20 @@ async fn rejects_local_images_from_nested_cached_nodes() {
     let store = memory_store();
     let service = service().await;
     let bridge = service.bridge(store.clone());
-    let id = cached(
-        &store,
-        json!({"message": [{"type": "node", "data": {"content": [
-            {"type": "image", "data": {"file": "file:///tmp/should-never-be-read.png"}}
-        ]}}]}),
-    )
-    .await;
+    store.identity(IdentityKind::Group, "CACHE").await.unwrap();
+    let id = store
+        .save_outbound(
+            &group_peer("CACHE"),
+            "official",
+            10,
+            1000,
+            &json!([{"type": "node", "data": {"content": [
+                {"type": "image", "data": {"file": "file:///tmp/should-never-be-read.png"}}
+            ]}}]),
+            None,
+        )
+        .await
+        .unwrap();
     let error = forward::render(&bridge, &[Node::Reference(id)], 20)
         .await
         .unwrap_err();

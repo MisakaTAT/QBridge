@@ -525,7 +525,9 @@ async fn run_once(
     )
     .inspect_err(|error| tracing::error!(path = %config.storage_path.display(), reason = %error, "could not open bridge database"))?;
     let custom_mappings = CustomMappings::load(&config.mapping_file, config.self_id)?;
-    store.apply_custom_mappings(&custom_mappings).await?;
+    store
+        .apply_custom_mappings(&custom_mappings, config.self_id)
+        .await?;
     let qq = Arc::new(match (&endpoints.api_base, &endpoints.token_url) {
         (Some(api_base), Some(token_url)) => {
             Client::with_endpoints(&config.qq.app_id, &config.qq.secret, api_base, token_url)?

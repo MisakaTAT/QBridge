@@ -1,11 +1,13 @@
 //! 合并转发：把 OB11 node 消息渲染为一条 QQ 自定义 Markdown。
 
 use crate::{
-    bridge::{Bridge, markdown::push_text, markdown_image, remote_image::ImageBytes},
-    error::{ActionError, NotFoundKind, UnsupportedKind},
+    bridge::{
+        Bridge, markdown::push_text, markdown_image, message_cache, remote_image::ImageBytes,
+    },
+    error::{ActionError, UnsupportedKind},
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
-use qbridge_ob11::{Media, Message, Node, Segment};
+use qbridge_ob11::{EventKind, Media, Message, Node, Segment};
 
 /// 在发送和缓存之前丢弃自定义节点的作者字段。
 pub(super) fn discard_authors(node: &mut Node) {
@@ -114,18 +116,11 @@ impl Renderer<'_> {
         match node {
             Node::Custom { content, .. } => self.render_message(content, from_cache).await,
             Node::Reference(id) => {
-                let mut event = self
-                    .bridge
-                    .store
-                    .message(*id, self.now)
-                    .await?
-                    .ok_or(ActionError::NotFound(NotFoundKind::MessageNotCached))?;
-                let message = event.get_mut("message").ok_or_else(|| {
-                    ActionError::BadParam("cached forward node has no message".into())
-                })?;
-                let content = Message::from_value(message.take(), false)
-                    .map_err(|error| ActionError::BadParam(error.to_string()))?;
-                self.render_message(&content, true).await
+                let event = message_cache::read(self.bridge, *id, self.now).await?;
+                let EventKind::Message(message) = event.kind else {
+                    unreachable!()
+                };
+                self.render_message(&message.message, true).await
             }
         }
     }

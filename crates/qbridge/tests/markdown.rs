@@ -54,6 +54,12 @@ async fn handwritten_markdown_uploads_images_and_preserves_the_original_ob11_mes
     );
     assert_eq!(outgoing["keyboard"]["id"], "KEYBOARD");
     let id = sent["message_id"].as_i64().unwrap() as i32;
-    let cached = store.message(id, now()).await.unwrap().unwrap();
+    let cached = qbridge::bridge::query::get_msg(
+        &bridge,
+        qbridge_ob11::action::MessageRef { message_id: id },
+        now(),
+    )
+    .await
+    .unwrap();
     assert_eq!(cached["message"], message);
 }

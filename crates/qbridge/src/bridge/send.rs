@@ -3,21 +3,18 @@
 use crate::{
     bridge::{
         Bridge, forward, group, markdown, markdown_image,
+        message_cache::{self, SendOpenIds},
         plan::{
             self, Body, MediaKind, MediaPlan, MediaSource, Plan, StreamState, TextFormat, TextPart,
         },
         remote_image::host_for_log,
     },
     error::{ActionError, NotFoundKind, UnsupportedKind},
-    store::Conversation,
+    store::IdentityKind,
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
-use qbridge_ob11::{
-    AtTarget, Event, EventKind, Message, MessageFormat, Segment, Target,
-    action::SendMsg,
-    event::{GroupSubType, MessageEvent, MessageScene, PrivateSubType, Sender},
-};
-use qbridge_qq::{GroupOpenId, Keyboard, Markdown, Peer, StreamRequest, UserOpenId, limits};
+use qbridge_ob11::{AtTarget, Message, Segment, Target, action::SendMsg};
+use qbridge_qq::{Keyboard, Markdown, Peer, StreamRequest, UserOpenId, limits};
 use serde_json::{Map, Value, json};
 
 pub async fn send(bridge: &Bridge, request: SendMsg, now: i64) -> Result<Value, ActionError> {
@@ -33,13 +30,16 @@ pub async fn send(bridge: &Bridge, request: SendMsg, now: i64) -> Result<Value, 
             UnsupportedKind::GroupMemberMentionsDisabled,
         ));
     }
+    let peer = resolve_peer(bridge, request.target).await?;
     let message = prepare_actions(bridge, request.target, request.message, now).await?;
     if message.0.is_empty() {
         return Ok(json!({"message_id": 0}));
     }
     let plan = plan::plan(request.target, &message, &request.extra)?;
-    let resolved = resolve(bridge, request.target, plan, now).await?;
-    let message_id = deliver(bridge, resolved, message, now).await?;
+    let (segments, openids) =
+        message_cache::prepare_outbound(bridge, request.target, &peer, &message).await?;
+    let resolved = resolve(bridge, peer, plan, &openids, now).await?;
+    let message_id = deliver(bridge, resolved, segments, now).await?;
     Ok(json!({ "message_id": message_id }))
 }
 
@@ -274,8 +274,7 @@ fn add_user_ids(
 }
 
 struct Resolved {
-    conversation: Conversation,
-    openid: String,
+    peer: Peer,
     body: ResolvedBody,
     reference: Option<String>,
     /// 指向入站消息时复用该条的被动上下文；否则使用最新入站消息。
@@ -307,30 +306,33 @@ enum ResolvedBody {
     },
 }
 
+async fn resolve_peer(bridge: &Bridge, target: Target) -> Result<Peer, ActionError> {
+    match target {
+        Target::Private(id) => {
+            let openid = bridge
+                .store
+                .openid(IdentityKind::User, id)
+                .await?
+                .ok_or(ActionError::NotFound(NotFoundKind::UnknownTarget))?;
+            UserOpenId::new(openid)
+                .map(Peer::User)
+                .map_err(|_| ActionError::NotFound(NotFoundKind::UnknownTarget))
+        }
+        Target::Group(id) => group::group_openid(bridge, id).await.map(Peer::Group),
+    }
+}
+
 async fn resolve(
     bridge: &Bridge,
-    target: Target,
+    peer: Peer,
     plan: Plan,
+    openids: &SendOpenIds,
     now: i64,
 ) -> Result<Resolved, ActionError> {
-    let conversation = match target {
-        Target::Private(id) => Conversation::Private(id),
-        Target::Group(id) => Conversation::Group(id),
-    };
-    let kind = match conversation {
-        Conversation::Private(_) => crate::store::IdentityKind::User,
-        Conversation::Group(_) => crate::store::IdentityKind::Group,
-    };
-    let openid = bridge
-        .store
-        .openid(kind, conversation.target())
-        .await?
-        .ok_or(ActionError::NotFound(NotFoundKind::UnknownTarget))?;
-
     let mut reference = None;
     let mut reply_inbound = None;
     if let Some(reply) = plan.reply {
-        let quote = bridge.store.quote(conversation, reply, now).await?;
+        let quote = bridge.store.quote(&peer, reply, now).await?;
         if quote.inbound {
             reply_inbound = Some(reply);
             if quote.reference.is_none() {
@@ -345,7 +347,7 @@ async fn resolve(
 
     let body = match plan.body {
         Body::Text { parts, format } => {
-            let content = resolve_text(bridge, &parts, format).await?;
+            let content = resolve_text(bridge, &parts, format, openids).await?;
             match format {
                 TextFormat::Plain => ResolvedBody::Text(content),
                 TextFormat::Markdown => ResolvedBody::Markdown {
@@ -357,7 +359,7 @@ async fn resolve(
         Body::Media { media, text } => ResolvedBody::Media {
             media,
             has_caption: !text.is_empty(),
-            text: resolve_text(bridge, &text, TextFormat::Plain).await?,
+            text: resolve_text(bridge, &text, TextFormat::Plain, openids).await?,
         },
         Body::Markdown { markdown, keyboard } => ResolvedBody::Markdown {
             markdown: match markdown {
@@ -367,7 +369,7 @@ async fn resolve(
                 template => template,
             },
             keyboard: match keyboard {
-                Some(keyboard) => Some(resolve_keyboard(bridge, keyboard).await?),
+                Some(keyboard) => Some(resolve_keyboard(keyboard, openids)?),
                 None => None,
             },
         },
@@ -390,7 +392,7 @@ async fn resolve(
         },
         Body::Stream { state, text } => ResolvedBody::Stream {
             state,
-            text: resolve_text(bridge, &text, TextFormat::Plain).await?,
+            text: resolve_text(bridge, &text, TextFormat::Plain, openids).await?,
         },
         Body::Forward { nodes } => {
             let content = forward::render(bridge, &nodes, now).await?;
@@ -402,8 +404,7 @@ async fn resolve(
     };
 
     Ok(Resolved {
-        conversation,
-        openid,
+        peer,
         body,
         reference,
         reply_inbound,
@@ -412,9 +413,9 @@ async fn resolve(
     })
 }
 
-async fn resolve_keyboard(
-    bridge: &Bridge,
+fn resolve_keyboard(
     mut keyboard: Keyboard,
+    openids: &SendOpenIds,
 ) -> Result<Keyboard, ActionError> {
     let Some(content) = keyboard.content.as_mut() else {
         return Ok(keyboard);
@@ -436,51 +437,10 @@ async fn resolve_keyboard(
                 ));
             };
             for item in items.iter_mut() {
-                match item {
-                    Value::Number(number) => {
-                        let id = number.as_i64().filter(|id| *id > 0).ok_or_else(|| {
-                            ActionError::BadParam(
-                                "keyboard permission specify_user_ids must contain positive integers or OpenIDs"
-                                    .into(),
-                            )
-                        })?;
-                        let openid = bridge
-                            .store
-                            .openid(crate::store::IdentityKind::Member, id)
-                            .await?
-                            .ok_or(ActionError::NotFound(NotFoundKind::UnknownTarget))?;
-                        *item = Value::String(openid);
-                    }
-                    Value::String(text) => {
-                        if text.is_empty() {
-                            return Err(ActionError::BadParam(
-                                "keyboard permission specify_user_ids cannot contain empty strings"
-                                    .into(),
-                            ));
-                        }
-                        if text.bytes().all(|byte| byte.is_ascii_digit()) {
-                            let id = text.parse::<i64>().ok().filter(|id| *id > 0).ok_or_else(
-                                || {
-                                    ActionError::BadParam(
-                                        "keyboard permission specify_user_ids must contain positive integers or OpenIDs"
-                                            .into(),
-                                    )
-                                },
-                            )?;
-                            let openid = bridge
-                                .store
-                                .openid(crate::store::IdentityKind::Member, id)
-                                .await?
-                                .ok_or(ActionError::NotFound(NotFoundKind::UnknownTarget))?;
-                            *text = openid;
-                        }
-                    }
-                    _ => {
-                        return Err(ActionError::BadParam(
-                            "keyboard permission specify_user_ids must contain integers or OpenIDs"
-                                .into(),
-                        ));
-                    }
+                if let Some(id) = message_cache::keyboard_user_number(item)? {
+                    *item = Value::String(
+                        message_cache::send_openid(openids, IdentityKind::User, id)?.to_owned(),
+                    );
                 }
             }
         }
@@ -492,6 +452,7 @@ async fn resolve_text(
     bridge: &Bridge,
     parts: &[TextPart],
     format: TextFormat,
+    openids: &SendOpenIds,
 ) -> Result<String, ActionError> {
     let mut uploaded_images = markdown_image::RemoteImages::default();
     let mut text = String::new();
@@ -526,19 +487,11 @@ async fn resolve_text(
                 }
             }
             TextPart::Avatar(id) => {
-                let openid = bridge
-                    .store
-                    .openid(crate::store::IdentityKind::User, *id)
-                    .await?
-                    .ok_or(ActionError::NotFound(NotFoundKind::UnknownTarget))?;
-                append_literal(&mut text, &bridge.qq.avatar_url(&openid));
+                let openid = message_cache::send_openid(openids, IdentityKind::User, *id)?;
+                append_literal(&mut text, &bridge.qq.avatar_url(openid));
             }
             TextPart::GroupInfo { group_id, field } => {
-                let openid = bridge
-                    .store
-                    .openid(crate::store::IdentityKind::Group, *group_id)
-                    .await?
-                    .ok_or(ActionError::NotFound(NotFoundKind::UnknownTarget))?;
+                let openid = message_cache::send_openid(openids, IdentityKind::Group, *group_id)?;
                 let group = qbridge_qq::GroupOpenId::new(openid)
                     .map_err(|_| ActionError::NotFound(NotFoundKind::UnknownTarget))?;
                 let info = bridge.qq.group_info(&group).await?;
@@ -557,9 +510,9 @@ async fn resolve_text(
                 append_literal(&mut text, &value);
             }
             TextPart::At(id) => {
-                let member = group::member_openid(bridge, *id).await?;
+                let member = message_cache::send_openid(openids, IdentityKind::User, *id)?;
                 text.push_str("<qqbot-at-user id=\"");
-                text.push_str(member.as_str());
+                text.push_str(member);
                 text.push_str("\" />");
             }
         }
@@ -570,16 +523,16 @@ async fn resolve_text(
 async fn deliver(
     bridge: &Bridge,
     resolved: Resolved,
-    mut cached_message: Message,
+    mut cached_segments: Value,
     now: i64,
 ) -> Result<i32, ActionError> {
     if let ResolvedBody::Stream { state, text } = resolved.body {
-        let Peer::User(user) = peer(resolved.conversation, &resolved.openid)? else {
+        let Peer::User(user) = &resolved.peer else {
             return Err(ActionError::Unsupported(
                 crate::error::UnsupportedKind::MessageCombination,
             ));
         };
-        let key = resolved.conversation.target();
+        let key = user;
         let user_lock = bridge.streams.lock_user(key).await;
         let _stream_guard = user_lock.lock().await;
         let (stream_msg_id, index, msg_id, msg_seq, content_raw, local_id) = match state {
@@ -591,7 +544,7 @@ async fn deliver(
                 }
                 let context = bridge
                     .store
-                    .reserve_reply(resolved.conversation, resolved.reply_inbound, now)
+                    .reserve_reply(&resolved.peer, resolved.reply_inbound, now)
                     .await?;
                 (
                     None,
@@ -632,7 +585,7 @@ async fn deliver(
             msg_id,
             msg_seq,
         };
-        let sent = bridge.qq.send_stream(&user, &request).await?;
+        let sent = bridge.qq.send_stream(user, &request).await?;
         let resolved_stream_id = if !sent.id.is_empty() {
             sent.id.clone()
         } else if let Some(existing) = base_stream_id.clone() {
@@ -643,20 +596,11 @@ async fn deliver(
         let stream_message = stream_cache_message(&content_raw);
         let (local_id, cached) = match local_id {
             Some(local_id) => {
-                let cached = update_record(
-                    bridge,
-                    local_id,
-                    resolved.conversation,
-                    &resolved_stream_id,
-                    &sent,
-                    stream_message,
-                    now,
-                )
-                .await;
+                let cached = update_record(bridge, local_id, &sent, &stream_message, now).await;
                 (local_id, cached)
             }
             None => (
-                record(bridge, resolved.conversation, &sent, stream_message, now).await?,
+                record(bridge, &resolved.peer, &sent, &stream_message, now).await?,
                 Ok(()),
             ),
         };
@@ -690,7 +634,7 @@ async fn deliver(
             mut text,
             has_caption,
         } => {
-            let result = upload(bridge, resolved.conversation, &resolved.openid, &media).await;
+            let result = upload(bridge, &resolved.peer, &media).await;
             match result {
                 Ok(file_info) => {
                     // QQ 会在富媒体图片与配文之间自动换行
@@ -708,9 +652,9 @@ async fn deliver(
                         MediaSource::Url(url) => host_for_log(url),
                         _ => String::new(),
                     };
-                    let scene = match resolved.conversation {
-                        Conversation::Group(_) => "group",
-                        Conversation::Private(_) => "private",
+                    let scene = match &resolved.peer {
+                        Peer::Group(_) => "group",
+                        Peer::User(_) => "private",
                     };
                     if !has_caption {
                         tracing::error!(
@@ -730,12 +674,11 @@ async fn deliver(
                         "oversized rich image replaced with text"
                     );
                     let placeholder = format!("{}\n", markdown_image::TOO_LARGE);
-                    if let Some(image) = cached_message
-                        .0
-                        .iter_mut()
-                        .find(|part| matches!(part, Segment::Image(_)))
+                    if let Some(image) = cached_segments
+                        .as_array_mut()
+                        .and_then(|parts| parts.iter_mut().find(|part| part["type"] == "image"))
                     {
-                        *image = Segment::Text(placeholder.clone());
+                        *image = json!({"type":"text", "data":{"text":placeholder}});
                     }
                     qbridge_qq::OutgoingMessage::text(placeholder + &text)
                 }
@@ -761,37 +704,34 @@ async fn deliver(
         base_outgoing = base_outgoing.wakeup();
     }
     let sent = if resolved.active {
-        let peer = peer(resolved.conversation, &resolved.openid)?;
         let mut outgoing = base_outgoing;
         if let Some(reference) = &resolved.reference {
             outgoing = outgoing.referencing(reference.clone());
         }
-        bridge.qq.send_message(&peer, &outgoing).await?
+        bridge.qq.send_message(&resolved.peer, &outgoing).await?
     } else if let Some(mut context) =
-        reserve_passive_context(bridge, resolved.conversation, resolved.reply_inbound, now).await?
+        reserve_passive_context(bridge, &resolved.peer, resolved.reply_inbound, now).await?
     {
         let mut attempts = 0usize;
         loop {
             attempts += 1;
-            let passive_peer = peer(resolved.conversation, &context.openid)?;
             let mut outgoing = base_outgoing
                 .clone()
                 .passive(context.official_id.clone(), context.sequence);
             if let Some(reference) = &resolved.reference {
                 outgoing = outgoing.referencing(reference.clone());
             }
-            match bridge.qq.send_message(&passive_peer, &outgoing).await {
+            match bridge.qq.send_message(&resolved.peer, &outgoing).await {
                 Ok(sent) => break sent,
                 Err(error) if error.is_passive_reply_rejected() => {
                     bridge
                         .store
-                        .mark_reply_exhausted(context.message_id, resolved.conversation)
+                        .mark_reply_exhausted(context.message_id, &resolved.peer)
                         .await?;
                     let code = error.code();
                     if attempts < MAX_PASSIVE_FALLBACK_ATTEMPTS
                         && let Some(next_context) =
-                            reserve_passive_context(bridge, resolved.conversation, None, now)
-                                .await?
+                            reserve_passive_context(bridge, &resolved.peer, None, now).await?
                     {
                         tracing::warn!(
                             code = ?code,
@@ -804,16 +744,20 @@ async fn deliver(
                         code = ?code,
                         "QQ rejected passive reply; falling back to active message"
                     );
-                    let active_peer = peer(resolved.conversation, &resolved.openid)?;
-                    break bridge.qq.send_message(&active_peer, &base_outgoing).await?;
+                    break bridge
+                        .qq
+                        .send_message(&resolved.peer, &base_outgoing)
+                        .await?;
                 }
                 Err(error) => return Err(ActionError::from(error)),
             }
         }
     } else {
         tracing::warn!("no passive reply context available; falling back to active message");
-        let active_peer = peer(resolved.conversation, &resolved.openid)?;
-        bridge.qq.send_message(&active_peer, &base_outgoing).await?
+        bridge
+            .qq
+            .send_message(&resolved.peer, &base_outgoing)
+            .await?
     };
     bridge.materials.used(used_materials).await;
     if !cache_message {
@@ -822,23 +766,19 @@ async fn deliver(
     if sent.id.is_empty() {
         return Err(ActionError::SendOutcomeUnknown);
     }
-    record(bridge, resolved.conversation, &sent, cached_message, now).await
+    record(bridge, &resolved.peer, &sent, &cached_segments, now).await
 }
 
 const MAX_PASSIVE_FALLBACK_ATTEMPTS: usize = 3;
 
 async fn reserve_passive_context(
     bridge: &Bridge,
-    conversation: Conversation,
+    peer: &Peer,
     reply_inbound: Option<i32>,
     now: i64,
 ) -> Result<Option<crate::store::ReplyContext>, ActionError> {
     if let Some(reply_id) = reply_inbound {
-        match bridge
-            .store
-            .reserve_reply(conversation, Some(reply_id), now)
-            .await
-        {
+        match bridge.store.reserve_reply(peer, Some(reply_id), now).await {
             Ok(context) => return Ok(Some(context)),
             Err(
                 crate::store::Error::ReplyContextUnavailable
@@ -847,7 +787,7 @@ async fn reserve_passive_context(
             Err(error) => return Err(ActionError::from(error)),
         }
     }
-    match bridge.store.reserve_reply(conversation, None, now).await {
+    match bridge.store.reserve_reply(peer, None, now).await {
         Ok(context) => Ok(Some(context)),
         Err(
             crate::store::Error::ReplyContextUnavailable | crate::store::Error::ReplyLimitExceeded,
@@ -856,15 +796,9 @@ async fn reserve_passive_context(
     }
 }
 
-async fn upload(
-    bridge: &Bridge,
-    conversation: Conversation,
-    openid: &str,
-    media: &MediaPlan,
-) -> Result<String, ActionError> {
-    let peer = peer(conversation, openid)?;
+async fn upload(bridge: &Bridge, peer: &Peer, media: &MediaPlan) -> Result<String, ActionError> {
     if media.kind == MediaKind::Image {
-        return bridge.rich_images.upload(bridge, peer, media).await;
+        return bridge.rich_images.upload(bridge, peer.clone(), media).await;
     }
     let source = match &media.source {
         MediaSource::Url(url) => qbridge_qq::MediaSource::Url {
@@ -876,14 +810,14 @@ async fn upload(
             file_name: media.file_name.clone(),
         },
         MediaSource::File(path) => {
-            return upload_local_file(bridge, &peer, media.kind, &media.file_name, path).await;
+            return upload_local_file(bridge, peer, media.kind, &media.file_name, path).await;
         }
     };
     let upload = qbridge_qq::MediaUpload {
         file_type: media.kind.file_type(),
         source,
     };
-    file_info(bridge.qq.upload_media(&peer, &upload).await?)
+    file_info(bridge.qq.upload_media(peer, &upload).await?)
 }
 
 async fn upload_local_file(
@@ -940,77 +874,21 @@ pub(super) fn file_info(uploaded: qbridge_qq::UploadedMedia) -> Result<String, A
     Ok(uploaded.file_info)
 }
 
-fn peer(conversation: Conversation, openid: &str) -> Result<Peer, ActionError> {
-    match conversation {
-        Conversation::Private(_) => UserOpenId::new(openid)
-            .map(Peer::User)
-            .map_err(|_| ActionError::NotFound(NotFoundKind::UnknownTarget)),
-        Conversation::Group(_) => GroupOpenId::new(openid)
-            .map(Peer::Group)
-            .map_err(|_| ActionError::NotFound(NotFoundKind::UnknownTarget)),
-    }
-}
-
-fn stream_cache_message(text: &str) -> Message {
+fn stream_cache_message(text: &str) -> Value {
     if text.is_empty() {
-        Message(Vec::new())
+        json!([])
     } else {
-        Message(vec![Segment::Text(text.to_owned())])
+        json!([{"type":"text", "data":{"text":text}}])
     }
-}
-
-async fn outbound_event_content(
-    bridge: &Bridge,
-    conversation: Conversation,
-    official_id: &str,
-    sent: &qbridge_qq::SentMessage,
-    message: Message,
-    now: i64,
-) -> Value {
-    let scene = match conversation {
-        Conversation::Private(_) => MessageScene::Private {
-            sub_type: PrivateSubType::Friend,
-        },
-        Conversation::Group(id) => MessageScene::Group {
-            group_id: id,
-            sub_type: GroupSubType::Normal,
-            anonymous: None,
-        },
-    };
-    let sender = Sender {
-        user_id: bridge.self_id,
-        nickname: Some(bridge.state.nickname().await),
-        card: None,
-        role: None,
-    };
-    let mut event = Event {
-        time: now,
-        self_id: bridge.self_id,
-        kind: EventKind::Message(MessageEvent::new(scene, 0, bridge.self_id, message, sender)),
-    };
-    let mut qq = Map::new();
-    qq.insert("local_cache".into(), Value::Bool(true));
-    qq.insert("message_id".into(), Value::String(official_id.to_owned()));
-    if let Some(ext_info) = &sent.ext_info {
-        qq.insert(
-            "ext_info".into(),
-            serde_json::to_value(ext_info).unwrap_or(Value::Null),
-        );
-    }
-    if let EventKind::Message(message) = &mut event.kind {
-        message.extra.insert("qq".into(), Value::Object(qq));
-    }
-    event.to_value(MessageFormat::Array)
 }
 
 async fn record(
     bridge: &Bridge,
-    conversation: Conversation,
+    peer: &Peer,
     sent: &qbridge_qq::SentMessage,
-    message: Message,
+    segments: &Value,
     now: i64,
 ) -> Result<i32, ActionError> {
-    let content = outbound_event_content(bridge, conversation, &sent.id, sent, message, now).await;
     let reference = sent
         .ext_info
         .as_ref()
@@ -1018,11 +896,11 @@ async fn record(
     match bridge
         .store
         .save_outbound(
-            conversation,
+            peer,
             &sent.id,
             now,
             now.saturating_add(bridge.cache.sent_ttl_secs),
-            &content,
+            segments,
             reference,
         )
         .await
@@ -1041,14 +919,10 @@ async fn record(
 async fn update_record(
     bridge: &Bridge,
     local_id: i32,
-    conversation: Conversation,
-    official_id: &str,
     sent: &qbridge_qq::SentMessage,
-    message: Message,
+    segments: &Value,
     now: i64,
 ) -> Result<(), ActionError> {
-    let content =
-        outbound_event_content(bridge, conversation, official_id, sent, message, now).await;
     let reference = sent
         .ext_info
         .as_ref()
@@ -1057,8 +931,9 @@ async fn update_record(
         .store
         .update_outbound(
             local_id,
+            now,
             now.saturating_add(bridge.cache.sent_ttl_secs),
-            &content,
+            segments,
             reference,
         )
         .await

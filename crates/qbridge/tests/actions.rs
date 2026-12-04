@@ -4,7 +4,7 @@ use common::*;
 use qbridge::{
     bridge::Bridge,
     error::{ActionError, NotFoundKind, UnsupportedKind},
-    store::{Conversation, IdentityKind, ProfileUpdate},
+    store::{CustomMappings, IdentityKind},
 };
 use qbridge_ob11::Call;
 use serde_json::{Map, Value, json};
@@ -55,24 +55,24 @@ async fn reads_cached_messages_and_images() {
     let store = memory_store();
     let bridge = service.bridge(store.clone());
     let user = store.identity(IdentityKind::User, "USER").await.unwrap();
-    let conversation = Conversation::Private(user);
+    let conversation = private_peer("USER");
     let mut event = cached_event("private", user, now() - 5);
     event["message"] = json!([{
         "type": "image",
         "data": {"file": "https://example.com/a.png", "url": "https://example.com/a.png"}
     }]);
-    let id = store
-        .save_inbound(
-            conversation,
-            "OFFICIAL",
-            now() - 5,
-            now() + 1000,
-            &event,
-            None,
-        )
-        .await
-        .unwrap()
-        .unwrap();
+    let id = cache_inbound(
+        &store,
+        &conversation,
+        "OFFICIAL",
+        now() - 5,
+        now() + 1000,
+        &event,
+        None,
+    )
+    .await
+    .unwrap()
+    .unwrap();
 
     let message = run(&bridge, "get_msg", json!({"message_id": id}))
         .await
@@ -107,6 +107,22 @@ async fn reads_cached_messages_and_images() {
             .unwrap_err(),
         ActionError::NotFound(NotFoundKind::MessageNotCached)
     );
+    let damaged = store
+        .save_outbound(
+            &conversation,
+            "DAMAGED",
+            now(),
+            now() + 60,
+            &json!([{"type":"avatar","data":{"user_id":{"openid":"MISSING","as_string":false}}}]),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        run(&bridge, "get_msg", json!({"message_id":damaged})).await,
+        Err(ActionError::Storage(_))
+    ));
+    assert!(service.fake.requests().is_empty());
 }
 
 #[tokio::test]
@@ -115,14 +131,14 @@ async fn deletes_only_bot_messages_and_clears_the_cache() {
     let store = memory_store();
     let bridge = service.bridge(store.clone());
     let user = store.identity(IdentityKind::User, "USER").await.unwrap();
-    let conversation = Conversation::Private(user);
+    let conversation = private_peer("USER");
     let outbound = store
         .save_outbound(
-            conversation,
+            &conversation,
             "OFFICIAL",
             now() - 5,
             now() + 1000,
-            &cached_event("private", user, now() - 5),
+            &cached_event("private", user, now() - 5)["message"],
             None,
         )
         .await
@@ -137,18 +153,18 @@ async fn deletes_only_bot_messages_and_clears_the_cache() {
     assert_eq!(requests[0].path, "/v2/users/USER/messages/OFFICIAL");
     assert!(store.message(outbound, now()).await.unwrap().is_none());
 
-    let inbound = store
-        .save_inbound(
-            conversation,
-            "IN",
-            now() - 5,
-            now() + 1000,
-            &cached_event("private", user, now() - 5),
-            None,
-        )
-        .await
-        .unwrap()
-        .unwrap();
+    let inbound = cache_inbound(
+        &store,
+        &conversation,
+        "IN",
+        now() - 5,
+        now() + 1000,
+        &cached_event("private", user, now() - 5),
+        None,
+    )
+    .await
+    .unwrap()
+    .unwrap();
     assert_eq!(
         run(&bridge, "delete_msg", json!({"message_id": inbound}))
             .await
@@ -163,18 +179,22 @@ async fn deletes_cached_group_member_messages() {
     let store = memory_store();
     let bridge = service.bridge(store.clone());
     let group = store.identity(IdentityKind::Group, "GROUP").await.unwrap();
-    let conversation = Conversation::Group(group);
-    let inbound = store
-        .save_inbound(
-            conversation,
-            "IN",
-            now() - 5,
-            now() + 1000,
-            &message_event("group", group, "hi", now() - 5),
-            None,
-        )
+    let conversation = group_peer("GROUP");
+    let inbound = cache_inbound(
+        &store,
+        &conversation,
+        "IN",
+        now() - 5,
+        now() + 1000,
+        &message_event("group", group, "hi", now() - 5),
+        None,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    store
+        .register_custom_mapping(IdentityKind::Group, "GROUP", 42, None, 10_000)
         .await
-        .unwrap()
         .unwrap();
     service.fake.respond(200, json!({}));
     run(&bridge, "delete_msg", json!({"message_id": inbound}))
@@ -194,10 +214,7 @@ async fn queries_group_information_members_and_bans() {
     let store = memory_store();
     let bridge = service.bridge(store.clone());
     let group = store.identity(IdentityKind::Group, "GROUP").await.unwrap();
-    let member = store
-        .identity(IdentityKind::Member, "MEMBER")
-        .await
-        .unwrap();
+    let member = store.identity(IdentityKind::User, "MEMBER").await.unwrap();
     service
         .fake
         .respond(200, json!({"group_name": "G", "group_member_num": 3}));
@@ -227,12 +244,19 @@ async fn queries_group_information_members_and_bans() {
     )
     .await
     .unwrap();
-    assert_eq!(member_info["nickname"], "u");
-    assert_eq!(member_info["role"], "admin");
+    assert_eq!(member_info, member_data(group, member, "u", "admin"));
     let members = run(&bridge, "get_group_member_list", json!({"group_id": group}))
         .await
         .unwrap();
-    assert_eq!(members.as_array().unwrap().len(), 2);
+    let m1 = store.identity(IdentityKind::User, "M1").await.unwrap();
+    let m2 = store.identity(IdentityKind::User, "M2").await.unwrap();
+    assert_eq!(
+        members,
+        json!([
+            member_data(group, m1, "a", "member"),
+            member_data(group, m2, "b", "member")
+        ])
+    );
 
     run(
         &bridge,
@@ -249,16 +273,165 @@ async fn queries_group_information_members_and_bans() {
     assert_eq!(requests[3].query, "cursor=NEXT");
 }
 
+fn member_data(group_id: i64, user_id: i64, nickname: &str, role: &str) -> Value {
+    json!({
+        "group_id": group_id, "user_id": user_id, "nickname": nickname, "role": role,
+        "card": "", "join_time": 0, "last_sent_time": 0, "sex": "unknown", "age": 0,
+        "area": "", "level": "", "title": "", "title_expire_time": 0,
+        "unfriendly": false, "card_changeable": false,
+    })
+}
+
+async fn observe_member(bridge: &Bridge, user: &str, time: i64, nickname: &str) {
+    let event = qbridge_qq::Envelope::parse(
+        None,
+        "GROUP_MESSAGE_CREATE",
+        json!({
+            "id": format!("{user}-{time}"), "group_openid":"GROUP", "timestamp":time,
+            "author":{"member_openid":user, "username":nickname, "member_nickname":"卡片", "member_role":"owner"},
+        }),
+    );
+    assert!(bridge.translate(event).await.is_some());
+}
+
+#[tokio::test]
+async fn member_detail_reads_freshness_and_falls_back_once_on_platform_errors() {
+    let service = service().await;
+    let store = memory_store();
+    let bridge = service.bridge(store.clone());
+    let timestamp = now();
+    observe_member(&bridge, "FRESH", timestamp, "fresh").await;
+    observe_member(&bridge, "EXPIRED", timestamp - 1200, "expired").await;
+    let group = store.identity(IdentityKind::Group, "GROUP").await.unwrap();
+    let fresh = store.identity(IdentityKind::User, "FRESH").await.unwrap();
+    let expired = store.identity(IdentityKind::User, "EXPIRED").await.unwrap();
+    let missing = store.identity(IdentityKind::User, "MISSING").await.unwrap();
+    let detail = |user, force| {
+        run(
+            &bridge,
+            "get_group_member_info",
+            json!({"group_id":group, "user_id":user, "no_cache":force}),
+        )
+    };
+    let mut expected = member_data(group, fresh, "fresh", "owner");
+    expected["card"] = json!("卡片");
+    expected["last_sent_time"] = json!(timestamp);
+    assert_eq!(detail(fresh, false).await.unwrap(), expected);
+    assert!(service.fake.requests().is_empty());
+
+    for (user, force, name) in [
+        (fresh, true, "fresh"),
+        (expired, false, "expired"),
+        (expired, true, "expired"),
+    ] {
+        service.fake.respond(403, json!({"code":11253}));
+        assert_eq!(detail(user, force).await.unwrap()["nickname"], name);
+        assert_eq!(service.fake.take_requests().len(), 1);
+    }
+    for force in [false, true] {
+        service.fake.respond(403, json!({"code":11253}));
+        assert!(
+            matches!(detail(missing, force).await, Err(ActionError::Platform(error)) if error.code() == Some(11253))
+        );
+        assert_eq!(service.fake.take_requests().len(), 1);
+    }
+    service.fake.respond(200, json!({"member_openid":"FRESH", "username":"new", "member_role":"unknown", "joined_at":"2020-01-01T00:00:00Z"}));
+    expected["nickname"] = json!("new");
+    expected["join_time"] = json!(1_577_836_800);
+    assert_eq!(detail(fresh, true).await.unwrap(), expected);
+    service.fake.respond(
+        200,
+        json!({"member_openid":"FRESH", "username":"", "joined_at":"bad"}),
+    );
+    assert_eq!(detail(fresh, true).await.unwrap(), expected);
+
+    let fake = service.fake.clone();
+    assert_eq!(fake.take_requests().len(), 2);
+    drop(service);
+    assert_eq!(detail(fresh, true).await.unwrap(), expected);
+    assert!(fake.requests().is_empty());
+}
+
+#[tokio::test]
+async fn member_list_merges_only_valid_pages_and_reconciles_complete_rosters() {
+    let service = service().await;
+    let store = memory_store();
+    let bridge = service.bridge(store.clone());
+    observe_member(&bridge, "A", now() - 5, "Alice").await;
+    observe_member(&bridge, "B", now() - 1200, "Bob").await;
+    let group = store.identity(IdentityKind::Group, "GROUP").await.unwrap();
+    let a = store.identity(IdentityKind::User, "A").await.unwrap();
+    let b = store.identity(IdentityKind::User, "B").await.unwrap();
+    let list = || run(&bridge, "get_group_member_list", json!({"group_id":group}));
+    let ids = |data: &Value| {
+        data.as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["user_id"].as_i64().unwrap())
+            .collect::<Vec<_>>()
+    };
+    let mut initial = [a, b];
+    initial.sort_unstable();
+    service.fake.respond(403, json!({"code":11253}));
+    let cached = list().await.unwrap();
+    assert_eq!(ids(&cached), initial);
+
+    service.fake.respond(200, json!({"members":[{"member_openid":"A","username":"Alice2"},{"member_openid":"C","username":"Carol"}],"next_cursor":"X"}));
+    service.fake.respond(403, json!({"code":11253}));
+    let joined = list().await.unwrap();
+    let c = store.identity(IdentityKind::User, "C").await.unwrap();
+    let mut all = [a, b, c];
+    all.sort_unstable();
+    assert_eq!(ids(&joined), all);
+    let updated = &joined[all.iter().position(|&id| id == a).unwrap()];
+    assert_eq!(updated["nickname"], "Alice2");
+    assert_eq!(updated["card"], "卡片");
+    assert_eq!(updated["role"], "owner");
+
+    for bad_page in [
+        json!({}),
+        json!({"members":[{"member_openid":"D"},{"member_openid":"invalid/id"}], "next_cursor":""}),
+    ] {
+        service.fake.respond(200, bad_page);
+        assert_eq!(list().await.unwrap(), joined);
+    }
+    for (cursor, name) in [("X", "First"), ("Y", "Second"), ("X", "Loop")] {
+        service.fake.respond(
+            200,
+            json!({"members":[{"member_openid":"A", "username":name}], "next_cursor":cursor}),
+        );
+    }
+    let partial = list().await.unwrap();
+    assert_eq!(ids(&partial), all);
+    assert_eq!(
+        partial[all.iter().position(|&id| id == a).unwrap()]["nickname"],
+        "First"
+    );
+
+    service.fake.respond(200, json!({"members":[{"member_openid":"C"},{"member_openid":"A"},{"member_openid":"C"}], "next_cursor":""}));
+    let complete = list().await.unwrap();
+    assert_eq!(ids(&complete), [c, a]);
+    assert_eq!(complete[0]["nickname"], "Carol");
+    service.fake.respond(403, json!({"code":11253}));
+    let mut remaining = [a, c];
+    remaining.sort_unstable();
+    assert_eq!(ids(&list().await.unwrap()), remaining);
+
+    service
+        .fake
+        .respond(200, json!({"members":[], "next_cursor":""}));
+    assert_eq!(list().await.unwrap(), json!([]));
+    service.fake.respond(403, json!({"code":11253}));
+    assert_eq!(list().await.unwrap(), json!([]));
+}
+
 #[tokio::test]
 async fn kicks_members_and_approves_join_requests() {
     let service = service().await;
     let store = memory_store();
     let bridge = service.bridge(store.clone());
     let group = store.identity(IdentityKind::Group, "GROUP").await.unwrap();
-    let member = store
-        .identity(IdentityKind::Member, "MEMBER")
-        .await
-        .unwrap();
+    let member = store.identity(IdentityKind::User, "MEMBER").await.unwrap();
     service.fake.respond(200, json!({}));
     service.fake.respond(200, json!({}));
     run(
@@ -317,18 +490,18 @@ async fn sends_forward_extension_actions() {
     let store = memory_store();
     let bridge = service.bridge(store.clone());
     let group = store.identity(IdentityKind::Group, "GROUP").await.unwrap();
-    let conversation = Conversation::Group(group);
-    store
-        .save_inbound(
-            conversation,
-            "IN",
-            now() - 5,
-            now() + 1000,
-            &cached_event("group", group, now() - 5),
-            None,
-        )
-        .await
-        .unwrap();
+    let conversation = group_peer("GROUP");
+    cache_inbound(
+        &store,
+        &conversation,
+        "IN",
+        now() - 5,
+        now() + 1000,
+        &cached_event("group", group, now() - 5),
+        None,
+    )
+    .await
+    .unwrap();
     service.fake.respond(200, json!({"id": "OUT"}));
     let result = run(
         &bridge,
@@ -390,18 +563,18 @@ async fn cleans_expired_cache() {
     let store = memory_store();
     let bridge = service.bridge(store.clone());
     let user = store.identity(IdentityKind::User, "USER").await.unwrap();
-    let id = store
-        .save_inbound(
-            Conversation::Private(user),
-            "OLD",
-            now() - 10,
-            now() - 1,
-            &cached_event("private", user, now() - 10),
-            None,
-        )
-        .await
-        .unwrap()
-        .unwrap();
+    let id = cache_inbound(
+        &store,
+        &private_peer("USER"),
+        "OLD",
+        now() - 10,
+        now() - 1,
+        &cached_event("private", user, now() - 10),
+        None,
+    )
+    .await
+    .unwrap()
+    .unwrap();
     run(&bridge, "clean_cache", json!({})).await.unwrap();
     assert!(store.message(id, now()).await.unwrap().is_none());
 }
@@ -413,7 +586,7 @@ async fn exposes_group_requests_blacklist_lists_and_profile_links() {
     let bridge = service.bridge(store.clone());
     let group = store.identity(IdentityKind::Group, "GROUP").await.unwrap();
     let applicant = store
-        .identity(IdentityKind::Member, "APPLICANT")
+        .identity(IdentityKind::User, "APPLICANT")
         .await
         .unwrap();
     let user = store.identity(IdentityKind::User, "USER").await.unwrap();
@@ -496,23 +669,17 @@ async fn exposes_group_requests_blacklist_lists_and_profile_links() {
     let groups = run(&bridge, "get_group_list", json!({})).await.unwrap();
     assert_eq!(groups[0]["group_id"], group);
     assert_eq!(groups[0]["group_name"], "Group");
-    store
-        .save_profile(
-            ProfileUpdate {
-                entity_id: user,
-                display_name: Some("User Name".into()),
-                card: Some("Remark".into()),
-                ..ProfileUpdate::default()
-            },
-            600,
-            now(),
-        )
-        .await
-        .unwrap();
+    let message = qbridge_qq::Envelope::parse(
+        None,
+        "C2C_MESSAGE_CREATE",
+        json!({"id":"C2C-USER", "timestamp":now(), "author":{"user_openid":"USER","username":"User Name"}}),
+    );
+    assert!(bridge.translate(message).await.is_some());
     let friends = run(&bridge, "get_friend_list", json!({})).await.unwrap();
-    assert_eq!(friends[0]["user_id"], user);
-    assert_eq!(friends[0]["nickname"], "User Name");
-    assert_eq!(friends[0]["remark"], "Remark");
+    assert_eq!(
+        friends,
+        json!([{"user_id": user, "nickname":"User Name", "remark":""}])
+    );
     assert_eq!(
         run(&bridge, "get_online_clients", json!({})).await,
         Err(ActionError::Unsupported(UnsupportedKind::Action))
@@ -522,7 +689,7 @@ async fn exposes_group_requests_blacklist_lists_and_profile_links() {
         .unwrap();
     assert!(avatar["url"].as_str().unwrap().contains("/USER/640"));
     let member = store
-        .identity(IdentityKind::Member, "GROUP-MEMBER")
+        .identity(IdentityKind::User, "GROUP-MEMBER")
         .await
         .unwrap();
     let member_avatar = run(&bridge, "get_avatar", json!({"user_id": member}))
@@ -797,33 +964,30 @@ async fn supports_compatible_send_recall_and_group_ban_query_extensions() {
     let store = memory_store();
     let group = store.identity(IdentityKind::Group, "GROUP").await.unwrap();
     let user = store.identity(IdentityKind::User, "USER").await.unwrap();
-    let member = store
-        .identity(IdentityKind::Member, "MEMBER")
-        .await
-        .unwrap();
+    let member = store.identity(IdentityKind::User, "MEMBER").await.unwrap();
     let private_msg = store
         .save_outbound(
-            Conversation::Private(user),
+            &private_peer("USER"),
             "P-OUT",
             now(),
             now() + 1000,
-            &message_event("private", user, "priv", now()),
+            &message_event("private", user, "priv", now())["message"],
             None,
         )
         .await
         .unwrap();
-    let group_msg = store
-        .save_inbound(
-            Conversation::Group(group),
-            "G-IN",
-            now(),
-            now() + 1000,
-            &message_event("group", group, "grp", now()),
-            None,
-        )
-        .await
-        .unwrap()
-        .unwrap();
+    let group_msg = cache_inbound(
+        &store,
+        &group_peer("GROUP"),
+        "G-IN",
+        now(),
+        now() + 1000,
+        &message_event("group", group, "grp", now()),
+        None,
+    )
+    .await
+    .unwrap()
+    .unwrap();
     let bridge = service.bridge(store.clone());
 
     service.fake.respond(200, json!({"id": "SENT-G"}));
@@ -910,20 +1074,20 @@ async fn fetches_bot_profile_lazily_and_serves_stranger_info() {
 
     service.fake.respond(
         200,
-        json!({"nickname": "Alice", "avatar": "https://example.com/alice.png"}),
+        json!({"username": "Alice", "nickname":"Old", "avatar": "https://example.com/alice.png", "allow_proactive_msg": false}),
     );
     let stranger = run(&bridge, "get_stranger_info", json!({"user_id": user}))
         .await
         .unwrap();
-    assert_eq!(stranger["user_id"], user);
-    assert_eq!(stranger["nickname"], "Alice");
-    assert_eq!(stranger["avatar"], "https://example.com/alice.png");
+    assert_eq!(
+        stranger,
+        json!({"user_id":user, "nickname":"Alice", "sex":"unknown", "age":0})
+    );
 
     let cached = run(&bridge, "get_stranger_info", json!({"user_id": user}))
         .await
         .unwrap();
-    assert_eq!(cached["nickname"], "Alice");
-    assert_eq!(cached["local_cache"], true);
+    assert_eq!(cached, stranger);
 
     service.fake.respond(
         200,
@@ -938,10 +1102,78 @@ async fn fetches_bot_profile_lazily_and_serves_stranger_info() {
     .unwrap();
     assert_eq!(refreshed["nickname"], "Alice2");
 
+    service.fake.respond(403, json!({"code":11253}));
+    let failed = run(
+        &bridge,
+        "get_stranger_info",
+        json!({"user_id":user,"no_cache":true}),
+    )
+    .await;
+    assert!(matches!(failed, Err(ActionError::Platform(error)) if error.code() == Some(11253)));
+
     let requests = service.fake.requests();
     assert_eq!(requests[0].path, "/users/@me");
     assert_eq!(requests[1].path, "/v2/users/USER/info");
     assert_eq!(requests[2].path, "/v2/users/USER/info");
+    assert_eq!(requests[3].path, "/v2/users/USER/info");
+}
+
+#[tokio::test]
+async fn friends_are_observed_private_users_even_without_fresh_nicknames() {
+    let service = service().await;
+    let store = memory_store();
+    let bridge = service.bridge(store.clone());
+    let mut mappings = CustomMappings::default();
+    mappings.users.insert("PRESET".into(), 10);
+    mappings.users.insert("AVATAR".into(), 11);
+    mappings.users.insert("OLD".into(), 12);
+    store
+        .apply_custom_mappings(&mappings, 10_000)
+        .await
+        .unwrap();
+    observe_member(&bridge, "GROUP_ONLY", now(), "Group name").await;
+    for (user, time, data) in [
+        (
+            "AVATAR",
+            now(),
+            json!({"user_openid":"AVATAR", "avatar":"avatar"}),
+        ),
+        (
+            "OLD",
+            now() - 1200,
+            json!({"user_openid":"OLD", "username":"old"}),
+        ),
+        ("ID_ONLY", now(), json!({"user_openid":"ID_ONLY"})),
+    ] {
+        let event = qbridge_qq::Envelope::parse(
+            None,
+            "C2C_MESSAGE_CREATE",
+            json!({"id":user, "timestamp":time, "author":data}),
+        );
+        assert!(bridge.translate(event).await.is_some());
+    }
+    let id_only = store.identity(IdentityKind::User, "ID_ONLY").await.unwrap();
+    assert_eq!(
+        run(&bridge, "get_friend_list", json!({})).await.unwrap(),
+        json!([
+            {"user_id":11, "nickname":"", "remark":""},
+            {"user_id":12, "nickname":"", "remark":""},
+            {"user_id":id_only, "nickname":"", "remark":""},
+        ])
+    );
+    assert!(service.fake.requests().is_empty());
+    service.fake.respond(200, json!({"username":"fresh"}));
+    assert_eq!(
+        run(&bridge, "get_stranger_info", json!({"user_id":11}))
+            .await
+            .unwrap()["nickname"],
+        "fresh"
+    );
+    service.fake.respond(403, json!({"code":11253}));
+    assert!(
+        matches!(run(&bridge, "get_stranger_info", json!({"user_id":12})).await, Err(ActionError::Platform(error)) if error.code() == Some(11253))
+    );
+    assert_eq!(service.fake.requests().len(), 2);
 }
 
 #[tokio::test]

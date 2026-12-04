@@ -1,19 +1,20 @@
 //! 本地查询与账号信息类动作。
 
 use crate::{
-    bridge::Bridge,
+    bridge::{Bridge, message_cache},
     error::{ActionError, NotFoundKind},
-    store::{IdentityKind, ProfileUpdate},
+    store::{IdentityKind, profile::PrivateProfileUpdate},
 };
-use qbridge_ob11::action::{GetStrangerInfo, MessageRef};
+use qbridge_ob11::{
+    MessageFormat,
+    action::{GetStrangerInfo, MessageRef},
+};
 use serde_json::{Value, json};
 
 pub async fn get_msg(bridge: &Bridge, request: MessageRef, now: i64) -> Result<Value, ActionError> {
-    let mut event = bridge
-        .store
-        .message(request.message_id, now)
+    let mut event = message_cache::read(bridge, request.message_id, now)
         .await?
-        .ok_or(ActionError::NotFound(NotFoundKind::MessageNotCached))?;
+        .to_value(MessageFormat::Array);
     if let Value::Object(object) = &mut event {
         object.insert("real_id".into(), Value::from(request.message_id));
         object.insert(
@@ -29,11 +30,18 @@ pub async fn get_msg(bridge: &Bridge, request: MessageRef, now: i64) -> Result<V
 
 pub async fn delete_msg(bridge: &Bridge, request: MessageRef) -> Result<Value, ActionError> {
     let target = bridge.store.recall_target(request.message_id).await?;
-    if target.inbound && !matches!(target.conversation, crate::store::Conversation::Group(_)) {
+    recall(bridge, request.message_id, target).await
+}
+
+pub(super) async fn recall(
+    bridge: &Bridge,
+    message_id: i32,
+    target: crate::store::RecallTarget,
+) -> Result<Value, ActionError> {
+    if target.inbound && !matches!(target.peer, qbridge_qq::Peer::Group(_)) {
         return Err(ActionError::NotOwned);
     }
-    let peer = peer(target.conversation, &target.openid)?;
-    match &peer {
+    match &target.peer {
         qbridge_qq::Peer::Group(group) => {
             bridge
                 .qq
@@ -41,31 +49,17 @@ pub async fn delete_msg(bridge: &Bridge, request: MessageRef) -> Result<Value, A
                 .await?;
         }
         qbridge_qq::Peer::User(_) => {
-            bridge.qq.recall(&peer, &target.official_id).await?;
+            bridge.qq.recall(&target.peer, &target.official_id).await?;
         }
     }
-    if let Err(error) = bridge.store.remove_recalled(request.message_id).await {
+    if let Err(error) = bridge.store.remove_recalled(message_id).await {
         tracing::warn!(
-            message_id = request.message_id,
+            message_id,
             reason = %error,
             "QQ recalled a message but local cache cleanup failed"
         );
     }
     Ok(Value::Null)
-}
-
-fn peer(
-    conversation: crate::store::Conversation,
-    openid: &str,
-) -> Result<qbridge_qq::Peer, ActionError> {
-    match conversation {
-        crate::store::Conversation::Private(_) => qbridge_qq::UserOpenId::new(openid)
-            .map(qbridge_qq::Peer::User)
-            .map_err(|_| ActionError::NotFound(NotFoundKind::UnknownTarget)),
-        crate::store::Conversation::Group(_) => qbridge_qq::GroupOpenId::new(openid)
-            .map(qbridge_qq::Peer::Group)
-            .map_err(|_| ActionError::NotFound(NotFoundKind::UnknownTarget)),
-    }
 }
 
 pub async fn get_image(bridge: &Bridge, file: &str, now: i64) -> Result<Value, ActionError> {
@@ -99,45 +93,35 @@ pub async fn stranger_info(
         .openid(IdentityKind::User, request.user_id)
         .await?
         .ok_or(ActionError::NotFound(NotFoundKind::UnknownTarget))?;
-    if !request.no_cache
-        && let Some(profile) = bridge.store.profile(request.user_id, now).await?
-        && !profile.display_name.is_empty()
-    {
-        return Ok(json!({
-            "user_id": request.user_id,
-            "nickname": profile.display_name,
-            "sex": "unknown",
-            "age": 0,
-            "avatar": profile.avatar_url,
-            "local_cache": true,
-        }));
-    }
     let user = qbridge_qq::UserOpenId::new(openid)
         .map_err(|_| ActionError::NotFound(NotFoundKind::UnknownTarget))?;
-    let info = bridge.qq.user_info(&user).await?;
-    let nickname = info.display_name().unwrap_or_default().to_owned();
-    let avatar = info.avatar.clone().unwrap_or_default();
-    bridge
-        .store
-        .save_profile(
-            ProfileUpdate {
-                entity_id: request.user_id,
-                display_name: (!nickname.is_empty()).then(|| nickname.clone()),
-                avatar_url: (!avatar.is_empty()).then(|| avatar.clone()),
-                ..ProfileUpdate::default()
-            },
-            bridge.cache.profile_ttl_secs,
-            now,
-        )
-        .await?;
-    Ok(json!({
-        "user_id": request.user_id,
-        "nickname": nickname,
-        "sex": "unknown",
-        "age": 0,
-        "avatar": avatar,
-        "qq": info,
-    }))
+    let cached = if request.no_cache {
+        None
+    } else {
+        bridge.store.private_nickname(&user, now).await?
+    };
+    let (user_id, nickname) = match cached {
+        Some(profile) => profile,
+        None => {
+            let query = bridge
+                .store
+                .start_profile_query(qbridge_qq::Peer::User(user.clone()))
+                .await?;
+            let info = bridge.qq.user_info(&user).await?;
+            let update = PrivateProfileUpdate {
+                nickname: info.display_name().map(str::to_owned),
+                avatar_url: info.avatar,
+                union_openid: info.union_openid,
+                allow_proactive_msg: info.allow_proactive_msg,
+                ..PrivateProfileUpdate::default()
+            };
+            bridge
+                .store
+                .finish_private_query(query, update, bridge.cache.profile_ttl_secs)
+                .await?
+        }
+    };
+    Ok(json!({"user_id": user_id, "nickname": nickname, "sex": "unknown", "age": 0}))
 }
 
 pub fn status(bridge: &Bridge) -> Result<Value, ActionError> {

@@ -10,6 +10,7 @@ mod local_image;
 mod markdown;
 mod markdown_image;
 mod materials;
+mod message_cache;
 pub(crate) mod notices;
 pub mod plan;
 pub mod query;
@@ -24,7 +25,7 @@ use crate::{
     store::{SENT_CACHE_TTL, Store},
 };
 use qbridge_ob11::{Action, Call, Event, action::QuickOperation, quick_operation};
-use qbridge_qq::{Client, Envelope};
+use qbridge_qq::{Client, Envelope, UserOpenId};
 use serde_json::{Map, Value, json};
 use std::{
     collections::HashMap,
@@ -151,40 +152,40 @@ pub(crate) struct StreamProgress {
 
 #[derive(Default)]
 pub(crate) struct StreamManager {
-    sessions: Mutex<HashMap<i64, StreamProgress>>,
-    locks: Mutex<HashMap<i64, Arc<Mutex<()>>>>,
+    sessions: Mutex<HashMap<UserOpenId, StreamProgress>>,
+    locks: Mutex<HashMap<UserOpenId, Arc<Mutex<()>>>>,
 }
 
 impl StreamManager {
-    pub(crate) async fn lock_user(&self, user_id: i64) -> Arc<Mutex<()>> {
+    pub(crate) async fn lock_user(&self, user: &UserOpenId) -> Arc<Mutex<()>> {
         let mut locks = self.locks.lock().await;
         locks
-            .entry(user_id)
+            .entry(user.clone())
             .or_insert_with(|| Arc::new(Mutex::new(())))
             .clone()
     }
 
     pub(crate) async fn get_valid(
         &self,
-        user_id: i64,
+        user: &UserOpenId,
         now: i64,
         ttl_secs: i64,
     ) -> Option<StreamProgress> {
         let mut sessions = self.sessions.lock().await;
-        let progress = sessions.get(&user_id)?;
+        let progress = sessions.get(user)?;
         if now.saturating_sub(progress.updated_at) >= ttl_secs {
-            sessions.remove(&user_id);
+            sessions.remove(user);
             return None;
         }
         Some(progress.clone())
     }
 
-    pub(crate) async fn set(&self, user_id: i64, progress: StreamProgress) {
-        self.sessions.lock().await.insert(user_id, progress);
+    pub(crate) async fn set(&self, user: &UserOpenId, progress: StreamProgress) {
+        self.sessions.lock().await.insert(user.clone(), progress);
     }
 
-    pub(crate) async fn remove(&self, user_id: i64) {
-        self.sessions.lock().await.remove(&user_id);
+    pub(crate) async fn remove(&self, user: &UserOpenId) {
+        self.sessions.lock().await.remove(user);
     }
 
     pub(crate) async fn clean_expired(&self, now: i64, ttl_secs: i64) -> usize {

@@ -216,43 +216,47 @@ async fn writing_to_a_closing_websocket_reports_the_protocol_error() {
 }
 
 #[tokio::test]
-async fn corrupt_cached_message_aborts_mapping_migration() {
-    use qbridge::store::{Conversation, IdentityKind};
+async fn changing_mapping_leaves_corrupt_cached_message_untouched() {
+    use qbridge::store::IdentityKind;
     let path = std::env::temp_dir().join(format!(
         "qbridge-migration-diag-{}.sqlite",
         std::process::id()
     ));
     let store = Store::open(&path, "app").unwrap();
-    let target = store.identity(IdentityKind::Group, "GROUP").await.unwrap();
+    store.identity(IdentityKind::Group, "GROUP").await.unwrap();
     let id = store
         .save_outbound(
-            Conversation::Group(target),
+            &common::group_peer("GROUP"),
             "official",
             1,
             10,
-            &json!({}),
+            &json!([]),
             None,
         )
         .await
         .unwrap();
     drop(store);
     let db = rusqlite::Connection::open(&path).unwrap();
-    db.execute("UPDATE message SET content='broken' WHERE id=?1", [id])
-        .unwrap();
+    db.execute(
+        "UPDATE message SET outbound_onebot_content='broken' WHERE id=?1",
+        [id],
+    )
+    .unwrap();
     drop(db);
     let store = Store::open(&path, "app").unwrap();
-    let moved = store
+    store
         .register_custom_mapping(IdentityKind::Group, "GROUP", 999, None, 1)
-        .await;
+        .await
+        .unwrap();
     let current = store.identity(IdentityKind::Group, "GROUP").await.unwrap();
+    let error = store.message(id, 1).await.unwrap_err().to_string();
     drop(store);
     std::fs::remove_file(path).unwrap();
-    let error = moved.unwrap_err().to_string();
     assert!(
         error.contains("expected value at line 1 column 1"),
         "{error}"
     );
-    assert_eq!(current, target);
+    assert_eq!(current, 999);
 }
 
 #[test]

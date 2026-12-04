@@ -1,0 +1,282 @@
+//! 消息持久化使用 OpenID，回读时统一生成 OneBot 事件。
+
+use super::{Bridge, events};
+use crate::{
+    error::{ActionError, NotFoundKind},
+    store::{CachedContent, CachedMessage, Error as StoreError, IdentityKind, MessageNumber},
+};
+use qbridge_ob11::{
+    Event, EventKind, Message, Target,
+    event::{GroupSubType, MessageEvent, MessageScene, PrivateSubType, Sender},
+};
+use qbridge_qq::{Dispatch, Peer};
+use serde_json::{Value, json};
+use std::collections::{HashMap, HashSet};
+
+pub(super) type SendOpenIds = HashMap<(IdentityKind, i64), String>;
+
+pub(super) fn send_openid(
+    openids: &SendOpenIds,
+    kind: IdentityKind,
+    id: i64,
+) -> Result<&str, ActionError> {
+    openids
+        .get(&(kind, id))
+        .map(String::as_str)
+        .ok_or(ActionError::NotFound(NotFoundKind::UnknownTarget))
+}
+
+pub(super) async fn prepare_outbound(
+    bridge: &Bridge,
+    target: Target,
+    peer: &Peer,
+    message: &Message,
+) -> Result<(Value, SendOpenIds), ActionError> {
+    let mut segments = message.to_value();
+    let mut keys = HashSet::new();
+    visit_number_fields(&mut segments, &mut |field, value| {
+        if let Some(id) = field.input_number(value)? {
+            keys.insert((field.kind(), id));
+        }
+        Ok::<(), ActionError>(())
+    })?;
+    let target = match target {
+        Target::Private(id) => (IdentityKind::User, id),
+        Target::Group(id) => (IdentityKind::Group, id),
+    };
+    keys.remove(&target);
+    let mut openids = if keys.is_empty() {
+        SendOpenIds::new()
+    } else {
+        bridge.store.message_openids(keys).await?
+    };
+    openids.insert(target, peer.openid().to_owned());
+    visit_number_fields(&mut segments, &mut |field, value| {
+        if let Some(id) = field.input_number(value)? {
+            let openid = send_openid(&openids, field.kind(), id)?;
+            *value = json!({"openid": openid, "as_string": value.is_string()});
+        }
+        Ok::<(), ActionError>(())
+    })?;
+    Ok((segments, openids))
+}
+
+#[derive(Clone, Copy)]
+enum NumberField {
+    User,
+    Group,
+    KeyboardUser,
+}
+
+impl NumberField {
+    fn kind(self) -> IdentityKind {
+        match self {
+            Self::User | Self::KeyboardUser => IdentityKind::User,
+            Self::Group => IdentityKind::Group,
+        }
+    }
+
+    fn input_number(self, value: &Value) -> Result<Option<i64>, ActionError> {
+        if matches!(self, Self::KeyboardUser) {
+            return keyboard_user_number(value);
+        }
+        value
+            .as_i64()
+            .or_else(|| value.as_str()?.parse().ok())
+            .map(Some)
+            .ok_or_else(|| ActionError::BadParam("message identity must be an integer".into()))
+    }
+}
+
+pub(super) fn keyboard_user_number(value: &Value) -> Result<Option<i64>, ActionError> {
+    let id = match value {
+        Value::Number(number) => number.as_i64(),
+        Value::String(text) if text.is_empty() => {
+            return Err(ActionError::BadParam(
+                "keyboard permission specify_user_ids cannot contain empty strings".into(),
+            ));
+        }
+        Value::String(text) if text.bytes().all(|byte| byte.is_ascii_digit()) => text.parse().ok(),
+        Value::String(_) => return Ok(None),
+        _ => {
+            return Err(ActionError::BadParam(
+                "keyboard permission specify_user_ids must contain integers or OpenIDs".into(),
+            ));
+        }
+    };
+    id.filter(|id| *id > 0).map(Some).ok_or_else(|| {
+        ActionError::BadParam(
+            "keyboard permission specify_user_ids must contain positive integers or OpenIDs".into(),
+        )
+    })
+}
+
+fn visit_number_fields<E>(
+    message: &mut Value,
+    visit: &mut impl FnMut(NumberField, &mut Value) -> Result<(), E>,
+) -> Result<(), E> {
+    let Some(segments) = message.as_array_mut() else {
+        return Ok(());
+    };
+    for segment in segments {
+        let (field, path) = match segment.get("type").and_then(Value::as_str) {
+            Some("at") => (NumberField::User, "/data/qq"),
+            Some("avatar") => (NumberField::User, "/data/user_id"),
+            Some("group_info") => (NumberField::Group, "/data/group_id"),
+            Some("wakeup") => (NumberField::User, "/data/userid"),
+            Some("node") => {
+                if let Some(content) = segment.pointer_mut("/data/content") {
+                    visit_number_fields(content, visit)?;
+                }
+                continue;
+            }
+            Some("keyboard") => {
+                let Some(rows) = segment
+                    .pointer_mut("/data/content/rows")
+                    .and_then(Value::as_array_mut)
+                else {
+                    continue;
+                };
+                for row in rows {
+                    let Some(buttons) = row.get_mut("buttons").and_then(Value::as_array_mut) else {
+                        continue;
+                    };
+                    for button in buttons {
+                        if let Some(ids) = button
+                            .pointer_mut("/action/permission/specify_user_ids")
+                            .and_then(Value::as_array_mut)
+                        {
+                            for id in ids {
+                                visit(NumberField::KeyboardUser, id)?;
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+            _ => continue,
+        };
+        if let Some(value) = segment.pointer_mut(path)
+            && (path != "/data/qq" || value.as_str() != Some("all"))
+        {
+            visit(field, value)?;
+        }
+    }
+    Ok(())
+}
+
+pub(super) async fn read(bridge: &Bridge, id: i32, now: i64) -> Result<Event, ActionError> {
+    let cached = bridge
+        .store
+        .message(id, now)
+        .await?
+        .ok_or(ActionError::NotFound(NotFoundKind::MessageNotCached))?;
+    let nickname = if matches!(&cached.content, CachedContent::Outbound(_)) {
+        Some(bridge.state.nickname().await)
+    } else {
+        None
+    };
+    let self_id = bridge.self_id;
+    bridge
+        .store
+        .with_message_numbers(false, move |number| {
+            render_cached(cached, id, self_id, nickname, number)
+        })
+        .await
+        .map_err(Into::into)
+}
+
+fn render_cached(
+    cached: CachedMessage,
+    id: i32,
+    self_id: i64,
+    nickname: Option<String>,
+    number: &MessageNumber<'_>,
+) -> Result<Event, StoreError> {
+    let CachedMessage {
+        peer,
+        official_id,
+        created,
+        reference,
+        content,
+    } = cached;
+    let mut segments = match content {
+        CachedContent::Inbound {
+            data,
+            event_type,
+            event_id,
+            member,
+            bot_mention_id,
+        } => {
+            let dispatch = Dispatch::parse(&event_type, data);
+            let rendered = events::render_inbound(
+                self_id,
+                id,
+                &dispatch,
+                event_id.as_deref(),
+                bot_mention_id.as_deref(),
+                number,
+            )?;
+            if rendered.peer != peer
+                || rendered.member != member
+                || rendered.official_id != official_id
+            {
+                return Err(StoreError::InvalidContent);
+            }
+            return Ok(rendered.event);
+        }
+        CachedContent::Outbound(segments) => segments,
+    };
+
+    if !segments.is_array() {
+        return Err(StoreError::InvalidContent);
+    }
+    visit_number_fields(&mut segments, &mut |field, value| {
+        if matches!(field, NumberField::KeyboardUser) && value.is_string() {
+            return Ok(());
+        }
+        let openid = value
+            .get("openid")
+            .and_then(Value::as_str)
+            .ok_or(StoreError::InvalidContent)?;
+        let as_string = value
+            .get("as_string")
+            .and_then(Value::as_bool)
+            .ok_or(StoreError::InvalidContent)?;
+        let id = number(field.kind(), openid)?;
+        *value = if as_string {
+            Value::String(id.to_string())
+        } else {
+            Value::from(id)
+        };
+        Ok::<(), StoreError>(())
+    })?;
+    let message = Message::from_value(segments, false).map_err(|_| StoreError::InvalidContent)?;
+    let scene = match peer {
+        Peer::User(_) => MessageScene::Private {
+            sub_type: PrivateSubType::Friend,
+        },
+        Peer::Group(group) => MessageScene::Group {
+            group_id: number(IdentityKind::Group, group.as_str())?,
+            sub_type: GroupSubType::Normal,
+            anonymous: None,
+        },
+    };
+    let sender = Sender {
+        user_id: self_id,
+        nickname,
+        card: None,
+        role: None,
+    };
+    let mut event = MessageEvent::new(scene, id, self_id, message, sender);
+    let mut qq = json!({"message_id": official_id, "local_cache": true});
+    if let Some(reference) = reference {
+        qq["ext_info"] = json!({"ref_idx": reference});
+    }
+    event.extra.insert("qq".into(), qq);
+    Ok(Event {
+        time: created,
+        self_id,
+        kind: EventKind::Message(event),
+    })
+}

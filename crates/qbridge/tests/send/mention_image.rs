@@ -6,11 +6,8 @@ async fn sends_cq_mentions_and_multiple_images_in_order_with_native_reply() {
     let service = service().await;
     let store = memory_store();
     let group = store.identity(IdentityKind::Group, "GROUP").await.unwrap();
-    let member = store
-        .identity(IdentityKind::Member, "MEMBER")
-        .await
-        .unwrap();
-    let reply = cached_inbound(&store, Conversation::Group(group), "IN", Some("REF"), now()).await;
+    let member = store.identity(IdentityKind::User, "MEMBER").await.unwrap();
+    let reply = cached_inbound(&store, group, "IN", Some("REF"), now()).await;
     let bridge = service.bridge(store);
     let image = format!("{}/image", service.base);
     service.fake.respond_to("/v2/media-images/prepare", 200, json!({"upload_id":"U", "presigned_url":format!("{}/media", service.base), "expires_in":3600}));

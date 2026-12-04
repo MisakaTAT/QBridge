@@ -8,8 +8,11 @@ use axum::{
     response::Response,
     routing::any,
 };
-use qbridge::{bridge::Bridge, store::Store};
-use qbridge_qq::Client;
+use qbridge::{
+    bridge::Bridge,
+    store::{self, IdentityKind, InboundBody, Store},
+};
+use qbridge_qq::{Client, GroupOpenId, MemberOpenId, Peer, UserOpenId};
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, VecDeque},
@@ -196,6 +199,70 @@ impl Service {
 
 pub fn memory_store() -> Store {
     Store::open(std::path::Path::new(":memory:"), "app").unwrap()
+}
+
+pub fn group_peer(openid: &str) -> Peer {
+    Peer::Group(GroupOpenId::new(openid).unwrap())
+}
+
+pub fn private_peer(openid: &str) -> Peer {
+    Peer::User(UserOpenId::new(openid).unwrap())
+}
+
+pub async fn cache_inbound(
+    store: &Store,
+    peer: &Peer,
+    official_id: &str,
+    created: i64,
+    expires: i64,
+    fixture: &Value,
+    reference: Option<&str>,
+) -> Result<Option<i32>, store::Error> {
+    let segments = &fixture["message"];
+    let parts = segments.as_array().map_or(&[][..], Vec::as_slice);
+    let text = parts
+        .iter()
+        .filter(|part| part["type"] == "text")
+        .filter_map(|part| part["data"]["text"].as_str())
+        .collect::<String>();
+    let attachments = parts
+        .iter()
+        .filter(|part| part["type"] == "image")
+        .filter_map(|part| {
+            let data = &part["data"];
+            let url = data["url"].as_str().or_else(|| data["file"].as_str())?;
+            Some(json!({"url":url,"content_type":"image/png"}))
+        })
+        .collect::<Vec<_>>();
+    let mut data =
+        json!({"id":official_id,"timestamp":created,"content":text,"attachments":attachments});
+    let (event_type, member) = match peer {
+        Peer::User(user) => {
+            data["author"] = json!({"user_openid":user.as_str()});
+            ("C2C_MESSAGE_CREATE", None)
+        }
+        Peer::Group(group) => {
+            let member = MemberOpenId::new("FIXTURE_SENDER").unwrap();
+            store.identity(IdentityKind::User, member.as_str()).await?;
+            data["group_openid"] = json!(group.as_str());
+            data["author"] = json!({"member_openid":member.as_str()});
+            ("GROUP_MESSAGE_CREATE", Some(member))
+        }
+    };
+    if let Some(nickname) = fixture["sender"]["nickname"].as_str() {
+        data["author"]["username"] = json!(nickname);
+    }
+    let body = InboundBody {
+        data: &data,
+        event_type,
+        event_id: None,
+        member: member.as_ref(),
+        bot_mention_id: None,
+        segments,
+    };
+    store
+        .save_inbound(peer, official_id, created, expires, body, reference)
+        .await
 }
 
 pub fn now() -> i64 {

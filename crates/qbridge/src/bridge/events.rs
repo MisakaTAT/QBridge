@@ -9,7 +9,10 @@ use super::notices::{
 };
 use crate::{
     bridge::Bridge,
-    store::{Conversation, IdentityKind, ProfileUpdate},
+    store::{
+        Error as StoreError, IdentityKind, InboundBody, MessageNumber, passive_window,
+        profile::{GroupProfileUpdate, PrivateProfileUpdate},
+    },
 };
 use chrono::DateTime;
 use qbridge_ob11::{
@@ -17,7 +20,7 @@ use qbridge_ob11::{
     event::{GroupSubType, MessageEvent, MessageScene, PrivateSubType, Role, Sender},
 };
 use qbridge_qq::{
-    Dispatch, Envelope,
+    Dispatch, Envelope, GroupOpenId, MemberOpenId, Peer, UserOpenId,
     dispatch::{Attachment, Author, C2cMessage, GroupMessage},
 };
 use serde_json::{Map, Value};
@@ -40,9 +43,19 @@ pub(crate) async fn prepare(
     envelope: Envelope,
 ) -> ControlFlow<super::commands::CommandReply, Option<Event>> {
     let command = match &envelope.dispatch {
-        Dispatch::C2cMessage(message) => super::commands::prepare_c2c(bridge, message).await,
+        Dispatch::C2cMessage(message) => {
+            async {
+                observe_private_message(bridge, message).await?;
+                super::commands::prepare_c2c(bridge, message).await
+            }
+            .await
+        }
         Dispatch::GroupAtMessage(message) | Dispatch::GroupMessage(message) => {
-            super::commands::prepare_group(bridge, message).await
+            async {
+                observe_group_message(bridge, message).await?;
+                super::commands::prepare_group(bridge, message).await
+            }
+            .await
         }
         _ => Ok(None),
     };
@@ -57,20 +70,16 @@ pub(crate) async fn prepare(
 }
 
 async fn translate_event(bridge: &Bridge, envelope: Envelope) -> Option<Event> {
-    let event_id = envelope.id.clone();
-    let result = match envelope.dispatch {
-        Dispatch::C2cMessage(message) => translate_c2c(bridge, event_id.as_deref(), message).await,
-        Dispatch::GroupAtMessage(message) => {
-            translate_group(
-                bridge,
-                event_id.as_deref(),
-                "GROUP_AT_MESSAGE_CREATE",
-                message,
-            )
-            .await
-        }
-        Dispatch::GroupMessage(message) => {
-            translate_group(bridge, event_id.as_deref(), "GROUP_MESSAGE_CREATE", message).await
+    let Envelope {
+        id: event_id,
+        dispatch,
+        raw_message,
+    } = envelope;
+    let result = match dispatch {
+        message @ (Dispatch::C2cMessage(_)
+        | Dispatch::GroupAtMessage(_)
+        | Dispatch::GroupMessage(_)) => {
+            translate_message(bridge, event_id.as_deref(), message, raw_message.as_ref()).await
         }
         Dispatch::FriendAdd(event) => {
             translate_friend(
@@ -206,202 +215,217 @@ async fn translate_event(bridge: &Bridge, envelope: Envelope) -> Option<Event> {
     }
 }
 
-async fn translate_c2c(
+async fn translate_message(
     bridge: &Bridge,
     event_id: Option<&str>,
-    message: C2cMessage,
+    dispatch: Dispatch,
+    raw: Option<&Value>,
 ) -> Result<Option<Event>, String> {
-    let time = parse_time(Some(&message.timestamp))?;
-    let openid = message
-        .author
-        .user_openid()
-        .ok_or("C2C message author has no user_openid")?;
-    let user_id = bridge
-        .store
-        .identity(IdentityKind::User, openid)
-        .await
-        .map_err(|error| format!("cannot map the C2C sender: {error}"))?;
-    let conversation = Conversation::Private(user_id);
-    let content = build_message(&message.content, &message.attachments)?;
-    let reference = scene_reference(&message.message_scene);
-    let qq = message_extra(
-        "C2C_MESSAGE_CREATE",
-        event_id,
-        &message.id,
-        &message.author,
-        &message.message_scene,
-        serde_json::to_value(&message).unwrap_or(Value::Null),
-    );
-    let nickname = message.author.display_nickname().map(str::to_owned);
-    if let Err(error) = bridge
-        .store
-        .save_profile(
-            profile_update_from_author(user_id, &message.author, None),
-            bridge.cache.profile_ttl_secs,
-            time,
-        )
-        .await
-    {
-        tracing::warn!(reason = %error, "QQ sender profile was not cached");
-    }
-    save_message_event(
-        bridge,
-        conversation,
-        time,
-        user_id,
-        content,
-        Sender {
-            user_id,
-            nickname,
-            card: None,
-            role: None,
-        },
-        reference.as_deref(),
-        qq,
-        true,
-        MessageScene::Private {
-            sub_type: PrivateSubType::Friend,
-        },
-    )
-    .await
-}
-
-async fn translate_group(
-    bridge: &Bridge,
-    event_id: Option<&str>,
-    event_type: &'static str,
-    message: GroupMessage,
-) -> Result<Option<Event>, String> {
-    let time = parse_time(Some(&message.timestamp))?;
-    let group_openid = message.group_openid.as_str();
-    let member_openid = message
-        .author
-        .member_openid()
-        .ok_or("group message author has no member_openid")?;
-    let group_id = bridge
-        .store
-        .identity(IdentityKind::Group, group_openid)
-        .await
-        .map_err(|error| format!("cannot map the group: {error}"))?;
-    let user_id = bridge
-        .store
-        .identity(IdentityKind::Member, member_openid)
-        .await
-        .map_err(|error| format!("cannot map the group member: {error}"))?;
-    let conversation = Conversation::Group(group_id);
-    let is_at_event = event_type == "GROUP_AT_MESSAGE_CREATE";
-    let (content, to_me) =
-        build_group_message(bridge, &message.content, &message.attachments, is_at_event).await?;
-    let reference = scene_reference(&message.message_scene);
-    let qq = message_extra(
-        event_type,
-        event_id,
-        &message.id,
-        &message.author,
-        &message.message_scene,
-        serde_json::to_value(&message).unwrap_or(Value::Null),
-    );
-    let nickname = message.author.display_nickname().map(str::to_owned);
-    let card = message.author.group_card().map(str::to_owned);
-    cache_group_profiles(bridge, user_id, member_openid, &message, time).await;
-    save_message_event(
-        bridge,
-        conversation,
-        time,
-        user_id,
-        content,
-        Sender {
-            user_id,
-            nickname,
-            card,
-            role: role(&message.author),
-        },
-        reference.as_deref(),
-        qq,
-        to_me,
-        MessageScene::Group {
-            group_id,
-            sub_type: GroupSubType::Normal,
-            anonymous: None,
-        },
-    )
-    .await
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn save_message_event(
-    bridge: &Bridge,
-    conversation: Conversation,
-    time: i64,
-    user_id: i64,
-    message: Message,
-    sender: Sender,
-    reference: Option<&str>,
-    qq: Map<String, Value>,
-    to_me: bool,
-    scene: MessageScene,
-) -> Result<Option<Event>, String> {
-    let mut event = Event {
-        time,
-        self_id: bridge.self_id,
-        kind: EventKind::Message(MessageEvent::new(scene, 0, user_id, message, sender)),
+    let raw = raw.ok_or("QQ message omitted its raw event body")?;
+    let bot_mention_id = match &dispatch {
+        Dispatch::GroupAtMessage(_) | Dispatch::GroupMessage(_) => bridge.state.bot_id().await,
+        _ => None,
     };
-    if let EventKind::Message(message) = &mut event.kind {
-        message.extra.insert("to_me".into(), Value::Bool(to_me));
-        message.extra.insert("qq".into(), Value::Object(qq));
-    }
-    let cache_ttl = bridge
-        .cache
-        .inbound_ttl_secs
-        .max(conversation.passive_window());
-    let expires = time.saturating_add(cache_ttl);
-    let content = event.to_value(qbridge_ob11::MessageFormat::Array);
-    let id = match bridge
+    let render_bot = bot_mention_id.clone();
+    let render_event_id = event_id.map(str::to_owned);
+    let self_id = bridge.self_id;
+    let RenderedInbound {
+        peer,
+        member,
+        official_id,
+        event_type,
+        reference,
+        mut event,
+    } = bridge
+        .store
+        .with_message_numbers(true, move |number| {
+            render_inbound(
+                self_id,
+                0,
+                &dispatch,
+                render_event_id.as_deref(),
+                render_bot.as_deref(),
+                number,
+            )
+        })
+        .await
+        .map_err(|error| format!("cannot render the QQ message: {error}"))?;
+
+    let EventKind::Message(message) = &mut event.kind else {
+        unreachable!()
+    };
+    let expires = event
+        .time
+        .saturating_add(bridge.cache.inbound_ttl_secs.max(passive_window(&peer)));
+    let segments = message.message.to_value();
+    let id = bridge
         .store
         .save_inbound(
-            conversation,
-            &official_id(&content)?,
-            time,
+            &peer,
+            &official_id,
+            event.time,
             expires,
-            &content,
-            reference,
+            InboundBody {
+                data: raw,
+                event_type,
+                event_id,
+                member: member.as_ref(),
+                bot_mention_id: bot_mention_id.as_deref(),
+                segments: &segments,
+            },
+            reference.as_deref(),
         )
         .await
-    {
-        Ok(Some(id)) => id,
-        Ok(None) => {
-            tracing::debug!("duplicate QQ message was ignored");
-            return Ok(None);
-        }
-        Err(error) => return Err(format!("cannot cache the QQ message: {error}")),
+        .map_err(|error| format!("cannot cache the QQ message: {error}"))?;
+    let Some(id) = id else {
+        tracing::debug!("duplicate QQ message was ignored");
+        return Ok(None);
     };
-    if let EventKind::Message(message) = &mut event.kind {
-        message.message_id = id;
-    }
+    message.message_id = id;
     Ok(Some(event))
 }
 
-fn official_id(content: &Value) -> Result<String, &'static str> {
-    content
-        .get("qq")
-        .and_then(|qq| qq.get("message_id"))
-        .and_then(Value::as_str)
-        .filter(|id| !id.is_empty())
-        .map(str::to_owned)
-        .ok_or("QQ message event omitted its official message id")
+pub(super) struct RenderedInbound {
+    pub peer: Peer,
+    pub member: Option<MemberOpenId>,
+    pub official_id: String,
+    event_type: &'static str,
+    reference: Option<String>,
+    pub event: Event,
 }
 
-async fn build_group_message(
-    bridge: &Bridge,
-    content: &str,
-    attachments: &[Attachment],
+pub(super) fn render_inbound(
+    self_id: i64,
+    message_id: i32,
+    dispatch: &Dispatch,
+    event_id: Option<&str>,
+    bot_mention_id: Option<&str>,
+    number: &MessageNumber<'_>,
+) -> Result<RenderedInbound, StoreError> {
+    let (peer, member, event_type, author, scene, official_id, time, message, to_me, data) =
+        match dispatch {
+            Dispatch::C2cMessage(message) => {
+                let user = message
+                    .author
+                    .user_openid()
+                    .ok_or(StoreError::InvalidContent)
+                    .and_then(|openid| {
+                        UserOpenId::new(openid).map_err(|_| StoreError::InvalidContent)
+                    })?;
+                (
+                    Peer::User(user),
+                    None,
+                    "C2C_MESSAGE_CREATE",
+                    &message.author,
+                    &message.message_scene,
+                    &message.id,
+                    &message.timestamp,
+                    build_message(&message.content, &message.attachments)
+                        .map_err(|_| StoreError::InvalidContent)?,
+                    true,
+                    serde_json::to_value(message)?,
+                )
+            }
+            Dispatch::GroupAtMessage(message) | Dispatch::GroupMessage(message) => {
+                let group = GroupOpenId::new(message.group_openid.as_str())
+                    .map_err(|_| StoreError::InvalidContent)?;
+                let member = message
+                    .author
+                    .member_openid()
+                    .ok_or(StoreError::InvalidContent)
+                    .and_then(|openid| {
+                        MemberOpenId::new(openid).map_err(|_| StoreError::InvalidContent)
+                    })?;
+                let at_event = matches!(dispatch, Dispatch::GroupAtMessage(_));
+                let event_type = if at_event {
+                    "GROUP_AT_MESSAGE_CREATE"
+                } else {
+                    "GROUP_MESSAGE_CREATE"
+                };
+                let (parsed, to_me) =
+                    build_group_message(message, at_event, bot_mention_id, number)?;
+                let mut data = serde_json::to_value(message)?;
+                if let Some(mentions) = data.get_mut("mentions").and_then(Value::as_array_mut) {
+                    for mention in mentions.iter_mut().filter_map(Value::as_object_mut) {
+                        mention.remove("is_you");
+                    }
+                }
+                (
+                    Peer::Group(group),
+                    Some(member),
+                    event_type,
+                    &message.author,
+                    &message.message_scene,
+                    &message.id,
+                    &message.timestamp,
+                    parsed,
+                    to_me,
+                    data,
+                )
+            }
+            _ => return Err(StoreError::InvalidContent),
+        };
+    let time = message_time(official_id, time).map_err(|_| StoreError::InvalidContent)?;
+    let user_openid = member
+        .as_ref()
+        .map_or_else(|| peer.openid(), MemberOpenId::as_str);
+    let user_id = number(IdentityKind::User, user_openid)?;
+    let scene_type = match &peer {
+        Peer::User(_) => MessageScene::Private {
+            sub_type: PrivateSubType::Friend,
+        },
+        Peer::Group(group) => MessageScene::Group {
+            group_id: number(IdentityKind::Group, group.as_str())?,
+            sub_type: GroupSubType::Normal,
+            anonymous: None,
+        },
+    };
+    let sender = Sender {
+        user_id,
+        nickname: author.display_nickname().map(str::to_owned),
+        card: member
+            .as_ref()
+            .and_then(|_| author.group_card())
+            .map(str::to_owned),
+        role: member.as_ref().and_then(|_| role(author)),
+    };
+    let mut message = MessageEvent::new(scene_type, message_id, user_id, message, sender);
+    message.extra.insert("to_me".into(), Value::Bool(to_me));
+    message.extra.insert(
+        "qq".into(),
+        Value::Object(message_extra(
+            event_type,
+            event_id,
+            official_id,
+            author,
+            scene,
+            data,
+        )),
+    );
+    Ok(RenderedInbound {
+        peer,
+        member,
+        official_id: official_id.clone(),
+        event_type,
+        reference: scene_reference(scene),
+        event: Event {
+            time,
+            self_id,
+            kind: EventKind::Message(message),
+        },
+    })
+}
+
+fn build_group_message(
+    message: &GroupMessage,
     is_at_event: bool,
-) -> Result<(Message, bool), String> {
-    let bot_id = bridge.state.bot_id().await;
+    bot_id: Option<&str>,
+    number: &MessageNumber<'_>,
+) -> Result<(Message, bool), StoreError> {
     let mut segments = Vec::new();
     let mut to_me = is_at_event;
     let mut trim_leading_space = is_at_event;
-    let mut rest = content;
+    let mut rest = message.content.as_str();
 
     while !rest.is_empty() {
         let Some((index, tag)) = next_group_mention(rest) else {
@@ -418,15 +442,16 @@ async fn build_group_message(
                 rest = &rest[index + len..];
             }
             GroupMention::User { id, len } => {
-                if bot_id.as_deref() == Some(id) {
+                if bot_id == Some(id)
+                    || message
+                        .mentions
+                        .iter()
+                        .any(|mention| is_you(mention) && mention.mention_openid() == Some(id))
+                {
                     to_me = true;
                     trim_leading_space = true;
                 } else if qbridge_qq::MemberOpenId::new(id).is_ok() {
-                    let user_id = bridge
-                        .store
-                        .identity(IdentityKind::Member, id)
-                        .await
-                        .map_err(|error| format!("cannot map a mentioned group member: {error}"))?;
+                    let user_id = number(IdentityKind::User, id)?;
                     trim_leading_space = false;
                     segments.push(Segment::At(AtTarget::User(user_id)));
                 } else {
@@ -441,7 +466,8 @@ async fn build_group_message(
         }
     }
 
-    append_attachments(&mut segments, attachments)?;
+    append_attachments(&mut segments, &message.attachments)
+        .map_err(|_| StoreError::InvalidContent)?;
     Ok((Message(segments), to_me))
 }
 
@@ -661,41 +687,51 @@ fn normalize_unix_timestamp(value: i64) -> i64 {
     }
 }
 
-fn non_empty_str(value: Option<&str>) -> Option<String> {
-    value.filter(|value| !value.is_empty()).map(str::to_owned)
-}
-
-fn profile_update_from_author(
-    entity_id: i64,
-    author: &Author,
-    fallback_member_openid: Option<&str>,
-) -> ProfileUpdate {
-    ProfileUpdate {
-        entity_id,
-        display_name: author.display_nickname().map(str::to_owned),
-        card: author.group_card().map(str::to_owned),
-        avatar_url: non_empty_str(author.avatar.as_deref()),
-        qq_id: non_empty_str(author.id.as_deref()),
-        member_openid: non_empty_str(author.member_openid.as_deref().or(fallback_member_openid)),
-        union_openid: non_empty_str(author.union_openid.as_deref()),
-        member_role: non_empty_str(author.member_role.as_deref()),
+async fn observe_private_message(bridge: &Bridge, message: &C2cMessage) -> Result<(), String> {
+    let time = message_time(&message.id, &message.timestamp)?;
+    let author = &message.author;
+    let user = UserOpenId::new(
+        author
+            .user_openid()
+            .ok_or("C2C message author has no user_openid")?,
+    )
+    .map_err(|_| "invalid C2C sender OpenID")?;
+    let update = PrivateProfileUpdate {
+        nickname: author.display_nickname().map(str::to_owned),
+        avatar_url: author.avatar.clone(),
+        union_openid: author.union_openid.clone(),
         is_bot: author.bot,
-    }
+        allow_proactive_msg: None,
+    };
+    bridge
+        .store
+        .observe_private(user, update, bridge.cache.profile_ttl_secs, time)
+        .await
+        .map_err(|error| format!("cannot cache the C2C sender: {error}"))
 }
 
-async fn cache_group_profiles(
-    bridge: &Bridge,
-    author_id: i64,
-    author_openid: &str,
-    message: &GroupMessage,
-    time: i64,
-) {
-    let mut profiles = Vec::with_capacity(1 + message.mentions.len());
+async fn observe_group_message(bridge: &Bridge, message: &GroupMessage) -> Result<(), String> {
+    let time = message_time(&message.id, &message.timestamp)?;
+    let group =
+        GroupOpenId::new(message.group_openid.as_str()).map_err(|_| "invalid group OpenID")?;
+    let author = &message.author;
+    let member = MemberOpenId::new(
+        author
+            .member_openid()
+            .ok_or("group message author has no member_openid")?,
+    )
+    .map_err(|_| "invalid group sender OpenID")?;
+    let mut updates = Vec::new();
     if !message.mentions.is_empty() {
         let bot_id = bridge.state.bot_id().await;
-        let mut valid_mentions = Vec::new();
         for mention in &message.mentions {
-            if mention.extra.get("is_you").and_then(Value::as_bool) == Some(true)
+            let Some(openid) = mention.mention_openid() else {
+                continue;
+            };
+            if is_you(mention)
+                || bot_id.as_deref() == Some(openid)
+                || openid.eq_ignore_ascii_case("all")
+                || openid.eq_ignore_ascii_case("everyone")
                 || mention
                     .extra
                     .get("scope")
@@ -704,57 +740,44 @@ async fn cache_group_profiles(
             {
                 continue;
             }
-            let Some(openid) = mention.mention_openid() else {
-                continue;
-            };
-            if bot_id.as_deref() == Some(openid)
-                || openid.eq_ignore_ascii_case("all")
-                || openid.eq_ignore_ascii_case("everyone")
-                || qbridge_qq::MemberOpenId::new(openid).is_err()
+            let update = group_profile(mention, None);
+            if update.has_fields()
+                && let Ok(mentioned) = MemberOpenId::new(openid)
             {
-                continue;
-            }
-            valid_mentions.push((openid.to_owned(), mention));
-        }
-        if !valid_mentions.is_empty() {
-            let openids = valid_mentions
-                .iter()
-                .map(|(openid, _)| openid.clone())
-                .collect::<Vec<_>>();
-            match bridge
-                .store
-                .identity_batch(IdentityKind::Member, &openids)
-                .await
-            {
-                Ok(ids) => {
-                    for (openid, mention) in valid_mentions {
-                        if let Some(&entity_id) = ids.get(&openid) {
-                            profiles.push(profile_update_from_author(
-                                entity_id,
-                                mention,
-                                Some(&openid),
-                            ));
-                        }
-                    }
-                }
-                Err(error) => {
-                    tracing::warn!(reason = %error, "QQ mentioned member profiles could not be mapped")
-                }
+                updates.push((mentioned, update));
             }
         }
     }
-    profiles.push(profile_update_from_author(
-        author_id,
-        &message.author,
-        Some(author_openid),
-    ));
-    if let Err(error) = bridge
+    updates.push((member, group_profile(author, Some(time))));
+    bridge
         .store
-        .save_profiles(&profiles, bridge.cache.profile_ttl_secs, time)
+        .observe_group(group, updates, bridge.cache.profile_ttl_secs, time)
         .await
-    {
-        tracing::warn!(reason = %error, "QQ group member profiles were not cached");
+        .map_err(|error| format!("cannot cache the group profiles: {error}"))
+}
+
+fn is_you(mention: &Author) -> bool {
+    mention.extra.get("is_you").and_then(Value::as_bool) == Some(true)
+}
+
+fn group_profile(author: &Author, last_sent_time: Option<i64>) -> GroupProfileUpdate {
+    GroupProfileUpdate {
+        nickname: author.display_nickname().map(str::to_owned),
+        card: author.group_card().map(str::to_owned),
+        role: author.member_role.clone(),
+        last_sent_time,
+        avatar_url: author.avatar.clone(),
+        union_openid: author.union_openid.clone(),
+        is_bot: author.bot,
+        ..GroupProfileUpdate::default()
     }
+}
+
+fn message_time(id: &str, timestamp: &str) -> Result<i64, String> {
+    if id.is_empty() {
+        return Err("QQ message event omitted its official message id".into());
+    }
+    parse_time(Some(timestamp))
 }
 
 pub(super) fn parse_time(timestamp: Option<&str>) -> Result<i64, String> {
