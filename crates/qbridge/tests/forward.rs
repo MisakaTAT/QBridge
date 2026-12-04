@@ -80,11 +80,20 @@ async fn only_links_http_urls_and_preserves_surrounding_text() {
     let node = custom(
         "A",
         "1",
-        Message::text(concat!(
-            "*详情* https://mikuac.com。下一条：http://example.com/wiki/A_(B)?x=1&y=2#part，结束。\n",
-            "邮箱 user@example.com，域名 www.example.com，其他协议 ftp://example.com\n",
-            "书签（HTTPS://mikuac.com#目录）"
-        )),
+        Message(vec![
+            Segment::Text("*详情* https://mikuac".into()),
+            Segment::Text(
+                ".com/好abc，http://example.com/wiki/A_\\(B)?x=$1&y=%28#part，结束。$\r".into(),
+            ),
+            Segment::Text(
+                concat!(
+                    "\n邮箱 user@example.com，域名 www.example.com，其他协议 ftp://example.com\n",
+                    "书签（HTTPS://mikuac.com#目录），",
+                    "重音 https://example.com/café42，编码 https://example.com/%E5%A5%BD"
+                )
+                .into(),
+            ),
+        ]),
     );
     let service = service().await;
     let bridge = service.bridge(memory_store());
@@ -92,10 +101,13 @@ async fn only_links_http_urls_and_preserves_surrounding_text() {
     assert_eq!(
         output,
         concat!(
-            "&#42;详情&#42;&nbsp;[https://mikuac.com](https://mikuac.com)。下一条：",
-            "[http://example.com/wiki/A&#95;(B)?x=1&amp;y=2#part](http://example.com/wiki/A_%28B%29?x=1&y=2#part)，结束。  \n",
+            "&#42;详情&#42;&nbsp;[https://mikuac&#46;com/](https://mikuac.com/)好abc，",
+            "[http://example&#46;com/wiki/A&#95;&#92;&#40;B&#41;?x&#61;&#36;1&amp;y&#61;%28&#35;part]",
+            "(http://example.com/wiki/A_%5C%28B%29?x=$1&y=%28#part)，结束。&#36;  \n",
             "邮箱 user@example&#46;com，域名 www&#46;example&#46;com，其他协议 ftp://example&#46;com  \n",
-            "书签（[HTTPS://mikuac.com#目录](HTTPS://mikuac.com#目录)）"
+            "书签（[HTTPS://mikuac&#46;com](HTTPS://mikuac.com)&#35;目录），",
+            "重音 [https://example&#46;com/caf](https://example.com/caf)é42，",
+            "编码 [https://example&#46;com/%E5%A5%BD](https://example.com/%E5%A5%BD)"
         )
     );
 }

@@ -1,7 +1,7 @@
 //! 合并转发：把 OB11 node 消息渲染为一条 QQ 自定义 Markdown。
 
 use crate::{
-    bridge::{Bridge, markdown::push_forward_text, markdown_image},
+    bridge::{Bridge, markdown::push_text, markdown_image},
     error::{ActionError, NotFoundKind, UnsupportedKind},
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -138,14 +138,21 @@ impl Renderer<'_> {
     ) -> Result<(), ActionError> {
         let before = self.output.len();
         let mut block = String::new();
-        for segment in &message.0 {
+        let mut pending_text = String::new();
+        for (index, segment) in message.0.iter().enumerate() {
             match segment {
                 Segment::Node(node) => {
                     self.push_block(&block);
                     block.clear();
                     Box::pin(self.render_node(node, from_cache)).await?;
                 }
-                Segment::Text(text) => push_forward_text(&mut block, text),
+                Segment::Text(text) => {
+                    pending_text.push_str(text);
+                    if !matches!(message.0.get(index + 1), Some(Segment::Text(_))) {
+                        push_text(&mut block, &pending_text);
+                        pending_text.clear();
+                    }
+                }
                 Segment::Image(media) => {
                     if !block.is_empty() && !block.ends_with('\n') {
                         block.push('\n');

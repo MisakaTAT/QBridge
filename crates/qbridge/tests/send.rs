@@ -144,7 +144,7 @@ async fn sends_a_single_remote_image_between_text_segments() {
         json!({
             "group_id": group,
             "message": [
-                {"type": "text", "data": {"text": "caption"}},
+                {"type": "text", "data": {"text": "https://example.com/"}},
                 {"type": "image", "data": {"file": image_url}},
                 {"type": "text", "data": {"text": "after"}}
             ]
@@ -165,7 +165,7 @@ async fn sends_a_single_remote_image_between_text_segments() {
     assert_eq!(requests[3].path, "/v2/groups/GROUP/messages");
     assert_eq!(
         requests[3].body,
-        json!({"msg_type": 2, "markdown": {"content": "caption![图片 #64px #64px](qqbot-media://image/v1/T)after"}, "msg_id": "IN", "msg_seq": 1})
+        json!({"msg_type": 2, "markdown": {"content": "[https://example&#46;com/](https://example.com/)![图片 #64px #64px](qqbot-media://image/v1/T)after"}, "msg_id": "IN", "msg_seq": 1})
     );
     let id = sent["message_id"].as_i64().unwrap() as i32;
     let cached = store.message(id, now()).await.unwrap().unwrap();
@@ -194,7 +194,9 @@ async fn sends_group_member_mentions_in_markdown() {
             "message": [
                 {"type": "text", "data": {"text": "hello "}},
                 {"type": "at", "data": {"qq": member}},
-                {"type": "text", "data": {"text": " *literal* <qqbot-at-everyone /> "}},
+                {"type": "text", "data": {"text": "https"}},
+                {"type": "text", "data": {"text": "://example.com/好\r"}},
+                {"type": "text", "data": {"text": "\n *literal* <qqbot-at-everyone /> $ "}},
                 {"type": "at", "data": {"qq": "all"}}
             ]
         }),
@@ -206,7 +208,10 @@ async fn sends_group_member_mentions_in_markdown() {
         request.body,
         json!({
             "msg_type": 2,
-            "markdown": {"content": r#"hello <qqbot-at-user id="MEMBER" />&nbsp;&#42;literal&#42;&nbsp;&lt;qqbot&#45;at&#45;everyone /&gt;&nbsp;<qqbot-at-everyone />"#},
+            "markdown": {"content": concat!(
+                r#"hello <qqbot-at-user id="MEMBER" />[https://example&#46;com/](https://example.com/)好"#,
+                "  \n&nbsp;&#42;literal&#42;&nbsp;&lt;qqbot&#45;at&#45;everyone /&gt;&nbsp;&#36;&nbsp;<qqbot-at-everyone />"
+            )},
             "msg_id": "IN",
             "msg_seq": 1
         })
@@ -755,6 +760,49 @@ async fn expands_avatar_and_group_info_content_codes() {
     assert!(content.contains("/USER/640"));
     assert!(content.contains("Group 3"));
     assert_eq!(requests[0].path, "/v2/groups/GROUP/info");
+}
+
+#[tokio::test]
+async fn links_expanded_values_separately_from_adjacent_markdown_text() {
+    let service = service().await;
+    let store = memory_store();
+    let group = store.identity(IdentityKind::Group, "GROUP").await.unwrap();
+    let member = store
+        .identity(IdentityKind::Member, "MEMBER")
+        .await
+        .unwrap();
+    let user = store.identity(IdentityKind::User, "USER").await.unwrap();
+    let bridge = service.bridge(store);
+    service.fake.respond_to(
+        "/v2/groups/GROUP/info",
+        200,
+        json!({"group_name": "https://example.com/$"}),
+    );
+    service.fake.respond(200, json!({"id": "OUT"}));
+
+    run(
+        &bridge,
+        "send_group_msg",
+        json!({"group_id": group, "active": true, "message": [
+            {"type": "at", "data": {"qq": member}},
+            {"type": "text", "data": {"text": "prefix"}},
+            {"type": "avatar", "data": {"user_id": user}},
+            {"type": "text", "data": {"text": "$prefix"}},
+            {"type": "group_info", "data": {"group_id": group}},
+            {"type": "text", "data": {"text": "$"}}
+        ]}),
+    )
+    .await
+    .unwrap();
+    let requests = service.fake.requests();
+    assert_eq!(
+        requests.last().unwrap().body["markdown"]["content"],
+        concat!(
+            r#"<qqbot-at-user id="MEMBER" />prefix"#,
+            "[https://q&#46;qlogo&#46;cn/qqapp/1234/USER/640](https://q.qlogo.cn/qqapp/1234/USER/640)",
+            "&#36;prefix[https://example&#46;com/&#36;](https://example.com/$)&#36;"
+        )
+    );
 }
 
 #[tokio::test]

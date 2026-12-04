@@ -492,13 +492,21 @@ async fn resolve_text(
 ) -> Result<String, ActionError> {
     let mut uploaded_images = markdown_image::RemoteImages::default();
     let mut text = String::new();
+    let mut pending_text = String::new();
     let append_literal = |text: &mut String, value: &str| match format {
         TextFormat::Plain => text.push_str(value),
         TextFormat::Markdown => markdown::push_text(text, value),
     };
-    for part in parts {
+    for (index, part) in parts.iter().enumerate() {
         match part {
-            TextPart::Text(value) => append_literal(&mut text, value),
+            TextPart::Text(value) if matches!(format, TextFormat::Markdown) => {
+                pending_text.push_str(value);
+                if !matches!(parts.get(index + 1), Some(TextPart::Text(_))) {
+                    markdown::push_text(&mut text, &pending_text);
+                    pending_text.clear();
+                }
+            }
+            TextPart::Text(value) => text.push_str(value),
             TextPart::AtAll => text.push_str("<qqbot-at-everyone />"),
             TextPart::Image { source, file_name } => {
                 text.push_str(

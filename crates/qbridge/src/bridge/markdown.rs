@@ -6,13 +6,53 @@ use std::{borrow::Cow, fmt::Write};
 mod content;
 pub(super) use content::resolve_images;
 
-const TEXT_SPECIALS: &str = "\\`*_{}[]()#+-.!|~=";
+const TEXT_SPECIALS: &str = "\\`*_{}[]()#+-.!|~=$";
 
 pub(super) fn push_text(output: &mut String, text: &str) {
-    push_escaped(output, text, TEXT_SPECIALS);
+    if !text.contains("://") {
+        push_escaped(output, text);
+        return;
+    }
+
+    let mut finder = LinkFinder::new();
+    finder.kinds(&[LinkKind::Url]);
+    let is_boundary = |character: char| !character.is_ascii_graphic();
+    let mut offset = 0;
+    let mut rendered_end = 0;
+    for part in text.split_inclusive(is_boundary) {
+        let part_start = offset;
+        offset += part.len();
+        let ascii = part.trim_end_matches(is_boundary);
+        if !ascii.contains("://") {
+            continue;
+        }
+        // 扫描时将 # 当成查询串起点，以识别紧跟域名的片段。输出使用原文字节范围。
+        let scan = if ascii.contains('#') {
+            Cow::Owned(ascii.replace('#', "?"))
+        } else {
+            Cow::Borrowed(ascii)
+        };
+        for link in finder.links(&scan) {
+            let start = part_start + link.start();
+            let end = part_start + link.end();
+            let url = &text[start..end];
+            let (scheme, _) = url.split_once(':').unwrap_or_default();
+            if !scheme.eq_ignore_ascii_case("https") && !scheme.eq_ignore_ascii_case("http") {
+                continue;
+            }
+            push_escaped(output, &text[rendered_end..start]);
+            output.push('[');
+            push_escaped(output, url);
+            output.push_str("](");
+            output.push_str(&link_destination(url));
+            output.push(')');
+            rendered_end = end;
+        }
+    }
+    push_escaped(output, &text[rendered_end..]);
 }
 
-fn push_escaped(output: &mut String, text: &str, specials: &str) {
+fn push_escaped(output: &mut String, text: &str) {
     let mut line_start = output.is_empty() || output.ends_with('\n');
     let mut characters = text.chars().peekable();
     while let Some(character) = characters.next() {
@@ -37,7 +77,7 @@ fn push_escaped(output: &mut String, text: &str, specials: &str) {
             character if character.is_control() => continue,
             character
                 if character.is_ascii_punctuation()
-                    && ("&<>".contains(character) || specials.contains(character)) =>
+                    && ("&<>".contains(character) || TEXT_SPECIALS.contains(character)) =>
             {
                 if output.ends_with(' ') {
                     output.pop();
@@ -65,46 +105,6 @@ fn ends_with_entity(output: &str) -> bool {
         ) || ["&amp;", "&lt;", "&gt;", "&nbsp;"]
             .iter()
             .any(|entity| output.ends_with(entity)))
-}
-
-pub(super) fn push_forward_text(output: &mut String, text: &str) {
-    if !text.contains("://") {
-        push_text(output, text);
-        return;
-    }
-
-    let mut finder = LinkFinder::new();
-    finder.kinds(&[LinkKind::Url]);
-    // 中文句读是正文边界；其余 Unicode 字符仍可出现在域名和路径中。
-    const PUNCTUATION: &[char] = &[
-        '。', '，', '、', '；', '：', '！', '？', '（', '）', '【', '】', '「', '」', '《', '》',
-        '“', '”', '‘', '’',
-    ];
-    for part in text.split_inclusive(PUNCTUATION) {
-        let sentence = part.trim_end_matches(PUNCTUATION);
-        // linkify 能识别紧跟域名的查询串，但会漏掉同一位置的片段。只替换扫描文本，保留原始字节偏移和网址。
-        let scan = if sentence.contains('#') {
-            Cow::Owned(sentence.replace('#', "?"))
-        } else {
-            Cow::Borrowed(sentence)
-        };
-        let mut end = 0;
-        for link in finder.links(&scan) {
-            let url = &sentence[link.start()..link.end()];
-            let (scheme, _) = url.split_once(':').unwrap_or_default();
-            if !scheme.eq_ignore_ascii_case("https") && !scheme.eq_ignore_ascii_case("http") {
-                continue;
-            }
-            push_text(output, &part[end..link.start()]);
-            output.push('[');
-            push_escaped(output, url, "\\`*_[]~");
-            output.push_str("](");
-            output.push_str(&link_destination(url));
-            output.push(')');
-            end = link.end();
-        }
-        push_text(output, &part[end..]);
-    }
 }
 
 pub(super) fn link_destination(url: &str) -> String {

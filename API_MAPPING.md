@@ -114,7 +114,8 @@ OneBot v11 的 38 个标准动作名中，QBridge 没有实现的会返回 `UNSU
 
 - 群聊和私聊的图文混排和多图消息按 OB11 段顺序渲染为 Markdown，支持 `reply`。群聊图片与 `at`（指定成员或全体）混排也走 Markdown。公网 HTTP(S) 图片由 QBridge 下载到临时文件，用 `imagesize` 读取实际宽高。Markdown 图片上传为 `qqbot-media://` 素材，每张上限 10 MB。`image` 段的 Base64 输入上限为 5 MiB。
 - `record`、`video`、`file` 每条消息只能发送其中一个，可附普通文本。与 `at`、图片或其他媒体段混排返回 `UNSUPPORTED_MESSAGE_COMBINATION`。
-- `[qq].group_member_mentions` 默认开启。关闭后，发送含指定成员 `at` 段的群消息会返回 `UNSUPPORTED_SEGMENT`，包括带 `at_sender=true` 的群快速回复。`qq=all` 仍可使用。开启时，自动生成的 Markdown 会转义 OB11 `text` 段中的标记，保留普通文本的显示语义。
+- `[qq].group_member_mentions` 默认开启。关闭后，发送含指定成员 `at` 段的群消息会返回 `UNSUPPORTED_SEGMENT`，包括带 `at_sender=true` 的群快速回复。`qq=all` 仍可使用。开启后会自动转 Markdown 发送。
+- 自动转换的 Markdown 会拼接相邻 `text` 段，在连续可见 ASCII 中识别带协议的 HTTP(S) 网址并转换为链接形式。与 Markdown 语法有关的特殊字符会被转义以保持普通文本语义。
 - 显式 `markdown` 正文中的 HTTP(S) 图片也会转为带实际宽高的 QQ 素材，普通超链接、代码和已有 `qqbot-media://` 引用按原文发送。图文卡片的封面 `pic_url` 使用 HTTPS 地址，Markdown/Ark 模板的参数由模板定义。
 - 显式 `markdown` 段的文字和图片应写进该段正文。与独立的 `text` 或媒体段混排会返回 `UNSUPPORTED_MESSAGE_COMBINATION`。
 - 键盘必须与 Markdown 同时出现。
@@ -140,7 +141,7 @@ OneBot v11 的 38 个标准动作名中，QBridge 没有实现的会返回 `UNSU
 `send_private_forward_msg`、`send_group_forward_msg`、`send_forward_msg` 以及普通发送中的纯 node 消息，都会渲染为一条 QQ 自定义 Markdown。
 
 - 节点正文按原顺序展开，相邻节点用独占一行的 `-----` 分隔。缓存引用节点取原消息正文，嵌套节点使用相同格式。
-- 节点文本中的 `http://` 和 `https://` 网址自动渲染为 Markdown 链接，链接文字显示原网址。
+- 节点文本使用与图文混排和群成员提及相同的 Markdown 转义和网址识别规则。
 - 自定义节点接受 OB11 作者字段 `user_id` / `uin` 和 `nickname` / `name`。发送时静默丢弃这些值，`get_msg` 读取本次发送的节点时也会省略它们。
 - 支持自定义节点、本地缓存引用节点、嵌套节点、公网 URL 图片和本地/Base64 图片；远程图片和显式提交的本地/Base64 图片均由 QBridge 上传为 QQ 素材。远程图片使用下载文件的实际宽高。同一条转发中重复出现的图片 URL 共用一次下载和上传。
 - 缓存引用节点只使用远程图片或已有 QQ 素材。语音、视频等不支持的节点段返回 `UNSUPPORTED_SEGMENT`。

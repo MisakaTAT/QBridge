@@ -351,7 +351,7 @@ async fn sends_forward_extension_actions() {
     let content = request.body["markdown"]["content"].as_str().unwrap();
     assert_eq!(
         content,
-        "hi\n\n-----\n\nbye\n\n-----\n\n访问 Miku 的网站 [https://mikuac.com](https://mikuac.com)"
+        "hi\n\n-----\n\nbye\n\n-----\n\n访问 Miku 的网站 [https://mikuac&#46;com](https://mikuac.com)"
     );
     let sent = run(
         &bridge,
