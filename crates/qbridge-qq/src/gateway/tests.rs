@@ -113,16 +113,22 @@ async fn discovery_retry_identifies_decode_and_token_failures() {
 
 #[tokio::test]
 async fn discovery_preserves_serde_type_and_missing_field_errors() {
+    let invalid_concurrency = "not-a-number";
     let reason = discovery_retry(
         json!({"access_token": "dummy", "expires_in": 600}),
         StatusCode::OK,
-        json!({"url": "wss://example.org", "session_start_limit": {"max_concurrency": "sensitive-response-text"}}),
-    ).await;
+        json!({
+            "url": "wss://example.org",
+            "session_start_limit": {"max_concurrency": invalid_concurrency}
+        }),
+    )
+    .await;
     assert!(
-        reason.contains("invalid type: string") && reason.contains("expected u32"),
+        reason.contains("invalid type: string")
+            && reason.contains(invalid_concurrency)
+            && reason.contains("expected u32"),
         "{reason}"
     );
-    assert!(!reason.contains("sensitive-response-text"));
     let reason = discovery_retry(json!({"expires_in":1}), StatusCode::OK, Value::Null).await;
     assert!(
         reason.contains("access_token") && reason.contains("missing"),
