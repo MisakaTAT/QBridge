@@ -1101,6 +1101,7 @@ version = "0.0.0"
 dependencies = [
  "async-trait",
  "axum",
+ "bytes",
  "ed25519-dalek",
  "futures-util",
  "md-5",

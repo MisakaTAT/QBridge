@@ -13,6 +13,7 @@ use crate::{
     openid::{GroupOpenId, MemberOpenId, Peer, UserOpenId},
     redact,
 };
+use bytes::Bytes;
 use futures_util::StreamExt;
 use md5::{Digest, Md5};
 use reqwest::{
@@ -219,6 +220,21 @@ struct MediaImagePrepare {
     presigned_url: String,
 }
 
+/// 区分素材库返回的错误与预签名 PUT 失败
+#[derive(Debug)]
+pub enum MediaImageUploadError {
+    Qq(Error),
+    Put(Error),
+}
+
+impl MediaImageUploadError {
+    pub fn into_error(self) -> Error {
+        match self {
+            Self::Qq(error) | Self::Put(error) => error,
+        }
+    }
+}
+
 #[derive(Debug, Deserialize)]
 struct ShareLink {
     data: ShareLinkData,
@@ -255,9 +271,9 @@ impl UploadPrepare {
             .as_ref()
             .and_then(|config| config.retry_delay.as_ref())
             .and_then(seconds_value)
-            .map(Duration::from_secs_f64)
+            .filter(|seconds| seconds.is_finite() && *seconds >= 0.0)
+            .map(|seconds| Duration::from_secs_f64(seconds.min(30.0)))
             .unwrap_or(Duration::from_secs(1))
-            .min(Duration::from_secs(30))
     }
 }
 
@@ -299,52 +315,83 @@ fn retryable(error: &Error) -> bool {
     error.is_chunk_retryable()
 }
 
-async fn file_hashes(path: &Path) -> Result<(u64, String, String, String), Error> {
-    let mut file = tokio::fs::File::open(path)
-        .await
-        .map_err(|error| Error::decode(format!("cannot open local media file: {error}")))?;
-    let mut md5 = Md5::new();
-    let mut sha1 = Sha1::new();
-    let mut md5_10m = Md5::new();
-    let mut total = 0usize;
-    let mut buffer = vec![0u8; 64 * 1024];
-    loop {
-        let read = file
-            .read(&mut buffer)
-            .await
-            .map_err(|error| Error::decode(format!("cannot read local media file: {error}")))?;
-        if read == 0 {
-            break;
-        }
-        let chunk = &buffer[..read];
-        md5.update(chunk);
-        sha1.update(chunk);
-        if total < MD5_10M_BYTES {
-            let take = read.min(MD5_10M_BYTES - total);
-            md5_10m.update(&chunk[..take]);
-        }
-        total = total.saturating_add(read);
-    }
-    Ok((
-        total as u64,
-        hex(md5.finalize().as_slice()),
-        hex(sha1.finalize().as_slice()),
-        hex(md5_10m.finalize().as_slice()),
-    ))
+/// 分片上传前按完整文件计算的大小与摘要
+pub struct MediaHashes {
+    pub size: u64,
+    pub md5: String,
+    sha1: String,
+    md5_10m: String,
 }
 
-async fn read_part(path: &Path, offset: u64, size: usize) -> Result<Vec<u8>, Error> {
-    let mut file = tokio::fs::File::open(path)
-        .await
-        .map_err(|error| Error::decode(format!("cannot open local media file: {error}")))?;
-    file.seek(SeekFrom::Start(offset))
-        .await
-        .map_err(|error| Error::decode(format!("cannot seek local media file: {error}")))?;
-    let mut chunk = vec![0u8; size];
-    file.read_exact(&mut chunk)
-        .await
-        .map_err(|error| Error::decode(format!("cannot read local media part: {error}")))?;
-    Ok(chunk)
+impl MediaHashes {
+    /// 从打开的文件流式读取摘要
+    pub async fn read(file: &mut (impl tokio::io::AsyncRead + Unpin)) -> Result<Self, Error> {
+        let mut md5 = Md5::new();
+        let mut sha1 = Sha1::new();
+        let mut md5_10m = Md5::new();
+        let mut total = 0usize;
+        let mut buffer = vec![0u8; 64 * 1024];
+        loop {
+            let read = file
+                .read(&mut buffer)
+                .await
+                .map_err(|error| Error::decode(format!("cannot read local media file: {error}")))?;
+            if read == 0 {
+                break;
+            }
+            let chunk = &buffer[..read];
+            md5.update(chunk);
+            sha1.update(chunk);
+            if total < MD5_10M_BYTES {
+                let take = read.min(MD5_10M_BYTES - total);
+                md5_10m.update(&chunk[..take]);
+            }
+            total = total.saturating_add(read);
+        }
+        Ok(Self {
+            size: total as u64,
+            md5: hex(md5.finalize().as_slice()),
+            sha1: hex(sha1.finalize().as_slice()),
+            md5_10m: hex(md5_10m.finalize().as_slice()),
+        })
+    }
+
+    fn of_bytes(data: &[u8], md5: &str) -> Self {
+        Self {
+            size: data.len() as u64,
+            md5: md5.to_owned(),
+            sha1: sha1_hex(data),
+            md5_10m: md5_hex(&data[..data.len().min(MD5_10M_BYTES)]),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ChunkSource<'a> {
+    Memory(&'a Bytes),
+    File(&'a Mutex<tokio::fs::File>),
+}
+
+impl ChunkSource<'_> {
+    async fn read_part(self, offset: u64, size: usize) -> Result<Bytes, Error> {
+        let file = match self {
+            Self::Memory(data) => {
+                let offset = offset as usize;
+                return Ok(data.slice(offset..offset + size));
+            }
+            Self::File(file) => file,
+        };
+        // 同一个打开文件的游标由锁保护，PUT 和确认在锁外并发
+        let mut file = file.lock().await;
+        file.seek(SeekFrom::Start(offset))
+            .await
+            .map_err(|error| Error::decode(format!("cannot seek local media file: {error}")))?;
+        let mut chunk = vec![0u8; size];
+        file.read_exact(&mut chunk)
+            .await
+            .map_err(|error| Error::decode(format!("cannot read local media part: {error}")))?;
+        Ok(chunk.into())
+    }
 }
 
 fn md5_hex(data: &[u8]) -> String {
@@ -450,10 +497,10 @@ impl Client {
             .await
     }
 
-    /// 分片上传本地媒体。`data` 是完整文件内容，适合超过 5M 直传上限的文件。
+    /// 分片上传完整媒体字节
     ///
-    /// 流程：`upload_prepare` → 逐片 PUT 到预签名 URL → `upload_part_finish` →
-    /// 调用 `/files` 携带 `upload_id` 合并。文件只应传给同场景的接收方。
+    /// 流程：upload_prepare → PUT 到预签名 URL → upload_part_finish →
+    /// 调用 /files 携带 upload_id 合并。文件只应传给同场景的接收方
     pub async fn upload_media_chunked(
         &self,
         to: &Peer,
@@ -461,96 +508,28 @@ impl Client {
         file_name: &str,
         data: &[u8],
     ) -> Result<UploadedMedia, Error> {
-        if data.is_empty() {
-            return Err(Error::decode("cannot upload empty media"));
-        }
-        let prepare_route = match to {
-            Peer::User(_) => USER_UPLOAD_PREPARE,
-            Peer::Group(_) => GROUP_UPLOAD_PREPARE,
-        };
-        let prepare_body = json!({
-            "file_type": file_type,
-            "file_size": data.len().to_string(),
-            "file_name": file_name,
-            "md5": md5_hex(data),
-            "sha1": sha1_hex(data),
-            "md5_10m": md5_hex(&data[..data.len().min(MD5_10M_BYTES)]),
-        });
-        let prepare: UploadPrepare = self
-            .request(
-                Method::POST,
-                prepare_route,
-                &[to.openid()],
-                &[],
-                Some(&prepare_body),
-            )
-            .await?;
-        if prepare.upload_id.is_empty() {
-            return Err(Error::decode("upload_prepare omitted upload_id"));
-        }
-        if prepare.parts.is_empty() {
-            return Err(Error::decode("upload_prepare omitted parts"));
-        }
-        let default_size = prepare.block_size.as_ref().and_then(size_value);
-        let mut offset = 0usize;
-        for part in &prepare.parts {
-            if part.presigned_url.is_empty() {
-                return Err(Error::decode("upload part omitted presigned_url"));
-            }
-            let size = part
-                .block_size
-                .as_ref()
-                .and_then(size_value)
-                .or(default_size)
-                .ok_or_else(|| Error::decode("upload part omitted block_size"))?;
-            let end = offset
-                .checked_add(size)
-                .filter(|end| *end <= data.len())
-                .ok_or_else(|| Error::decode("upload part size exceeds file"))?;
-            let chunk = &data[offset..end];
-            self.put_chunk(&part.presigned_url, chunk).await?;
-            let finish_route = match to {
-                Peer::User(_) => USER_UPLOAD_PART_FINISH,
-                Peer::Group(_) => GROUP_UPLOAD_PART_FINISH,
-            };
-            let finish_body = json!({
-                "upload_id": prepare.upload_id,
-                "part_index": part.index,
-                "block_size": chunk.len().to_string(),
-                "md5": md5_hex(chunk),
-            });
-            let _: serde::de::IgnoredAny = self
-                .request(
-                    Method::POST,
-                    finish_route,
-                    &[to.openid()],
-                    &[],
-                    Some(&finish_body),
-                )
-                .await?;
-            offset = end;
-        }
-        if offset != data.len() {
-            return Err(Error::decode("upload parts do not cover the file"));
-        }
-        let complete_route = match to {
-            Peer::User(_) => USER_FILES,
-            Peer::Group(_) => GROUP_FILES,
-        };
-        let complete_body = json!({
-            "file_type": file_type,
-            "file_name": file_name,
-            "file_size": data.len().to_string(),
-            "upload_id": prepare.upload_id,
-        });
-        self.request(
-            Method::POST,
-            complete_route,
-            &[to.openid()],
-            &[],
-            Some(&complete_body),
+        self.upload_bytes_chunked(
+            to,
+            file_type,
+            file_name,
+            &Bytes::copy_from_slice(data),
+            &md5_hex(data),
         )
         .await
+    }
+
+    /// 从共享缓冲区分片上传，md5 必须来自同一份完整字节
+    pub async fn upload_bytes_chunked(
+        &self,
+        to: &Peer,
+        file_type: u8,
+        file_name: &str,
+        data: &Bytes,
+        md5: &str,
+    ) -> Result<UploadedMedia, Error> {
+        let hashes = MediaHashes::of_bytes(data, md5);
+        self.upload_chunked(to, file_type, file_name, ChunkSource::Memory(data), &hashes)
+            .await
     }
 
     /// 从本地文件分片上传，流式计算哈希，不把整个文件读入内存。
@@ -561,12 +540,41 @@ impl Client {
         file_name: &str,
         path: &Path,
     ) -> Result<UploadedMedia, Error> {
-        let (size, md5, sha1, md5_10m) = file_hashes(path).await?;
+        let mut file = tokio::fs::File::open(path)
+            .await
+            .map_err(|error| Error::decode(format!("cannot open local media file: {error}")))?;
+        let hashes = MediaHashes::read(&mut file).await?;
+        self.upload_open_file_chunked(to, file_type, file_name, &Mutex::new(file), &hashes)
+            .await
+    }
+
+    /// 复用桥接层已经读取并校验过的文件与摘要
+    pub async fn upload_open_file_chunked(
+        &self,
+        to: &Peer,
+        file_type: u8,
+        file_name: &str,
+        file: &Mutex<tokio::fs::File>,
+        hashes: &MediaHashes,
+    ) -> Result<UploadedMedia, Error> {
+        self.upload_chunked(to, file_type, file_name, ChunkSource::File(file), hashes)
+            .await
+    }
+
+    async fn upload_chunked(
+        &self,
+        to: &Peer,
+        file_type: u8,
+        file_name: &str,
+        source: ChunkSource<'_>,
+        hashes: &MediaHashes,
+    ) -> Result<UploadedMedia, Error> {
+        let size = hashes.size;
         if size == 0 {
             return Err(Error::decode("cannot upload empty media"));
         }
         let prepare = self
-            .prepare_chunked(to, file_type, file_name, size, &md5, &sha1, &md5_10m)
+            .prepare_chunked(to, file_type, file_name, hashes)
             .await?;
         if prepare.upload_id.is_empty() {
             return Err(Error::decode("upload_prepare omitted upload_id"));
@@ -580,12 +588,16 @@ impl Client {
         let mut parts = Vec::with_capacity(prepare.parts.len());
         let mut offset = 0u64;
         for part in &prepare.parts {
+            if part.presigned_url.is_empty() {
+                return Err(Error::decode("upload part omitted presigned_url"));
+            }
             let part_size = part
                 .block_size
                 .as_ref()
                 .and_then(size_value)
                 .or(default_size)
-                .ok_or_else(|| Error::decode("upload part omitted block_size"))?;
+                .filter(|size| *size > 0)
+                .ok_or_else(|| Error::decode("upload part omitted a valid block_size"))?;
             let end = offset
                 .checked_add(part_size as u64)
                 .filter(|end| *end <= size)
@@ -596,35 +608,28 @@ impl Client {
         if offset != size {
             return Err(Error::decode("upload parts do not cover the file"));
         }
-        let upload_id = prepare.upload_id.clone();
+        let upload_id = &prepare.upload_id;
         let mut stream =
-            futures_util::stream::iter(parts.into_iter().map(|(part, offset, size)| {
-                let upload_id = upload_id.clone();
-                async move {
-                    let chunk = read_part(path, offset, size).await?;
-                    self.put_chunk_retry(&part.presigned_url, &chunk, delay)
-                        .await?;
-                    self.finish_part(to, &upload_id, &part, &chunk, delay).await
-                }
+            futures_util::stream::iter(parts.into_iter().map(|(part, offset, size)| async move {
+                let chunk = source.read_part(offset, size).await?;
+                self.put_chunk_retry(&part.presigned_url, &chunk, delay)
+                    .await?;
+                self.finish_part(to, upload_id, &part, &chunk, delay).await
             }))
             .buffer_unordered(concurrency);
         while let Some(result) = stream.next().await {
             result?;
         }
-        self.complete_chunked(to, file_type, file_name, size, &prepare.upload_id)
+        self.complete_chunked(to, file_type, file_name, size, upload_id)
             .await
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn prepare_chunked(
         &self,
         to: &Peer,
         file_type: u8,
         file_name: &str,
-        size: u64,
-        md5: &str,
-        sha1: &str,
-        md5_10m: &str,
+        hashes: &MediaHashes,
     ) -> Result<UploadPrepare, Error> {
         let route = match to {
             Peer::User(_) => USER_UPLOAD_PREPARE,
@@ -632,11 +637,11 @@ impl Client {
         };
         let body = json!({
             "file_type": file_type,
-            "file_size": size.to_string(),
+            "file_size": hashes.size.to_string(),
             "file_name": file_name,
-            "md5": md5,
-            "sha1": sha1,
-            "md5_10m": md5_10m,
+            "md5": hashes.md5,
+            "sha1": hashes.sha1,
+            "md5_10m": hashes.md5_10m,
         });
         self.request(Method::POST, route, &[to.openid()], &[], Some(&body))
             .await
@@ -699,15 +704,21 @@ impl Client {
             "file_name": file_name,
             "file_size": size.to_string(),
             "upload_id": upload_id,
+            "srv_send_msg": false,
         });
         self.request(Method::POST, route, &[to.openid()], &[], Some(&body))
             .await
     }
 
-    async fn put_chunk_retry(&self, url: &str, chunk: &[u8], delay: Duration) -> Result<(), Error> {
+    async fn put_chunk_retry(
+        &self,
+        url: &str,
+        chunk: &Bytes,
+        delay: Duration,
+    ) -> Result<(), Error> {
         let mut attempt = 0u32;
         loop {
-            match self.put_chunk(url, chunk).await {
+            match self.put_chunk(url, chunk, attempt + 1).await {
                 Ok(()) => return Ok(()),
                 Err(error) if attempt < 2 && retryable(&error) => {
                     tokio::time::sleep(delay * (1 << attempt)).await;
@@ -718,15 +729,17 @@ impl Client {
         }
     }
 
-    async fn put_chunk(&self, url: &str, chunk: &[u8]) -> Result<(), Error> {
+    async fn put_chunk(&self, url: &str, chunk: &Bytes, attempt: u32) -> Result<(), Error> {
+        let started = Instant::now();
         let response = self
             .http
             .put(url)
             .header("Content-Length", chunk.len())
-            .body(chunk.to_vec())
+            .body(chunk.clone())
             .send()
-            .await
-            .map_err(network_error)?;
+            .await;
+        log_media_put("media_part", attempt, chunk.len(), started, &response);
+        let response = response.map_err(network_error)?;
         if response.status().is_success() {
             Ok(())
         } else {
@@ -1021,6 +1034,29 @@ impl Client {
         if data.is_empty() || data.len() > crate::limits::MARKDOWN_IMAGE_MAX_BYTES {
             return Err(Error::decode("markdown image must be 1 byte to 10 MB"));
         }
+        self.upload_media_image_bytes(
+            Bytes::copy_from_slice(data),
+            file_name,
+            content_type,
+            &md5_hex(data),
+        )
+        .await
+        .map_err(MediaImageUploadError::into_error)
+    }
+
+    /// 用共享正文上传素材，md5 必须来自同一份完整字节
+    pub async fn upload_media_image_bytes(
+        &self,
+        data: Bytes,
+        file_name: &str,
+        content_type: &str,
+        md5: &str,
+    ) -> Result<UploadedMediaImage, MediaImageUploadError> {
+        if data.is_empty() || data.len() > crate::limits::MARKDOWN_IMAGE_MAX_BYTES {
+            return Err(MediaImageUploadError::Qq(Error::decode(
+                "markdown image must be 1 byte to 10 MB",
+            )));
+        }
         let prepared: MediaImagePrepare = self
             .request(
                 Method::POST,
@@ -1031,24 +1067,33 @@ impl Client {
                     "file_name": file_name,
                     "file_size": data.len(),
                     "content_type": content_type,
-                    "md5": md5_hex(data),
-                    "sha1": sha1_hex(data),
+                    "md5": md5,
+                    "sha1": sha1_hex(&data),
                 })),
             )
-            .await?;
+            .await
+            .map_err(MediaImageUploadError::Qq)?;
         if prepared.upload_id.is_empty() || prepared.presigned_url.is_empty() {
-            return Err(Error::decode("media-image prepare omitted upload fields"));
+            return Err(MediaImageUploadError::Qq(Error::decode(
+                "media-image prepare omitted upload fields",
+            )));
         }
+        let started = Instant::now();
+        let size = data.len();
         let response = self
             .http
             .put(&prepared.presigned_url)
             .header("Content-Type", content_type)
-            .body(data.to_vec())
+            .body(data)
             .send()
-            .await
-            .map_err(network_error)?;
+            .await;
+        log_media_put("material", 1, size, started, &response);
+        let response =
+            response.map_err(|error| MediaImageUploadError::Put(network_error(error)))?;
         if !response.status().is_success() {
-            return Err(upload_put_error(response, "markdown image upload failed").await);
+            return Err(MediaImageUploadError::Put(
+                upload_put_error(response, "markdown image upload failed").await,
+            ));
         }
         let etag = response
             .headers()
@@ -1056,7 +1101,7 @@ impl Client {
             .and_then(|value| value.to_str().ok())
             .map(|value| value.trim_matches('"').to_owned())
             .filter(|value| !value.is_empty())
-            .unwrap_or_else(|| md5_hex(data));
+            .unwrap_or_else(|| md5.to_owned());
         let completed: UploadedMediaImage = self
             .request(
                 Method::POST,
@@ -1065,9 +1110,12 @@ impl Client {
                 &[],
                 Some(&json!({"upload_id": prepared.upload_id, "md5": etag})),
             )
-            .await?;
-        if completed.url.is_empty() {
-            return Err(Error::decode("media-image complete omitted url"));
+            .await
+            .map_err(MediaImageUploadError::Qq)?;
+        if !completed.url.starts_with("qqbot-media://") {
+            return Err(MediaImageUploadError::Qq(Error::decode(
+                "media-image complete omitted a usable url",
+            )));
         }
         Ok(completed)
     }
@@ -1582,6 +1630,26 @@ async fn read_limited(response: Response) -> Result<Vec<u8>, Error> {
 
 fn network_error(error: reqwest::Error) -> Error {
     Error::network(crate::diagnostics::http(error))
+}
+
+fn log_media_put(
+    operation: &str,
+    attempt: u32,
+    bytes: usize,
+    started: Instant,
+    response: &Result<Response, reqwest::Error>,
+) {
+    tracing::debug!(
+        operation,
+        attempt,
+        bytes,
+        http_status = response
+            .as_ref()
+            .ok()
+            .map(|response| response.status().as_u16()),
+        elapsed_ms = started.elapsed().as_millis() as u64,
+        "presigned media PUT"
+    );
 }
 
 async fn upload_put_error(response: Response, fallback: &str) -> Error {

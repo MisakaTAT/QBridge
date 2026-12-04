@@ -8,6 +8,7 @@ license.workspace = true
 [dependencies]
 async-trait.workspace = true
 axum.workspace = true
+bytes.workspace = true
 ed25519-dalek.workspace = true
 futures-util.workspace = true
 md-5.workspace = true

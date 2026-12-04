@@ -541,6 +541,9 @@ impl Error {
         if !(400..500).contains(http_status) {
             return false;
         }
+        if matches!(code, Some(304080 | 40035009 | 40035010)) {
+            return false;
+        }
         if code.is_some_and(|code| codes::PASSIVE_REPLY_REJECTED.contains(&code)) {
             return true;
         }

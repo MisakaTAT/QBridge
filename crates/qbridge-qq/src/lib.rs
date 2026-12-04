@@ -16,7 +16,10 @@ pub mod openid;
 pub mod redact;
 pub mod webhook;
 
-pub use client::{Client, GatewayBot, Intents, SessionStartLimit, StreamRequest};
+pub use client::{
+    Client, GatewayBot, Intents, MediaHashes, MediaImageUploadError, SessionStartLimit,
+    StreamRequest,
+};
 pub use dispatch::{Dispatch, Envelope};
 pub use error::Error;
 pub use gateway::{GatewayConfig, GatewayStream, Session, SessionStore, Shard, ShardConfig};

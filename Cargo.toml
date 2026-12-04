@@ -12,6 +12,7 @@ license = "AGPL-3.0-only"
 async-trait = "0.1"
 axum = { version = "0.8", features = ["ws", "form", "query"] }
 base64 = "0.22"
+bytes = "1"
 chrono = { version = "0.4", default-features = false, features = ["std"] }
 ed25519-dalek = "3.0.0-rc.0"
 hmac = "0.12"
