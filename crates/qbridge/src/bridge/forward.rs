@@ -1,7 +1,7 @@
 //! 合并转发：把 OB11 node 消息渲染为一条 QQ 自定义 Markdown。
 
 use crate::{
-    bridge::{Bridge, markdown::push_text, markdown_image},
+    bridge::{Bridge, markdown::push_text, markdown_image, remote_image::ImageBytes},
     error::{ActionError, NotFoundKind, UnsupportedKind},
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -49,11 +49,12 @@ async fn upload_local_image(
     bridge: &Bridge,
     file: &str,
 ) -> Result<markdown_image::MarkdownImage, ActionError> {
-    let (data, file_name) = if let Some(encoded) = file.strip_prefix("base64://") {
+    if let Some(encoded) = file.strip_prefix("base64://") {
         let data = STANDARD.decode(encoded).map_err(|error| {
             ActionError::BadParam(format!("invalid forward image base64: {error}"))
         })?;
-        (data, "forward.png".to_owned())
+        let image = ImageBytes::new(data.into());
+        markdown_image::upload(bridge, &image, image.file_name).await
     } else {
         let path = if let Some(rest) = file.strip_prefix("file://") {
             std::path::PathBuf::from(percent_decode(rest))
@@ -65,10 +66,8 @@ async fn upload_local_image(
             .and_then(|name| name.to_str())
             .unwrap_or("forward.png")
             .to_owned();
-        let data = markdown_image::read_file(&path).await?;
-        (data, file_name)
-    };
-    markdown_image::upload(bridge, &data, &file_name).await
+        markdown_image::upload_file(bridge, &path, &file_name).await
+    }
 }
 
 fn percent_decode(value: &str) -> String {
@@ -157,8 +156,23 @@ impl Renderer<'_> {
                     if !block.is_empty() && !block.ends_with('\n') {
                         block.push('\n');
                     }
-                    block.push_str(&self.render_image(media, from_cache).await?);
-                    block.push('\n');
+                    match self.render_image(media, from_cache).await {
+                        Ok(rendered) => {
+                            block.push_str(&rendered);
+                            block.push('\n');
+                        }
+                        Err(error) => {
+                            let url = media.url.as_deref().unwrap_or(&media.file);
+                            markdown_image::log_replacement(error, "forward", url)?;
+                            let following = message.0[index + 1..]
+                                .iter()
+                                .take_while(|part| !matches!(part, Segment::Node(_)))
+                                .any(
+                                    |part| !matches!(part, Segment::Text(text) if text.is_empty()),
+                                );
+                            markdown_image::push_placeholder(&mut block, following);
+                        }
+                    }
                 }
                 Segment::Other { .. }
                 | Segment::At(_)

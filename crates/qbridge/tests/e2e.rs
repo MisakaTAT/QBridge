@@ -194,6 +194,11 @@ url = "http://{post_address}/"
 async fn end_to_end_webhook_receive_reply_quote_recall_and_group_member_events() {
     let (post_receiver, post_address, post_task) = start_post_receiver().await;
     let qq = service().await;
+    qq.fake.respond_to(
+        "/v2/media-images",
+        200,
+        json!({"images": [], "next_cursor": "", "total": 0}),
+    );
     let webhook_address = free_address().await;
     let http_address = free_address().await;
     let storage = std::env::temp_dir().join(format!(
@@ -530,6 +535,11 @@ rate_limit_ms = 10
 async fn end_to_end_custom_mapping_persists_across_database_recreation() {
     let (post_receiver, post_address, post_task) = start_post_receiver().await;
     let qq = service().await;
+    qq.fake.respond_to(
+        "/v2/media-images",
+        200,
+        json!({"images": [], "next_cursor": "", "total": 0}),
+    );
     let webhook_address = free_address().await;
     let http_address = free_address().await;
     let dir = std::env::temp_dir().join(format!(
@@ -647,7 +657,14 @@ rate_limit_ms = 10
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     loop {
-        if qq.fake.requests().len() >= 2 {
+        if qq
+            .fake
+            .requests()
+            .iter()
+            .filter(|request| request.path.ends_with("/messages"))
+            .count()
+            >= 2
+        {
             break;
         }
         assert!(tokio::time::Instant::now() < deadline);

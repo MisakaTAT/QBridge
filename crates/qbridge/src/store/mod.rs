@@ -9,6 +9,7 @@ use rusqlite::{
 use sha1::{Digest, Sha1};
 
 mod gateway;
+pub(crate) mod images;
 mod mapping;
 mod schema;
 pub use mapping::{CustomMappings, MappingError};
@@ -36,7 +37,9 @@ pub enum Error {
     Database(String),
     #[error("the database belongs to a different app_id")]
     AppMismatch,
-    #[error("database schema version {0} is not supported; delete the database")]
+    #[error(
+        "database schema version {0} is not supported. Stop QBridge, delete the database at storage.path, then restart"
+    )]
     SchemaVersion(i64),
     #[error("deterministic identity id collision")]
     IdentityCollision,
@@ -2146,6 +2149,7 @@ impl Store {
                     params![now],
                 )
                 .map_err(database)?;
+            images::clean_expired(connection, now)?;
             Ok((messages, profiles))
         })
         .await

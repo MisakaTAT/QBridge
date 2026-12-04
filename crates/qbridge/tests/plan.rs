@@ -154,7 +154,8 @@ fn routes_segment_combinations_by_conversation() {
         cases.extend([
             (target, vec![&image], Ok(7)),
             (target, vec![&image, &empty_text], Ok(7)),
-            (target, vec![&image, &text], Ok(2)),
+            (target, vec![&image, &text], Ok(7)),
+            (target, vec![&text, &image], Ok(2)),
             (target, vec![&image, &image], Ok(2)),
             (target, vec![&image, &markdown], Err(MessageCombination)),
         ]);

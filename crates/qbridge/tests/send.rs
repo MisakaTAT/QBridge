@@ -1,4 +1,6 @@
 mod common;
+#[path = "send/images.rs"]
+mod images;
 #[path = "send/mention_image.rs"]
 mod mention_image;
 
@@ -129,11 +131,6 @@ async fn sends_a_single_remote_image_between_text_segments() {
     let group = store.identity(IdentityKind::Group, "GROUP").await.unwrap();
     let conversation = Conversation::Group(group);
     cached_inbound(&store, conversation, "IN", None, now() - 5).await;
-    service.fake.respond(200, json!({"upload_id":"U", "presigned_url":format!("{}/media", service.base), "expires_in":3600}));
-    service.fake.respond(200, json!({}));
-    service
-        .fake
-        .respond(200, json!({"url":"qqbot-media://image/v1/T"}));
     service.fake.respond(200, json!({"id": "OUT"}));
     let bridge = service.bridge(store.clone());
     let image_url = format!("{}/large", service.image_url());
@@ -154,18 +151,11 @@ async fn sends_a_single_remote_image_between_text_segments() {
     .unwrap();
 
     let requests = service.fake.requests();
-    assert_eq!(requests.len(), 4);
-    assert_eq!(requests[0].path, "/v2/media-images/prepare");
-    assert_eq!(requests[0].body["file_name"], "image.png");
-    let size = qbridge_qq::limits::DIRECT_MEDIA_MAX_BYTES + 1;
-    assert_eq!(requests[0].body["file_size"], size);
-    assert_eq!(requests[1].method, "PUT");
-    assert_eq!(requests[1].headers["content-length"], size.to_string());
-    assert_eq!(requests[2].path, "/v2/media-images/complete");
-    assert_eq!(requests[3].path, "/v2/groups/GROUP/messages");
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].path, "/v2/groups/GROUP/messages");
     assert_eq!(
-        requests[3].body,
-        json!({"msg_type": 2, "markdown": {"content": "[https://example&#46;com/](https://example.com/)![图片 #64px #64px](qqbot-media://image/v1/T)after"}, "msg_id": "IN", "msg_seq": 1})
+        requests[0].body,
+        json!({"msg_type": 2, "markdown": {"content": format!("[https://example&#46;com/](https://example.com/)![图片 #64px #64px]({image_url})after")}, "msg_id": "IN", "msg_seq": 1})
     );
     let id = sent["message_id"].as_i64().unwrap() as i32;
     let cached = store.message(id, now()).await.unwrap().unwrap();

@@ -1,6 +1,6 @@
 //! 在原始 QQ Markdown 中只替换 HTTP(S) 图片，保留其他标记和文本。
 
-use super::link_destination;
+use super::{link_destination, push_text};
 use crate::{
     bridge::{Bridge, markdown_image, remote_image::is_http_url},
     error::ActionError,
@@ -31,16 +31,41 @@ fn parser_source(content: &str) -> Cow<'_, str> {
     scan
 }
 
-fn remote_images(content: &str) -> Vec<Image<'_>> {
-    let mut images = Vec::new();
+#[derive(Default)]
+struct ParsedImages<'a> {
+    images: Vec<Image<'a>>,
+    visible: Vec<usize>,
+    inline_closures: Vec<Range<usize>>,
+}
+
+fn parse_images(content: &str) -> ParsedImages<'_> {
+    let mut parsed = ParsedImages::default();
     let mut events = Parser::new(content).into_offset_iter();
     while let Some((event, range)) = events.next() {
         let Event::Start(Tag::Image {
             dest_url, title, ..
         }) = event
         else {
+            match event {
+                Event::Text(text) if !text.trim().is_empty() => parsed.visible.push(range.start),
+                Event::Code(_)
+                | Event::Html(_)
+                | Event::InlineHtml(_)
+                | Event::Rule
+                | Event::FootnoteReference(_)
+                | Event::TaskListMarker(_)
+                | Event::InlineMath(_)
+                | Event::DisplayMath(_) => parsed.visible.push(range.start),
+                Event::End(
+                    TagEnd::Emphasis | TagEnd::Strong | TagEnd::Strikethrough | TagEnd::Link,
+                ) => {
+                    parsed.inline_closures.push(range);
+                }
+                _ => {}
+            }
             continue;
         };
+        parsed.visible.push(range.start);
         // 子事件给出原文中替代文本的范围，含转义、强调和嵌套的方括号。
         let alt_start = range.start + 2;
         let mut alt_end = alt_start;
@@ -50,12 +75,12 @@ fn remote_images(content: &str) -> Vec<Image<'_>> {
             }
             alt_end = alt_end.max(span.end);
         }
-        if is_http_url(&dest_url) {
+        if is_http_url(&dest_url) || dest_url.starts_with("qqbot-media://") {
             // 解析器可以省略换行后的缩进，原文一直保留到闭合方括号。
             let Some(offset) = content[alt_end..range.end].find(']') else {
                 continue;
             };
-            images.push(Image {
+            parsed.images.push(Image {
                 range,
                 alt: alt_start..alt_end + offset,
                 url: dest_url,
@@ -63,7 +88,36 @@ fn remote_images(content: &str) -> Vec<Image<'_>> {
             });
         }
     }
-    images
+    parsed
+}
+
+impl ParsedImages<'_> {
+    fn placeholder_newline(&self, content: &str, image: &Range<usize>) -> Option<usize> {
+        let next = *self
+            .visible
+            .get(self.visible.partition_point(|start| *start < image.end))?;
+        // 在后文前插入换行时保留包裹图片的强调和链接标记
+        let after_closures = self
+            .inline_closures
+            .iter()
+            .filter(|range| range.start <= image.start && range.end <= next)
+            .map(|range| range.end)
+            .fold(image.end, usize::max);
+        (!content[after_closures..next].contains(['\n', '\r'])).then_some(after_closures)
+    }
+}
+
+pub(in crate::bridge) fn material_urls(content: &str) -> Vec<String> {
+    if !content.contains("qqbot-media://") {
+        return Vec::new();
+    }
+    let scan = parser_source(content);
+    parse_images(&scan)
+        .images
+        .into_iter()
+        .filter(|image| image.url.starts_with("qqbot-media://"))
+        .map(|image| image.url.into_string())
+        .collect()
 }
 
 fn strip_dimension(alt: &str) -> Option<&str> {
@@ -81,23 +135,32 @@ pub(in crate::bridge) async fn resolve_images(
         return Ok(content);
     }
     let scan = parser_source(&content);
-    let images = remote_images(&scan);
-    if images.is_empty() {
-        return Ok(content);
-    }
-
+    let parsed = parse_images(&scan);
     let mut uploaded = markdown_image::RemoteImages::default();
     let mut output = String::with_capacity(content.len());
     let mut end = 0;
-    for image in images {
-        let media = uploaded.get(bridge, &image.url).await?;
+    for image in parsed.images.iter().filter(|image| is_http_url(&image.url)) {
         output.push_str(&content[end..image.range.start]);
+        end = image.range.end;
+        let media = match uploaded.get(bridge, &image.url).await {
+            Ok(media) => media,
+            Err(error) => {
+                markdown_image::log_replacement(error, "markdown_content", &image.url)?;
+                markdown_image::push_placeholder(&mut output, false);
+                if let Some(at) = parsed.placeholder_newline(&content, &image.range) {
+                    output.push_str(&content[end..at]);
+                    push_text(&mut output, "\n");
+                    end = at;
+                }
+                continue;
+            }
+        };
         output.push_str("![");
-        let alt = &content[image.alt];
+        let original_alt = &content[image.alt.clone()];
+        let alt = strip_dimension(original_alt)
+            .and_then(strip_dimension)
+            .unwrap_or(original_alt);
         if let Some((width, height)) = media.dimensions {
-            let alt = strip_dimension(alt)
-                .and_then(strip_dimension)
-                .unwrap_or(alt);
             output.push_str(alt);
             if !alt.is_empty() && !alt.ends_with(char::is_whitespace) {
                 output.push(' ');
@@ -120,7 +183,6 @@ pub(in crate::bridge) async fn resolve_images(
             output.push('"');
         }
         output.push(')');
-        end = image.range.end;
     }
     output.push_str(&content[end..]);
     Ok(output)

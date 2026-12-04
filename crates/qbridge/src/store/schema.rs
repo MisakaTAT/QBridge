@@ -4,7 +4,7 @@ use super::{Error, database};
 use rusqlite::{Connection, Transaction, TransactionBehavior, params};
 use serde_json::Value;
 
-const SCHEMA_VERSION: i64 = 20261203;
+const SCHEMA_VERSION: i64 = 20261204;
 
 pub(super) fn prepare(connection: &mut Connection) -> Result<(), Error> {
     let version: i64 = connection
@@ -104,6 +104,35 @@ fn initialize(connection: &mut Connection) -> Result<(), Error> {
                 PRIMARY KEY(alias, message_id)
              ) WITHOUT ROWID;
              CREATE INDEX message_image_message ON message_image(message_id);
+             CREATE TABLE image_url_dimensions (
+                url TEXT PRIMARY KEY NOT NULL,
+                width INTEGER NOT NULL CHECK(width>0),
+                height INTEGER NOT NULL CHECK(height>0),
+                expires_at INTEGER NOT NULL
+             );
+             CREATE TABLE image_url_md5 (
+                url TEXT PRIMARY KEY NOT NULL,
+                md5 TEXT NOT NULL,
+                expires_at INTEGER NOT NULL
+             );
+             CREATE TABLE media_image_cache (
+                image_id TEXT PRIMARY KEY NOT NULL,
+                md5 TEXT,
+                url TEXT NOT NULL,
+                expires_at INTEGER NOT NULL
+             );
+             CREATE INDEX media_image_md5 ON media_image_cache(md5, expires_at);
+             CREATE INDEX media_image_expiry ON media_image_cache(expires_at, image_id);
+             CREATE TABLE private_image_file_info (
+                md5 TEXT PRIMARY KEY NOT NULL,
+                file_info TEXT NOT NULL,
+                expires_at INTEGER
+             );
+             CREATE TABLE group_image_file_info (
+                md5 TEXT PRIMARY KEY NOT NULL,
+                file_info TEXT NOT NULL,
+                expires_at INTEGER
+             );
              CREATE TABLE gateway_session (
                 shard_id INTEGER PRIMARY KEY CHECK(shard_id>=0),
                 session_id TEXT NOT NULL,
@@ -215,7 +244,7 @@ mod tests {
 
     #[test]
     fn rejects_mismatched_schema_versions() {
-        for unsupported in [1_i64, 3, 4, SCHEMA_VERSION - 1, SCHEMA_VERSION + 1] {
+        for unsupported in [1_i64, 3, 4, 20261203, SCHEMA_VERSION + 1] {
             let mut connection = Connection::open_in_memory().unwrap();
             connection
                 .execute_batch(&format!("PRAGMA user_version={unsupported};"))

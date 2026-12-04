@@ -1,12 +1,17 @@
 //! QQ Markdown 图片的素材上传与正文渲染。
 
-use super::{Bridge, markdown::link_destination, plan::MediaSource};
-use crate::error::ActionError;
-use base64::{Engine, engine::general_purpose::STANDARD};
-use std::{
-    collections::{HashMap, hash_map::Entry},
-    path::Path,
+use super::{
+    Bridge,
+    local_image::LocalImage,
+    markdown::{link_destination, push_text},
+    plan::MediaSource,
+    remote_image::{ImageBytes, host_for_log},
 };
+use crate::error::ActionError;
+use qbridge_qq::limits::MARKDOWN_IMAGE_MAX_BYTES;
+use std::collections::HashMap;
+
+pub(super) const TOO_LARGE: &str = "[图片过大]";
 
 pub(super) struct MarkdownImage {
     pub url: String,
@@ -21,9 +26,9 @@ pub(super) fn render(url: &str, dimensions: Option<(u32, u32)>) -> String {
     }
 }
 
-/// 同一条消息内重复引用相同 URL 时共用 QQ 素材。
+/// 同一条消息内重复引用相同 URL 时共用解析结果
 #[derive(Default)]
-pub(super) struct RemoteImages(HashMap<String, MarkdownImage>);
+pub(super) struct RemoteImages(HashMap<String, Result<MarkdownImage, ActionError>>);
 
 impl RemoteImages {
     pub(super) async fn get(
@@ -31,22 +36,48 @@ impl RemoteImages {
         bridge: &Bridge,
         url: &str,
     ) -> Result<&MarkdownImage, ActionError> {
-        Ok(match self.0.entry(url.to_owned()) {
+        use std::collections::hash_map::Entry;
+        let result = match self.0.entry(url.to_owned()) {
             Entry::Occupied(entry) => entry.into_mut(),
-            Entry::Vacant(entry) => {
-                let image = super::remote_image::download(
-                    &bridge.image_http()?,
-                    url,
-                    qbridge_qq::limits::MARKDOWN_IMAGE_MAX_BYTES,
-                )
-                .await?;
-                entry.insert(MarkdownImage {
-                    url: image.upload(bridge, None).await?.url,
-                    dimensions: Some(image.dimensions),
-                })
-            }
-        })
+            Entry::Vacant(entry) => entry.insert(resolve_remote(bridge, url).await),
+        };
+        result.as_ref().map_err(Clone::clone)
     }
+}
+
+async fn resolve_remote(bridge: &Bridge, url: &str) -> Result<MarkdownImage, ActionError> {
+    let remote = &bridge.remote_images;
+    if remote.uses_material(url)? {
+        let image = remote.download(url).await?;
+        check_download_size(&image)?;
+        return upload(bridge, &image, image.file_name).await;
+    }
+    let dimensions = match remote.probe(url).await {
+        Ok(Some(size)) => Some(size),
+        Err(ActionError::ShuttingDown) => return Err(ActionError::ShuttingDown),
+        result => {
+            tracing::warn!(
+                host = host_for_log(url),
+                reason = result.err().map(|error| error.message()),
+                "image dimensions unavailable; sending original URL"
+            );
+            None
+        }
+    };
+    Ok(MarkdownImage {
+        url: url.to_owned(),
+        dimensions,
+    })
+}
+
+pub(super) fn check_download_size(image: &ImageBytes) -> Result<(), ActionError> {
+    if image.bytes.len() > MARKDOWN_IMAGE_MAX_BYTES {
+        return Err(ActionError::ImageTooLarge {
+            bytes: image.bytes.len() as u64,
+            limit_bytes: MARKDOWN_IMAGE_MAX_BYTES,
+        });
+    }
+    Ok(())
 }
 
 pub(super) async fn resolve(
@@ -55,49 +86,69 @@ pub(super) async fn resolve(
     source: &MediaSource,
     file_name: &str,
 ) -> Result<String, ActionError> {
-    let data = match source {
+    let image = match source {
         MediaSource::Url(url) => {
             let image = images.get(bridge, url).await?;
             return Ok(render(&image.url, image.dimensions));
         }
-        MediaSource::Base64(encoded) => STANDARD
-            .decode(encoded)
-            .map_err(|error| ActionError::BadParam(format!("invalid image base64: {error}")))?,
-        MediaSource::File(path) => read_file(path).await?,
+        MediaSource::Bytes(bytes) => {
+            upload(bridge, &ImageBytes::new(bytes.clone()), file_name).await?
+        }
+        MediaSource::File(path) => upload_file(bridge, path, file_name).await?,
     };
-    let image = upload(bridge, &data, file_name).await?;
     Ok(render(&image.url, image.dimensions))
 }
 
-pub(super) async fn read_file(path: &Path) -> Result<Vec<u8>, ActionError> {
-    let metadata = tokio::fs::metadata(path)
-        .await
-        .map_err(|error| ActionError::BadParam(format!("cannot inspect image file: {error}")))?;
-    if !metadata.is_file() || metadata.len() > qbridge_qq::limits::MARKDOWN_IMAGE_MAX_BYTES as u64 {
-        return Err(ActionError::BadParam(
-            "markdown image must be a regular file of at most 10 MB".into(),
-        ));
-    }
-    tokio::fs::read(path)
-        .await
-        .map_err(|error| ActionError::BadParam(format!("cannot read image file: {error}")))
+pub(super) async fn upload_file(
+    bridge: &Bridge,
+    path: &std::path::Path,
+    file_name: &str,
+) -> Result<MarkdownImage, ActionError> {
+    let image = bridge
+        .local_images
+        .load(&bridge.image_tasks, path, MARKDOWN_IMAGE_MAX_BYTES)
+        .await?;
+    let LocalImage::Memory(image) = &**image else {
+        unreachable!()
+    };
+    upload(bridge, image, file_name).await
 }
 
 pub(super) async fn upload(
     bridge: &Bridge,
-    data: &[u8],
+    image: &ImageBytes,
     file_name: &str,
 ) -> Result<MarkdownImage, ActionError> {
-    let dimensions = imagesize::blob_size(data).ok().and_then(|size| {
-        let width = u32::try_from(size.width).ok()?;
-        let height = u32::try_from(size.height).ok()?;
-        (width > 0 && height > 0).then_some((width, height))
-    });
-    let url = bridge
-        .qq
-        .upload_markdown_image(data, file_name, content_type(file_name))
-        .await?;
-    Ok(MarkdownImage { url, dimensions })
+    let url = bridge.materials.reuse_or_upload(image, file_name).await?;
+    Ok(MarkdownImage {
+        url,
+        dimensions: image.dimensions,
+    })
+}
+
+pub(super) fn log_replacement(
+    error: ActionError,
+    entry: &str,
+    url: &str,
+) -> Result<(), ActionError> {
+    let ActionError::ImageTooLarge { bytes, limit_bytes } = error else {
+        return Err(error);
+    };
+    tracing::warn!(
+        entry,
+        host = host_for_log(url),
+        bytes,
+        limit_bytes,
+        "oversized markdown image replaced with text"
+    );
+    Ok(())
+}
+
+pub(super) fn push_placeholder(output: &mut String, following: bool) {
+    push_text(output, TOO_LARGE);
+    if following {
+        push_text(output, "\n");
+    }
 }
 
 pub(super) fn content_type(file_name: &str) -> &'static str {

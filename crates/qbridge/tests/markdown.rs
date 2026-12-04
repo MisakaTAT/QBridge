@@ -11,7 +11,7 @@ async fn handwritten_markdown_uploads_images_and_preserves_the_original_ob11_mes
     let store = memory_store();
     let group = store.identity(IdentityKind::Group, "GROUP").await.unwrap();
     let bridge = service.bridge(store.clone());
-    let url = service.image_url();
+    let url = format!("{}/image", service.base);
     let content = format!(
         "# 图集\n\n[打开]({url}) `![代码]({url})`\n\n\\![示例]({url})\n\n```md\n![源码]({url})\n```\n\n<qqbot-at-everyone />\n[![图 *A* \\] #1px #2px]({url} \"标题\")]({url})\n\n![已有](qqbot-media://image/v1/old)\n\n![图 B][共用] [链接][共用]\n\n[共用]: {url}"
     );

@@ -1,21 +1,75 @@
-//! 将调用方提供的 HTTP(S) 图片流式写入临时文件，探测尺寸后交给 QQ 上传。
+//! 图片图源选路、按 URL 合并的尺寸探测和内存下载
 
-use crate::error::ActionError;
-use reqwest::{Client, dns, redirect};
-use std::{
-    io::{self, BufRead, BufReader, Seek},
-    net::IpAddr,
-    sync::Arc,
-    time::Duration,
+use super::{
+    flight::{FlightValue, Flights, ImageTasks},
+    unix_now,
 };
-use tempfile::{NamedTempFile, TempPath};
-use tokio::io::AsyncWriteExt;
+use crate::{error::ActionError, store::Store};
+use bytes::Bytes;
+use md5::{Digest, Md5};
+use qbridge_qq::limits::IMAGE_DOWNLOAD_MAX_BYTES;
+use reqwest::{
+    Client, Response, StatusCode,
+    header::{LOCATION, RANGE},
+    redirect,
+};
+use std::{
+    net::IpAddr,
+    sync::{Arc, OnceLock},
+    time::{Duration, Instant},
+};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use url::{Host, Url};
 
-pub(super) struct RemoteImage {
-    pub path: TempPath,
-    pub dimensions: (u32, u32),
-    pub file_name: &'static str,
+const PREFIX_BYTES: usize = 64 * 1024;
+const MEMORY_UNIT: usize = 1024;
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+const MAX_REDIRECTS: usize = 10;
+
+type Dimensions = (u32, u32);
+pub(super) type DownloadedImage = Arc<FlightValue<String, ImageBytes>>;
+
+pub(super) struct ImageBytes {
+    pub(super) bytes: Bytes,
+    pub(super) md5: String,
+    pub(super) dimensions: Option<Dimensions>,
+    pub(super) file_name: &'static str,
+}
+
+impl ImageBytes {
+    pub(super) fn new(bytes: Bytes) -> Self {
+        let file_name = image_file_name(&bytes);
+        Self {
+            md5: format!("{:x}", Md5::digest(&bytes)),
+            dimensions: dimensions(&bytes),
+            bytes,
+            file_name,
+        }
+    }
+}
+
+pub(super) fn image_file_name(bytes: &[u8]) -> &'static str {
+    use imagesize::ImageType;
+    match imagesize::image_type(bytes) {
+        Ok(ImageType::Png) => "image.png",
+        Ok(ImageType::Jpeg) => "image.jpg",
+        Ok(ImageType::Gif) => "image.gif",
+        Ok(ImageType::Webp) => "image.webp",
+        Ok(ImageType::Bmp) => "image.bmp",
+        Ok(ImageType::Ico) => "image.ico",
+        Ok(ImageType::Tiff) => "image.tiff",
+        Ok(ImageType::Jxl) => "image.jxl",
+        Ok(ImageType::Heif(imagesize::Compression::Av1)) => "image.avif",
+        Ok(ImageType::Heif(_)) => "image.heif",
+        _ => "image.bin",
+    }
+}
+
+fn dimensions(bytes: &[u8]) -> Option<Dimensions> {
+    let size = imagesize::blob_size(bytes).ok()?;
+    let width = u32::try_from(size.width).ok()?;
+    let height = u32::try_from(size.height).ok()?;
+    (width > 0 && height > 0).then_some((width, height))
 }
 
 pub(super) fn is_http_url(value: &str) -> bool {
@@ -24,79 +78,48 @@ pub(super) fn is_http_url(value: &str) -> bool {
     })
 }
 
-fn public_ip(ip: IpAddr) -> bool {
-    match ip.to_canonical() {
-        IpAddr::V4(ip) => {
-            !(ip.is_private()
-                || ip.is_loopback()
-                || ip.is_link_local()
-                || ip.is_broadcast()
-                || ip.is_multicast()
-                || ip.is_documentation()
-                || matches!(
-                    ip.octets(),
-                    [0, ..]
-                        | [100, 64..=127, ..]
-                        | [192, 0, 0, _]
-                        | [198, 18..=19, ..]
-                        | [240..=255, ..]
-                ))
-        }
-        // 仅接受全局单播，排除 6to4 和文档地址。
-        IpAddr::V6(ip) => {
-            (ip.segments()[0] & 0xe000) == 0x2000
-                && !matches!(ip.segments(), [0x2002, ..] | [0x2001, 0 | 0xdb8, ..])
-        }
+fn direct_host(url: &Url) -> bool {
+    match url.host() {
+        Some(Host::Ipv4(ip)) => ip.is_loopback() || ip.is_private(),
+        Some(Host::Ipv6(ip)) => match IpAddr::V6(ip).to_canonical() {
+            IpAddr::V4(ip) => ip.is_loopback() || ip.is_private(),
+            IpAddr::V6(ip) => ip.is_loopback(),
+        },
+        Some(Host::Domain(host)) => host.trim_end_matches('.').eq_ignore_ascii_case("localhost"),
+        None => false,
     }
 }
 
-fn public_url(url: &Url) -> bool {
-    matches!(url.scheme(), "http" | "https")
-        && url.username().is_empty()
-        && url.password().is_none()
-        && match url.host() {
-            Some(Host::Domain(host)) => {
-                let host = host.trim_end_matches('.');
-                host != "localhost" && !host.ends_with(".localhost") && !host.ends_with(".local")
-            }
-            Some(Host::Ipv4(ip)) => public_ip(ip.into()),
-            Some(Host::Ipv6(ip)) => public_ip(ip.into()),
-            None => false,
-        }
+fn parse_url(url: &str) -> Result<Url, ActionError> {
+    let url = Url::parse(url)
+        .map_err(|error| ActionError::BadParam(format!("invalid image URL: {error}")))?;
+    check_scheme(&url)?;
+    Ok(url)
 }
 
-struct PublicDns;
-impl dns::Resolve for PublicDns {
-    fn resolve(&self, name: dns::Name) -> dns::Resolving {
-        Box::pin(async move {
-            let addrs: Vec<_> = tokio::net::lookup_host((name.as_str(), 0))
-                .await?
-                .filter(|addr| public_ip(addr.ip()))
-                .collect();
-            if addrs.is_empty() {
-                return Err(io::Error::other("image host has no public address").into());
-            }
-            Ok(Box::new(addrs.into_iter()) as dns::Addrs)
-        })
+fn check_scheme(url: &Url) -> Result<(), ActionError> {
+    if matches!(url.scheme(), "http" | "https") && url.host().is_some() {
+        Ok(())
+    } else {
+        Err(ActionError::BadParam("image URL must use HTTP(S)".into()))
     }
 }
 
-pub(super) fn client_builder(proxy: Option<reqwest::Proxy>) -> reqwest::ClientBuilder {
+pub(super) fn host_for_log(url: &str) -> String {
+    Url::parse(url)
+        .ok()
+        .and_then(|url| url.host_str().map(str::to_owned))
+        .unwrap_or_default()
+}
+
+fn client_builder(proxy: Option<reqwest::Proxy>) -> reqwest::ClientBuilder {
     let builder = Client::builder()
         .no_proxy()
-        .timeout(Duration::from_secs(60))
-        .redirect(redirect::Policy::custom(|attempt| {
-            if !public_url(attempt.url()) {
-                attempt.error("image redirect requires a public HTTP(S) URL")
-            } else if attempt.previous().len() >= 10 {
-                attempt.error("too many image redirects")
-            } else {
-                attempt.follow()
-            }
-        }));
+        .timeout(REQUEST_TIMEOUT)
+        .redirect(redirect::Policy::none());
     match proxy {
         Some(proxy) => builder.proxy(proxy),
-        None => builder.dns_resolver(Arc::new(PublicDns)),
+        None => builder,
     }
 }
 
@@ -107,114 +130,402 @@ fn http_error(error: reqwest::Error) -> ActionError {
     ))
 }
 
-fn file_error(error: io::Error) -> ActionError {
-    ActionError::Storage(format!("cannot access temporary image file: {error}"))
+#[derive(Clone)]
+pub(super) struct RemoteImages {
+    store: Store,
+    tasks: ImageTasks,
+    ttl: i64,
+    direct: Arc<OnceLock<Result<Client, ActionError>>>,
+    proxy: Option<Result<Client, ActionError>>,
+    force_domains: Arc<[String]>,
+    budget_bytes: usize,
+    budget: Arc<Semaphore>,
+    prefix_slots: Arc<Semaphore>,
+    downloads: Flights<String, ImageBytes>,
+    probes: Flights<String, Option<Dimensions>>,
 }
 
-pub(super) async fn download(
-    client: &Client,
-    url: &str,
-    limit: usize,
-) -> Result<RemoteImage, ActionError> {
-    let url = Url::parse(url)
-        .map_err(|error| ActionError::BadParam(format!("invalid image URL: {error}")))?;
-    if !public_url(&url) {
-        return Err(ActionError::BadParam(
-            "image requires a public HTTP(S) URL without credentials".into(),
-        ));
-    }
-    let mut response = client
-        .get(url)
-        .send()
-        .await
-        .and_then(|r| r.error_for_status())
-        .map_err(http_error)?;
-    let too_large = || {
-        ActionError::BadParam(format!(
-            "downloaded image exceeds the {limit} byte upload limit"
-        ))
-    };
-    if response.content_length().is_some_and(|n| n > limit as u64) {
-        return Err(too_large());
-    }
-    let (file, path) = tokio::task::spawn_blocking(|| {
-        let dir = std::env::temp_dir();
-        std::fs::create_dir_all(&dir)?;
-        Ok(NamedTempFile::new_in(dir)?.into_parts())
-    })
-    .await
-    .map_err(|e| ActionError::Storage(e.to_string()))?
-    .map_err(file_error)?;
-    let mut file = tokio::fs::File::from_std(file);
-    let mut len = 0;
-    while let Some(bytes) = response.chunk().await.map_err(http_error)? {
-        if bytes.len() > limit - len {
-            return Err(too_large());
+impl RemoteImages {
+    pub(super) fn new(store: Store, tasks: ImageTasks) -> Self {
+        let budget_bytes = super::DEFAULT_IMAGE_MEMORY_BUDGET_MIB * 1024 * 1024;
+        Self {
+            store,
+            tasks,
+            ttl: super::DEFAULT_IMAGE_URL_TTL,
+            direct: Arc::default(),
+            proxy: None,
+            force_domains: Arc::default(),
+            budget_bytes,
+            budget: Arc::new(Semaphore::new(budget_bytes / MEMORY_UNIT)),
+            prefix_slots: Arc::new(Semaphore::new(32)),
+            downloads: Flights::default(),
+            probes: Flights::default(),
         }
-        len += bytes.len();
-        file.write_all(&bytes).await.map_err(file_error)?;
     }
-    file.flush().await.map_err(file_error)?;
-    let file = file.into_std().await;
-    tokio::task::spawn_blocking(move || inspect(file, path))
-        .await
-        .map_err(|e| ActionError::Storage(e.to_string()))?
-}
 
-fn inspect(file: std::fs::File, path: TempPath) -> Result<RemoteImage, ActionError> {
-    use imagesize::ImageType;
-    let invalid =
-        |e| ActionError::BadParam(format!("cannot read downloaded image dimensions: {e}"));
-    let mut reader = BufReader::new(file);
-    reader.rewind().map_err(file_error)?;
-    let kind = imagesize::image_type(reader.fill_buf().map_err(file_error)?).map_err(invalid)?;
-    let size = kind.reader_size(&mut reader).map_err(invalid)?;
-    let (Ok(width), Ok(height)) = (u32::try_from(size.width), u32::try_from(size.height)) else {
-        return Err(ActionError::BadParam(
-            "image dimensions exceed the supported range".into(),
-        ));
-    };
-    if width == 0 || height == 0 {
-        return Err(ActionError::BadParam(
-            "image has zero width or height".into(),
+    pub(super) fn configure(
+        &mut self,
+        proxy: Option<reqwest::Proxy>,
+        domains: Vec<String>,
+        budget_bytes: usize,
+        ttl: i64,
+    ) {
+        self.ttl = ttl;
+        self.proxy = proxy.map(|proxy| client_builder(Some(proxy)).build().map_err(http_error));
+        self.force_domains = domains.into();
+        self.budget_bytes = budget_bytes;
+        self.budget = Arc::new(Semaphore::new(budget_bytes / MEMORY_UNIT));
+    }
+
+    pub(super) fn resolve_host(&mut self, host: &str, address: std::net::SocketAddr) {
+        self.direct = Arc::new(OnceLock::from(
+            client_builder(None)
+                .resolve(host, address)
+                .build()
+                .map_err(http_error),
         ));
     }
-    let file_name = match kind {
-        ImageType::Png => "image.png",
-        ImageType::Jpeg => "image.jpg",
-        ImageType::Gif => "image.gif",
-        ImageType::Webp => "image.webp",
-        ImageType::Bmp => "image.bmp",
-        ImageType::Ico => "image.ico",
-        ImageType::Tiff => "image.tiff",
-        ImageType::Jxl => "image.jxl",
-        ImageType::Heif(imagesize::Compression::Av1) => "image.avif",
-        ImageType::Heif(_) => "image.heif",
-        _ => "image.bin",
-    };
-    Ok(RemoteImage {
-        path,
-        file_name,
-        dimensions: (width, height),
-    })
-}
 
-impl RemoteImage {
-    pub(super) async fn upload(
+    pub(super) fn uses_material(&self, url: &str) -> Result<bool, ActionError> {
+        let url = parse_url(url)?;
+        if direct_host(&url) {
+            return Ok(true);
+        }
+        let Some(Host::Domain(host)) = url.host() else {
+            return Ok(false);
+        };
+        let host = host.trim_end_matches('.');
+        Ok(self
+            .force_domains
+            .iter()
+            .any(|domain| match domain.strip_prefix("*.") {
+                Some(suffix) => host
+                    .strip_suffix(suffix)
+                    .and_then(|prefix| prefix.strip_suffix('.'))
+                    .is_some_and(|subdomain| !subdomain.is_empty()),
+                None => host == domain,
+            }))
+    }
+
+    async fn get(&self, mut url: Url, prefix: bool) -> Result<Response, ActionError> {
+        let started = Instant::now();
+        for hop in 0..=MAX_REDIRECTS {
+            let proxy = self.proxy.as_ref().filter(|_| !direct_host(&url));
+            let client = match proxy {
+                Some(client) => client,
+                None => self
+                    .direct
+                    .get_or_init(|| client_builder(None).build().map_err(http_error)),
+            }
+            .as_ref()
+            .map_err(Clone::clone)?;
+            let host = url.host_str().unwrap_or_default().to_owned();
+            let mut request = client
+                .get(url.clone())
+                .timeout(REQUEST_TIMEOUT.saturating_sub(started.elapsed()));
+            if prefix {
+                request = request.header(RANGE, "bytes=0-65535");
+            }
+            let result = request.send().await;
+            tracing::debug!(
+                host,
+                proxy_used = proxy.is_some(),
+                prefix,
+                hop,
+                http_status = result
+                    .as_ref()
+                    .ok()
+                    .map(|response| response.status().as_u16()),
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                "image source GET"
+            );
+            let response = result.map_err(http_error)?;
+            if !matches!(response.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
+                return Ok(response);
+            }
+            if hop == MAX_REDIRECTS {
+                return Err(ActionError::BadParam("too many image redirects".into()));
+            }
+            let location = response
+                .headers()
+                .get(LOCATION)
+                .and_then(|value| value.to_str().ok())
+                .ok_or_else(|| {
+                    ActionError::BadParam("image redirect omitted a valid Location".into())
+                })?;
+            url = url.join(location).map_err(|error| {
+                ActionError::BadParam(format!("invalid image redirect: {error}"))
+            })?;
+            check_scheme(&url)?;
+        }
+        unreachable!()
+    }
+
+    pub(super) async fn download(&self, url: &str) -> Result<DownloadedImage, ActionError> {
+        self.download_with_prefix(url, None).await
+    }
+
+    async fn download_with_prefix(
         &self,
-        bridge: &super::Bridge,
-        name: Option<&str>,
-    ) -> Result<qbridge_qq::UploadedMediaImage, ActionError> {
-        let data = tokio::fs::read(&self.path).await.map_err(file_error)?;
-        Ok(bridge
-            .qq
-            .upload_media_image(
-                &data,
-                name.unwrap_or(self.file_name),
-                super::markdown_image::content_type(self.file_name),
-            )
-            .await?)
+        url: &str,
+        prepared: Option<PreparedBody>,
+    ) -> Result<DownloadedImage, ActionError> {
+        let state = self.clone();
+        let key = url.to_owned();
+        self.downloads.run(&self.tasks, "download_image", key.clone(), true, move || async move {
+            let host = host_for_log(&key);
+            let started = Instant::now();
+            let result = state.read_full(&key, prepared).await;
+            tracing::debug!(host, bytes = result.as_ref().ok().map(Bytes::len),
+                reason = result.as_ref().err().map(ActionError::message),
+                elapsed_ms = started.elapsed().as_millis() as u64, "image download finished");
+            let body = result?;
+            let image = ImageBytes::new(body);
+            if let Err(error) = state.store.save_downloaded_image(
+                key, image.md5.clone(), image.dimensions, unix_now().saturating_add(state.ttl)
+            ).await {
+                tracing::warn!(host, reason = %error, "could not cache downloaded image metadata");
+            }
+            Ok(image)
+        }).await
     }
+
+    async fn read_full(
+        &self,
+        url: &str,
+        prepared: Option<PreparedBody>,
+    ) -> Result<Bytes, ActionError> {
+        let (mut response, declared, prefix) = match prepared {
+            Some(PreparedBody {
+                response,
+                declared,
+                prefix,
+                tail,
+                slot,
+            }) => (response, declared, Some((prefix, tail, slot))),
+            None => {
+                let response = self.get(parse_url(url)?, false).await?;
+                let declared = response.content_length();
+                (response, declared, None)
+            }
+        };
+        response = response.error_for_status().map_err(http_error)?;
+        if !response.status().is_success() || response.status() == StatusCode::PARTIAL_CONTENT {
+            return Err(ActionError::BadParam(
+                "image source did not return a complete response".into(),
+            ));
+        }
+        if let Some(bytes) = declared.filter(|len| *len > IMAGE_DOWNLOAD_MAX_BYTES as u64) {
+            return Err(ActionError::ImageTooLarge {
+                bytes,
+                limit_bytes: IMAGE_DOWNLOAD_MAX_BYTES,
+            });
+        }
+        let ceiling = self.budget_bytes.min(IMAGE_DOWNLOAD_MAX_BYTES);
+        let reserved = declared.map_or(ceiling, |len| len as usize);
+        if reserved > ceiling {
+            return Err(budget_exceeded());
+        }
+        let permits = reserved.div_ceil(MEMORY_UNIT);
+        if self.budget.available_permits() < permits {
+            tracing::debug!(
+                host = host_for_log(url),
+                bytes = reserved,
+                "waiting for image memory budget"
+            );
+        }
+        let permit = self
+            .budget
+            .clone()
+            .acquire_many_owned(permits as u32)
+            .await
+            .map_err(|_| ActionError::ShuttingDown)?;
+        let mut data = Vec::with_capacity(reserved);
+        if let Some((prefix, tail, slot)) = prefix {
+            append(&mut data, &prefix, reserved, declared.is_some())?;
+            append(&mut data, &tail, reserved, declared.is_some())?;
+            drop(slot);
+        }
+        while let Some(chunk) = response.chunk().await.map_err(http_error)? {
+            append(&mut data, &chunk, reserved, declared.is_some())?;
+        }
+        if declared.is_some_and(|length| length != data.len() as u64) {
+            return Err(incomplete_image());
+        }
+        if data.is_empty() {
+            return Err(ActionError::BadParam("image response is empty".into()));
+        }
+        Ok(Bytes::from_owner(BufferedImage {
+            data,
+            _permit: permit,
+        }))
+    }
+
+    pub(super) async fn probe(&self, url: &str) -> Result<Option<Dimensions>, ActionError> {
+        if let Some(dimensions) = self.store.image_dimensions(url, unix_now()).await? {
+            tracing::debug!(
+                host = host_for_log(url),
+                cache_hit = true,
+                "image dimensions"
+            );
+            return Ok(Some(dimensions));
+        }
+        let state = self.clone();
+        let key = url.to_owned();
+        let result = self
+            .probes
+            .run(
+                &self.tasks,
+                "probe_image",
+                key.clone(),
+                false,
+                move || async move {
+                    if let Some(dimensions) = state.store.image_dimensions(&key, unix_now()).await?
+                    {
+                        return Ok(Some(dimensions));
+                    }
+                    state.probe_uncached(&key).await
+                },
+            )
+            .await?;
+        Ok(**result)
+    }
+
+    async fn probe_uncached(&self, url: &str) -> Result<Option<Dimensions>, ActionError> {
+        // 整图在途时先复用结果。超限的大图仍可能从前缀取得尺寸
+        let mut download_limit_error = None;
+        if let Some(existing) = self.downloads.existing(&url.to_owned()) {
+            match existing.await {
+                Ok(image) => return Ok(image.dimensions),
+                Err(error @ ActionError::ImageTooLarge { .. }) => {
+                    download_limit_error = Some(error)
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        let slot = self
+            .prefix_slots
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| ActionError::ShuttingDown)?;
+        let mut response = self.get(parse_url(url)?, true).await?;
+        let declared = response.content_length();
+        match response.status() {
+            StatusCode::OK | StatusCode::PARTIAL_CONTENT => {}
+            // 有的源站拒绝 Range 请求，此时用普通 GET 回退
+            StatusCode::BAD_REQUEST
+            | StatusCode::FORBIDDEN
+            | StatusCode::METHOD_NOT_ALLOWED
+            | StatusCode::RANGE_NOT_SATISFIABLE
+            | StatusCode::NOT_IMPLEMENTED => {
+                drop(response);
+                drop(slot);
+                if let Some(error) = download_limit_error {
+                    return Err(error);
+                }
+                return Ok(self.download(url).await?.dimensions);
+            }
+            _ => {
+                return Err(response
+                    .error_for_status()
+                    .err()
+                    .map(http_error)
+                    .unwrap_or_else(incomplete_image));
+            }
+        }
+        let mut prefix = Vec::new();
+        let mut tail = Bytes::new();
+        while prefix.len() < PREFIX_BYTES {
+            let Some(chunk) = response.chunk().await.map_err(http_error)? else {
+                break;
+            };
+            let take = (PREFIX_BYTES - prefix.len()).min(chunk.len());
+            prefix.extend_from_slice(&chunk[..take]);
+            if let Some(size) = dimensions(&prefix) {
+                drop(response);
+                drop(slot);
+                let now = unix_now();
+                if let Err(error) = self
+                    .store
+                    .save_probed_dimensions(url.to_owned(), size, now, now.saturating_add(self.ttl))
+                    .await
+                {
+                    tracing::warn!(host = host_for_log(url), reason = %error, "could not cache image dimensions");
+                }
+                return Ok(Some(size));
+            }
+            if take < chunk.len() {
+                tail = chunk.slice(take..);
+            }
+        }
+        if let Some(error) = download_limit_error {
+            return Err(error);
+        }
+        tracing::debug!(
+            host = host_for_log(url),
+            "image probe needs a complete download"
+        );
+        let prepared = (response.status() == StatusCode::OK).then_some(PreparedBody {
+            response,
+            declared,
+            prefix,
+            tail,
+            slot,
+        });
+        Ok(self.download_with_prefix(url, prepared).await?.dimensions)
+    }
+}
+
+struct PreparedBody {
+    response: Response,
+    declared: Option<u64>,
+    prefix: Vec<u8>,
+    tail: Bytes,
+    slot: OwnedSemaphorePermit,
+}
+
+struct BufferedImage {
+    data: Vec<u8>,
+    _permit: OwnedSemaphorePermit,
+}
+
+impl AsRef<[u8]> for BufferedImage {
+    fn as_ref(&self) -> &[u8] {
+        &self.data
+    }
+}
+
+fn append(
+    data: &mut Vec<u8>,
+    chunk: &[u8],
+    reserved: usize,
+    declared: bool,
+) -> Result<(), ActionError> {
+    let bytes = data.len() + chunk.len();
+    if bytes > IMAGE_DOWNLOAD_MAX_BYTES {
+        return Err(ActionError::ImageTooLarge {
+            bytes: bytes as u64,
+            limit_bytes: IMAGE_DOWNLOAD_MAX_BYTES,
+        });
+    }
+    if bytes > reserved {
+        return Err(if declared {
+            incomplete_image()
+        } else {
+            budget_exceeded()
+        });
+    }
+    data.extend_from_slice(chunk);
+    Ok(())
+}
+
+fn budget_exceeded() -> ActionError {
+    ActionError::BadParam("image exceeds the configured download memory budget".into())
+}
+
+fn incomplete_image() -> ActionError {
+    ActionError::BadParam("image response does not match the expected complete body".into())
 }
 
 #[cfg(test)]

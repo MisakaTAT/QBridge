@@ -48,8 +48,10 @@ shards = "auto"
 bind = "127.0.0.1:8080"                    # Webhook 监听地址；容器部署需改为 0.0.0.0:8080
 path = "/qq/webhook"                       # Webhook 回调路径，必须以 / 开头且不超过 128 字节
 
-# ---- 图片下载代理（可选，默认直连。启用时取消段名和其中一行 proxy 的注释）----
+# ---- 图片下载（可选，默认直连。回环和私网 IP 始终直连）----
 # [image_download]
+# force_upload_domains = ["example.com", "*.example.org"] # 在 Markdown 中转存这些域名的图片
+# memory_budget_mib = 512                  # 所有在用的远程图片正文共享此内存预算
 # proxy = "http://127.0.0.1:7890"
 # proxy = "https://proxy.example.com:8443"
 # proxy = "socks5://127.0.0.1:1080"
@@ -66,7 +68,7 @@ path = "/qq/webhook"                       # Webhook 回调路径，必须以 / 
 mode = "hash"                              # 自动 ID 生成方式：hash | sequence
 salt = "qbridge"                           # 哈希盐值（非空），仅 hash 模式使用
 bits = 52                                  # 哈希 ID 位宽（1~63）；默认 52 以兼容 JS 安全整数
-mapping_file = "data/mappings.toml"        # 自定义群号/QQ号独立持久化文件；手动修改后需重启（或 set_restart）生效
+mapping_file = "data/mappings.toml"         # 自定义群号/QQ号独立持久化文件；手动修改后需重启（或 set_restart）生效
 
 # 内置身份映射指令（默认均关闭，可按需开启并自定义命令名；指令回复均为英文）
 # 权限规则：admin_openids 中的管理员可操作群、自己和他人；
@@ -94,9 +96,11 @@ rate_limit_ms = 500                        # _rate_limited 动作执行间隔（
 [cache]
 inbound_ttl_secs = 3600                    # 入站消息缓存时长（秒），不改变 QQ 被动回复窗口
 sent_ttl_secs = 3600                       # 机器人发出消息缓存时长（秒）
-profile_ttl_secs = 600                     # 群成员资料缓存时长（秒）
+profile_ttl_secs = 600                      # 群成员资料缓存时长（秒）
 stream_ttl_secs = 300                      # 单聊流式消息会话空闲超时（秒）
 cleanup_interval_secs = 60                 # 定期清理过期缓存间隔（秒）
+image_url_ttl_secs = 604800                # URL 对应的宽高和内容摘要缓存时长（秒）
+media_image_sync_interval_secs = 43200     # QQ 素材清单同步间隔（秒），启动时立即同步
 
 # ---- 日志 ----
 [logging]
@@ -106,7 +110,7 @@ level = "info"                            # off | error | warn | info | debug | 
 enabled = true                            # 同时写入控制台和文件
 directory = "data/logs"                   # 日志目录
 rotation = "daily"                        # daily 按天 | hourly 按小时（UTC）
-max_files = 7                             # 保留文件数（含当前文件）
+max_files = 7                              # 保留文件数（含当前文件）
 
 # ---- Web 管理面板（可选）----
 # 配置文件不存在时，QBridge 会自动进入 Web 初始化模式（监听 QBRIDGE_WEB_BIND 或 127.0.0.1:5780）。

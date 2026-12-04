@@ -599,6 +599,20 @@ async fn run_scenario(
     )
     .await;
 
+    send(
+        api,
+        conversation,
+        report,
+        "4h 首图带配文（富媒体）",
+        json!([
+            {"type": "image", "data": {"file": image_url}},
+            {"type": "text", "data": {"text": "4h/10 富媒体配文\n这两行应与首图出现在同一条消息中"}}
+        ]),
+        take_passive(&mut passive_left),
+        args,
+    )
+    .await;
+
     // 5. Markdown + 自定义键盘。
     let keyboard = json!({
         "content": {"rows": [{"buttons": [{

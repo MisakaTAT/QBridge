@@ -375,8 +375,8 @@ HTTP API 的动作参数支持 JSON、query 和表单；HTTP POST 上报事件�
 - **profile 缓存**：好友列表和群成员列表会读取昵称/名片缓存，减少重复接口调用。
 - **Web 身份映射**。打开映射页后，可按 OpenID 或数字 ID 搜索已知身份，每页显示 50 条。
 - **大文件**：本地媒体流式读取，按 QQ `upload_prepare`/分片流程上传。
-- **URL 图片**。OneBot 调用方可直接传公网 HTTP(S) URL。QBridge 将图片下载到本地临时文件，用 `imagesize` 读取宽高后上传，随后删除临时文件。Markdown 图片附带实际宽高。下载、尺寸解析或上传失败时，动作返回错误。
-- **图片下载代理**。在 `[image_download]` 下填写一个 `proxy`，或在 Web 管理页的「面板与高级 → 图片下载代理」中设置。此配置仅用于下载 URL 图片，默认直连。代理 URL 可以包含账号密码，也可通过 `proxy = { env = "QBRIDGE_IMAGE_DOWNLOAD_PROXY" }` 读取。代理模式下需由代理限制对内网地址的访问。
+- **URL 图片**。Markdown 默认保留公网图片外链，取得宽高时附上尺寸。回环地址、私网 IP、本地文件以及 `[image_download].force_upload_domains` 匹配的图源使用 QQ 素材引用。远程整图下载在内存中完成，每张最多 20 MB。相同 URL 的并发请求共享下载，正文总预算可用 `memory_budget_mib` 配置。
+- **图片下载代理**。在 `[image_download]` 或 Web 管理页设置 `proxy`。未配置时直连，显式回环地址、私网 IP 和 `localhost` 始终直连。每次重定向按当次 URL 的主机选路。代理认证支持 URL 中的用户名和密码，也可用 `proxy = { env = "QBRIDGE_IMAGE_DOWNLOAD_PROXY" }` 读取。
 
   | 代理类型 | `proxy` 地址示例 |
   | --- | --- |
@@ -388,7 +388,8 @@ HTTP API 的动作参数支持 JSON、query 和表单；HTTP POST 上报事件�
   代理需要认证时，将 `用户名:密码@` 写在主机地址前。例如 `http://proxy-user:proxy-password@127.0.0.1:7890` 或 `socks5h://proxy-user:proxy-password@127.0.0.1:1080`。用户名或密码中的 URL 保留字符需要百分号编码，例如密码 `p@ss` 写成 `p%40ss`。
 
 - **群聊提及**。`[CQ:at,qq=成员ID]` 使用 `<qqbot-at-user id="member_openid" />`，整条消息用 Markdown 发送。`[CQ:at,qq=all]` 使用 `<qqbot-at-everyone />`，单独发送或仅搭配文本时使用文本消息。两种提及都可以与文本、一张或多张图片混排。QBridge 按段顺序发送一条 Markdown 消息，并支持 `reply` 引用。
-- **图片消息**。群聊和私聊的纯单图走富媒体。图片配文字、多图、群聊 `at` 配图按段顺序渲染为一条 Markdown，图片素材每张上限 10 MB。
+- **图片消息**。群聊和私聊的纯单图、首图带配文使用富媒体。文字在图前、多图或群聊 `at` 配图使用 Markdown。富媒体纯单图下载超限时返回错误，首图带配文时用 `[图片过大]` 接上配文发送。Markdown 素材的上限为 10 MB，超限的远程图片原位替换为 `[图片过大]`，占位位于正文末尾时省略尾部换行。
+- **图片缓存**。URL 对应的宽高和内容摘要默认为 7 天。群聊和单聊分别按内容复用富媒体凭据。素材清单启动时同步，默认每 12 小时刷新。时间可在 `[cache]` 中配置。
 - **群成员提及开关**。`[qq].group_member_mentions` 默认为 `true`。设为 `false` 后，包含指定成员 `at` 段的群发送请求返回 `UNSUPPORTED_SEGMENT`。`@全体` 仍可使用。也可在 Web 管理页的「QQ 官方 → 群成员提及」中修改。
 
 ## 已知限制
@@ -412,9 +413,11 @@ HTTP API 的动作参数支持 JSON、query 和表单；HTTP POST 上报事件�
 data/qbridge.sqlite
 ```
 
-数据库保存身份、消息缓存、Gateway 会话和 profile 缓存。
+数据库保存身份、消息缓存、Gateway 会话、profile 缓存和图片缓存。
 
 Beta 阶段只支持当前数据库结构版本。若版本不匹配，QBridge 会提示手动删除数据库。重启后会创建新库，原有消息缓存和自动分配的 ID 随删库清除。
+
+图片缓存更新后的数据库版本为 `20261204`。旧版部署需停止服务，手动删除 `[storage].path` 指向的 SQLite 文件后重启。独立映射文件中的自定义绑定会在启动时重新导入。
 
 ## 开发
 

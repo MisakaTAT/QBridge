@@ -31,6 +31,8 @@ pub enum ReplyContextKind {
 #[derive(Debug, Clone, PartialEq)]
 pub enum ActionError {
     BadParam(String),
+    ImageTooLarge { bytes: u64, limit_bytes: usize },
+    LocalImageChanged,
     UnknownAction,
     Unsupported(UnsupportedKind),
     NotFound(NotFoundKind),
@@ -47,7 +49,7 @@ pub enum ActionError {
 impl ActionError {
     pub fn retcode(&self) -> i64 {
         match self {
-            Self::BadParam(_) => 1400,
+            Self::BadParam(_) | Self::ImageTooLarge { .. } | Self::LocalImageChanged => 1400,
             Self::UnknownAction => 1404,
             Self::Unsupported(_) => 100,
             Self::NotFound(_) => 101,
@@ -69,7 +71,9 @@ impl ActionError {
 
     pub fn reason(&self) -> &'static str {
         match self {
-            Self::BadParam(_) => "BAD_PARAMETER",
+            Self::BadParam(_) | Self::ImageTooLarge { .. } | Self::LocalImageChanged => {
+                "BAD_PARAMETER"
+            }
             Self::UnknownAction => "UNKNOWN_ACTION",
             Self::Unsupported(kind) => match kind {
                 UnsupportedKind::Action => "UNSUPPORTED_ACTION",
@@ -118,6 +122,10 @@ impl ActionError {
     pub fn message(&self) -> String {
         match self {
             Self::BadParam(message) => message.clone(),
+            Self::ImageTooLarge { limit_bytes, .. } => {
+                format!("image exceeds the {} MB limit", limit_bytes / 1_000_000)
+            }
+            Self::LocalImageChanged => "local image changed while being read or uploaded".into(),
             Self::UnknownAction => "unknown action".into(),
             Self::Unsupported(kind) => match kind {
                 UnsupportedKind::Action => "this action is not supported".into(),
@@ -132,7 +140,7 @@ impl ActionError {
                     "this message segment option is not supported".into()
                 }
                 UnsupportedKind::ForwardMedia => {
-                    "forward messages only support public image URLs".into()
+                    "cached forward images require an HTTP(S) URL or QQ material reference".into()
                 }
             },
             Self::NotFound(kind) => match kind {

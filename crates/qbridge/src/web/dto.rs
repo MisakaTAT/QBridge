@@ -2,9 +2,9 @@
 
 use crate::config::{
     CacheConfig, Config, EnvRef, ForwardWsConfig, HttpConfig, HttpPostConfig,
-    IdentityCommandsConfig, IdentityConfig, IdentityMode, ImageDownloadConfig, IntentName, Limits,
-    MessageFormatConfig, QqConfig, QqSource, ReverseRole, ReverseWsConfig, Secret, ShardMode,
-    ShardSetting, StorageConfig, WebConfig, WebhookConfig,
+    IdentityCommandsConfig, IdentityConfig, IdentityMode, IntentName, Limits, MessageFormatConfig,
+    QqConfig, QqSource, ReverseRole, ReverseWsConfig, Secret, ShardMode, ShardSetting,
+    StorageConfig, WebConfig, WebhookConfig,
 };
 use serde::{Deserialize, Serialize};
 use std::{net::SocketAddr, path::PathBuf};
@@ -87,6 +87,8 @@ pub struct ConfigDto {
     pub http_post: Vec<HttpPostDto>,
     pub qq: QqDto,
     pub image_download_proxy: Option<SecretField>,
+    pub image_force_upload_domains: Option<Vec<String>>,
+    pub image_memory_budget_mib: Option<usize>,
     pub storage_path: String,
     pub identity: IdentityDto,
     pub limits: Limits,
@@ -213,6 +215,21 @@ impl ConfigDto {
                     .as_ref()
                     .and_then(|settings| settings.proxy.as_ref()),
             )),
+            image_force_upload_domains: Some(
+                config
+                    .image_download
+                    .as_ref()
+                    .map(|settings| settings.force_upload_domains.clone())
+                    .unwrap_or_default(),
+            ),
+            image_memory_budget_mib: Some(
+                config
+                    .image_download
+                    .as_ref()
+                    .map_or(crate::bridge::DEFAULT_IMAGE_MEMORY_BUDGET_MIB, |settings| {
+                        settings.memory_budget_mib
+                    }),
+            ),
             storage_path: config.storage.path.to_string_lossy().into_owned(),
             identity: IdentityDto {
                 mode: config.identity.mode,
@@ -287,13 +304,24 @@ impl ConfigDto {
             .secret
             .into_secret(existing.map(|cfg| &cfg.qq.secret), "qq.secret")?
             .ok_or_else(|| "qq.secret is required".to_owned())?;
-        let existing_proxy = existing
-            .and_then(|cfg| cfg.image_download.as_ref())
-            .and_then(|settings| settings.proxy.as_ref());
+        let existing_image_download = existing.and_then(|cfg| cfg.image_download.as_ref());
+        let existing_proxy = existing_image_download.and_then(|settings| settings.proxy.as_ref());
         let image_download_proxy = match self.image_download_proxy {
             Some(field) => field.into_secret(existing_proxy, "image_download.proxy")?,
             None => existing_proxy.cloned(),
         };
+        let mut image_download = existing_image_download.cloned().unwrap_or_default();
+        image_download.proxy = image_download_proxy;
+        if let Some(domains) = self.image_force_upload_domains {
+            image_download.force_upload_domains = domains;
+        }
+        if let Some(budget) = self.image_memory_budget_mib {
+            image_download.memory_budget_mib = budget;
+        }
+        let image_download = (image_download.proxy.is_some()
+            || !image_download.force_upload_domains.is_empty()
+            || image_download.memory_budget_mib != crate::bridge::DEFAULT_IMAGE_MEMORY_BUDGET_MIB)
+            .then_some(image_download);
         let shards = match self.qq.shard_mode.as_str() {
             "auto" => ShardSetting::Mode(ShardMode::Auto),
             "count" => ShardSetting::Count(self.qq.shard_count),
@@ -350,8 +378,7 @@ impl ConfigDto {
                 secret: qq_secret,
                 webhook,
             },
-            image_download: image_download_proxy
-                .map(|proxy| ImageDownloadConfig { proxy: Some(proxy) }),
+            image_download,
             storage: StorageConfig {
                 path: PathBuf::from(self.storage_path.trim()),
             },

@@ -117,7 +117,7 @@ async fn uploads_a_remote_image_once_across_nested_and_cached_nodes() {
     let store = memory_store();
     let service = service().await;
     let bridge = service.bridge(store.clone());
-    let image_url = service.image_url().replacen("http://", "hTtP://", 1);
+    let image_url = format!("{}/image", service.base).replacen("http://", "hTtP://", 1);
     service.fake.respond_to(
         "/v2/media-images/prepare",
         200,

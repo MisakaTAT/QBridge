@@ -690,7 +690,7 @@ async fn delete_media_image(
         .and_then(Value::as_str)
         .filter(|id| !id.is_empty())
         .ok_or_else(|| ActionError::BadParam("image_id is required".into()))?;
-    bridge.qq.delete_media_image(image_id).await?;
+    bridge.materials.delete_explicit(image_id).await?;
     Ok(Value::Null)
 }
 
@@ -703,68 +703,50 @@ async fn upload_media_image(
         .and_then(Value::as_str)
         .filter(|file| !file.is_empty())
         .ok_or_else(|| ActionError::BadParam("file is required".into()))?;
-    let override_name = params
+    let name = params
         .get("name")
         .and_then(Value::as_str)
-        .filter(|name| !name.trim().is_empty())
-        .map(str::to_owned);
-    if super::remote_image::is_http_url(file) {
-        let image = super::remote_image::download(
-            &bridge.image_http()?,
-            file,
-            qbridge_qq::limits::MARKDOWN_IMAGE_MAX_BYTES,
-        )
-        .await?;
-        let uploaded = image.upload(bridge, override_name.as_deref()).await?;
-        return Ok(serde_json::to_value(uploaded).unwrap_or(Value::Null));
-    }
-    let (data, default_name) = if let Some(encoded) = file.strip_prefix("base64://") {
+        .filter(|name| !name.trim().is_empty());
+    let uploaded = if super::remote_image::is_http_url(file) {
+        let image = bridge.remote_images.download(file).await?;
+        super::markdown_image::check_download_size(&image)?;
+        bridge
+            .materials
+            .upload_explicit(&image, name.unwrap_or(image.file_name))
+            .await?
+    } else if let Some(encoded) = file.strip_prefix("base64://") {
         let data = STANDARD.decode(encoded).map_err(|error| {
             ActionError::BadParam(format!("invalid media image base64: {error}"))
         })?;
-        (data, "image.png".to_owned())
+        let image = super::remote_image::ImageBytes::new(data.into());
+        bridge
+            .materials
+            .upload_explicit(&image, name.unwrap_or(image.file_name))
+            .await?
     } else if let Some(rest) = file.strip_prefix("file://") {
         let path = url::Url::parse(file)
             .ok()
             .and_then(|url| url.to_file_path().ok())
             .unwrap_or_else(|| std::path::PathBuf::from(rest));
-        let name = path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or("image.png")
-            .to_owned();
-        let data = tokio::fs::read(&path).await.map_err(|error| {
-            ActionError::BadParam(format!("cannot read media image file: {error}"))
-        })?;
-        (data, name)
+        let file_name = name
+            .or_else(|| path.file_name().and_then(|name| name.to_str()))
+            .unwrap_or("image.png");
+        let image = bridge
+            .local_images
+            .load(
+                &bridge.image_tasks,
+                &path,
+                qbridge_qq::limits::MARKDOWN_IMAGE_MAX_BYTES,
+            )
+            .await?;
+        let super::local_image::LocalImage::Memory(image) = &**image else {
+            unreachable!()
+        };
+        bridge.materials.upload_explicit(image, file_name).await?
     } else {
         return Err(ActionError::BadParam(
             "upload_media_image file must use HTTP(S), base64:// or file://".into(),
         ));
     };
-    if data.is_empty() || data.len() > 10_000_000 {
-        return Err(ActionError::BadParam(
-            "media image must be between 1 byte and 10 MB".into(),
-        ));
-    }
-    let file_name = override_name.unwrap_or(default_name);
-    let content_type = media_image_content_type(&file_name);
-    let uploaded = bridge
-        .qq
-        .upload_media_image(&data, &file_name, content_type)
-        .await?;
     Ok(serde_json::to_value(uploaded).unwrap_or(Value::Null))
-}
-
-fn media_image_content_type(file_name: &str) -> &'static str {
-    let lower = file_name.to_ascii_lowercase();
-    if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
-        "image/jpeg"
-    } else if lower.ends_with(".gif") {
-        "image/gif"
-    } else if lower.ends_with(".webp") {
-        "image/webp"
-    } else {
-        "image/png"
-    }
 }

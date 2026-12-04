@@ -2,6 +2,7 @@
 
 use crate::error::{ActionError, UnsupportedKind};
 use base64::{Engine, engine::general_purpose::STANDARD};
+use bytes::Bytes;
 use qbridge_ob11::{AtTarget, Media, Message, Node, Segment, Target};
 use qbridge_qq::{Ark, ArkKv, Keyboard, KeyboardContent, Markdown, MarkdownParam};
 use serde_json::{Map, Value};
@@ -120,7 +121,7 @@ impl MediaKind {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MediaSource {
     Url(String),
-    Base64(String),
+    Bytes(Bytes),
     File(PathBuf),
 }
 
@@ -384,10 +385,17 @@ pub fn plan(
             ));
         }
         Body::Media { media, text }
-    } else if has_images
-        && text.len() == 1
-        && let Some(TextPart::Image { source, file_name }) = text.pop()
+    } else if matches!(text.first(), Some(TextPart::Image { .. }))
+        && text.iter().skip(1).all(|part| {
+            !matches!(
+                part,
+                TextPart::Image { .. } | TextPart::At(_) | TextPart::AtAll
+            )
+        })
     {
+        let TextPart::Image { source, file_name } = text.remove(0) else {
+            unreachable!()
+        };
         Body::Media {
             media: MediaPlan {
                 kind: MediaKind::Image,
@@ -476,20 +484,21 @@ fn media_source(kind: MediaKind, media: &Media) -> Result<(MediaSource, String),
         } else {
             kind.default_name()
         };
-        return Ok((MediaSource::Base64(encoded.to_owned()), file_name.into()));
+        return Ok((MediaSource::Bytes(bytes.into()), file_name.into()));
     }
-    let url = match (Url::parse(&media.file), kind, media.url.as_deref()) {
+    let (url, original) = match (Url::parse(&media.file), kind, media.url.as_deref()) {
         (Err(url::ParseError::RelativeUrlWithoutBase), MediaKind::Image, Some(remote)) => {
             let url = Url::parse(remote)
                 .map_err(|error| ActionError::BadParam(format!("invalid image URL: {error}")))?;
             if !matches!(url.scheme(), "http" | "https") {
                 return Err(ActionError::BadParam("image URL must use HTTP(S)".into()));
             }
-            url
+            (url, remote)
         }
-        (parsed, _, _) => {
-            parsed.map_err(|error| ActionError::BadParam(format!("invalid media URL: {error}")))?
-        }
+        (parsed, _, _) => (
+            parsed.map_err(|error| ActionError::BadParam(format!("invalid media URL: {error}")))?,
+            media.file.as_str(),
+        ),
     };
     if !url.username().is_empty() || url.password().is_some() || url.fragment().is_some() {
         return Err(ActionError::BadParam(
@@ -498,7 +507,11 @@ fn media_source(kind: MediaKind, media: &Media) -> Result<(MediaSource, String),
     }
     match url.scheme() {
         "http" | "https" if url.host_str().is_some() => Ok((
-            MediaSource::Url(url.to_string()),
+            MediaSource::Url(if kind == MediaKind::Image {
+                original.to_owned()
+            } else {
+                url.to_string()
+            }),
             kind.default_name().into(),
         )),
         "file" if url.host_str().is_none() && url.query().is_none() => {

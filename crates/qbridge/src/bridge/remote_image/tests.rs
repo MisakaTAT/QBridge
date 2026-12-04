@@ -8,9 +8,23 @@ use axum::{
     routing::get,
 };
 use futures_util::stream;
-use tokio::io::AsyncReadExt;
+use std::io;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const PNG: &[u8] = include_bytes!("../../../examples/assets/test.png");
+
+fn downloader(proxy: Option<reqwest::Proxy>) -> RemoteImages {
+    let store = Store::open(std::path::Path::new(":memory:"), "app").unwrap();
+    let mut images = RemoteImages::new(store, ImageTasks::default());
+    images.configure(
+        proxy,
+        vec!["*.example.test".into()],
+        64 * 1024 * 1024,
+        604_800,
+    );
+    images
+}
 
 #[tokio::test]
 async fn downloads_via_an_authenticated_http_proxy() {
@@ -28,11 +42,11 @@ async fn downloads_via_an_authenticated_http_proxy() {
     );
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let proxy = reqwest::Proxy::all(format!("http://user:p%40ss@{address}")).unwrap();
-    let client = client_builder(Some(proxy)).build().unwrap();
+    let images = downloader(Some(proxy));
 
-    let image = download(&client, IMAGE_URL, PNG.len()).await.unwrap();
-    assert_eq!(image.dimensions, (64, 64));
-    assert_eq!(tokio::fs::read(&image.path).await.unwrap(), PNG);
+    let image = images.download(IMAGE_URL).await.unwrap();
+    assert_eq!(image.dimensions, Some((64, 64)));
+    assert_eq!(image.bytes, PNG);
     server.abort();
 }
 
@@ -80,63 +94,161 @@ async fn downloads_via_authenticated_socks5h_with_proxy_side_dns() {
         stream.write_all(PNG).await.unwrap();
     });
     let proxy = reqwest::Proxy::all(format!("socks5h://user:p%40ss@{address}")).unwrap();
-    let client = client_builder(Some(proxy)).build().unwrap();
+    let images = downloader(Some(proxy));
 
-    let image = download(&client, "http://images.example.test/image", PNG.len())
+    let image = images
+        .download("http://images.example.test/image")
         .await
         .unwrap();
-    assert_eq!(image.dimensions, (64, 64));
+    assert_eq!(image.dimensions, Some((64, 64)));
     server.await.unwrap();
 }
 
 #[tokio::test]
-async fn enforces_download_bounds_and_removes_the_temporary_file() {
-    let bytes = PNG;
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
+async fn enforces_download_limits_for_known_and_streamed_lengths() {
     let app = Router::new()
-        .route("/image", get(move || async move { bytes }))
-        .route("/bad", get(|| async { "not an image" }))
+        .route(
+            "/exact",
+            get(|| async { Bytes::from(vec![0; IMAGE_DOWNLOAD_MAX_BYTES]) }),
+        )
+        .route(
+            "/large",
+            get(|| async { Bytes::from(vec![0; IMAGE_DOWNLOAD_MAX_BYTES + 1]) }),
+        )
         .route(
             "/chunks",
-            get(move || async move {
+            get(|| async {
                 Body::from_stream(stream::iter([
-                    Ok::<_, io::Error>(Bytes::from_static(bytes)),
-                    Ok(Bytes::from_static(bytes)),
+                    Ok::<_, io::Error>(Bytes::from(vec![0; IMAGE_DOWNLOAD_MAX_BYTES])),
+                    Ok(Bytes::from_static(b"x")),
                 ]))
             }),
-        )
-        .route("/redirect", get(|| async { Redirect::temporary("/image") }))
-        .route(
-            "/local",
-            get(|| async { Redirect::temporary("http://127.0.0.1/private") }),
         );
-    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    let client = client_builder(None)
-        .resolve("images.test", addr)
-        .build()
-        .unwrap();
-    let base = format!("http://images.test:{}", addr.port());
-    let image = download(&client, &format!("{base}/redirect"), bytes.len())
-        .await
-        .unwrap();
-    let path = image.path.to_path_buf();
-    assert_eq!(image.dimensions, (64, 64));
-    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    let (base, server) = serve(app).await;
+    let images = downloader(None);
+    let image = images.download(&format!("{base}/exact")).await.unwrap();
+    assert_eq!(image.bytes.len(), IMAGE_DOWNLOAD_MAX_BYTES);
     drop(image);
-    assert!(!path.exists());
-    for (route, limit, reason) in [
-        ("chunks", bytes.len(), "upload limit"),
-        ("image", 1, "upload limit"),
-        ("bad", 100, "dimensions"),
-        ("absent", 100, "404"),
-        ("local", 100, "public HTTP(S)"),
-    ] {
-        let result = download(&client, &format!("{base}/{route}"), limit).await;
+    for route in ["large", "chunks"] {
+        let url = format!("{base}/{route}");
+        let result = images.download(&url).await;
         assert!(
-            matches!(result, Err(ActionError::BadParam(ref e)) if e.contains(reason)),
-            "{route}"
+            matches!(result, Err(ActionError::ImageTooLarge { bytes, limit_bytes: IMAGE_DOWNLOAD_MAX_BYTES }) if bytes == IMAGE_DOWNLOAD_MAX_BYTES as u64 + 1)
+        );
+        assert!(
+            images
+                .store
+                .image_md5(&url, unix_now())
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            images
+                .store
+                .image_dimensions(&url, unix_now())
+                .await
+                .unwrap()
+                .is_none()
         );
     }
     server.abort();
+}
+
+#[tokio::test]
+async fn switches_from_proxy_to_direct_on_redirect_without_forwarding_credentials() {
+    let origin = Router::new().route(
+        "/image",
+        get(|request: Request| async move {
+            assert!(!request.headers().contains_key(PROXY_AUTHORIZATION));
+            PNG
+        }),
+    );
+    let (base, direct) = serve(origin).await;
+    let target = format!("{base}/image");
+    let proxy = Router::new().route(
+        "/image",
+        get(move |request: Request| {
+            let target = target.clone();
+            async move {
+                assert_eq!(request.headers()[PROXY_AUTHORIZATION], "Basic dXNlcjpwQHNz");
+                Redirect::temporary(&target)
+            }
+        }),
+    );
+    let (base, proxy_task) = serve(proxy).await;
+    let proxy = reqwest::Proxy::all(base.replace("http://", "http://user:p%40ss@")).unwrap();
+    let images = downloader(Some(proxy));
+    assert_eq!(
+        images
+            .download("http://images.example.test/image")
+            .await
+            .unwrap()
+            .bytes,
+        PNG
+    );
+    for (url, expected) in [
+        ("http://192.168.1.20:8080/image", true),
+        ("http://localhost:8080/image", true),
+        ("http://[::1]/image", true),
+        ("http://sub.example.test./image", true),
+        ("http://example.test/image", false),
+        ("http://example.test.other/image", false),
+    ] {
+        assert_eq!(images.uses_material(url).unwrap(), expected);
+    }
+    direct.abort();
+    proxy_task.abort();
+}
+
+#[tokio::test]
+async fn reuses_the_complete_response_when_a_probe_needs_more_than_the_prefix() {
+    let mut jpeg = vec![0xff, 0xd8];
+    for marker in [0xe0, 0xe1] {
+        jpeg.extend([0xff, marker, 0x9c, 0x42]);
+        jpeg.resize(jpeg.len() + 40_000, 0);
+    }
+    jpeg.extend([
+        0xff, 0xc0, 0, 0x0b, 8, 0, 32, 0, 48, 1, 1, 0x11, 0, 0xff, 0xd9,
+    ]);
+    assert_eq!(dimensions(&jpeg[..PREFIX_BYTES]), None);
+    let count = Arc::new(AtomicUsize::new(0));
+    let app = Router::new().route(
+        "/image",
+        get({
+            let count = count.clone();
+            let jpeg = Bytes::from(jpeg);
+            move |request: Request| {
+                let count = count.clone();
+                let jpeg = jpeg.clone();
+                async move {
+                    count.fetch_add(1, Ordering::Relaxed);
+                    assert_eq!(request.headers()[RANGE], "bytes=0-65535");
+                    jpeg
+                }
+            }
+        }),
+    );
+    let (base, server) = serve(app).await;
+    let images = downloader(None);
+    let url = format!("{base}/image");
+    assert_eq!(images.probe(&url).await.unwrap(), Some((48, 32)));
+    assert_eq!(images.probe(&url).await.unwrap(), Some((48, 32)));
+    assert_eq!(count.load(Ordering::Relaxed), 1);
+    assert!(
+        images
+            .store
+            .image_md5(&url, unix_now())
+            .await
+            .unwrap()
+            .is_some()
+    );
+    server.abort();
+}
+
+async fn serve(app: Router) -> (String, tokio::task::JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (base, server)
 }

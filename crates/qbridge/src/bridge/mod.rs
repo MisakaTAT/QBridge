@@ -3,14 +3,18 @@
 pub mod commands;
 pub mod events;
 pub mod extension;
+mod flight;
 pub mod forward;
 pub mod group;
+mod local_image;
 mod markdown;
 mod markdown_image;
+mod materials;
 pub(crate) mod notices;
 pub mod plan;
 pub mod query;
 mod remote_image;
+mod rich_image;
 pub mod send;
 
 pub use commands::IdentityCommandOptions;
@@ -86,6 +90,10 @@ pub const DEFAULT_INBOUND_CACHE_TTL: i64 = 3600;
 pub const DEFAULT_PROFILE_CACHE_TTL: i64 = 600;
 /// 默认单聊流式消息会话空闲超时（秒）。
 pub const DEFAULT_STREAM_SESSION_TTL: i64 = 300;
+/// 默认远程图片 URL 缓存时长（秒）
+pub const DEFAULT_IMAGE_URL_TTL: i64 = 7 * 24 * 60 * 60;
+/// 默认远程图片正文内存预算（MiB）
+pub const DEFAULT_IMAGE_MEMORY_BUDGET_MIB: usize = 512;
 
 /// 桥接层可配置缓存与会话生命周期策略。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -108,7 +116,11 @@ impl Default for CachePolicy {
 }
 
 pub struct Bridge {
-    image_client: std::sync::OnceLock<Result<reqwest::Client, ActionError>>,
+    image_tasks: flight::ImageTasks,
+    remote_images: remote_image::RemoteImages,
+    local_images: local_image::LocalImages,
+    materials: Arc<materials::Materials>,
+    rich_images: rich_image::RichImages,
     pub(crate) qq: Arc<Client>,
     group_member_mentions: bool,
     pub(crate) store: Store,
@@ -118,6 +130,12 @@ pub struct Bridge {
     pub(crate) streams: StreamManager,
     pub(crate) identity_commands: IdentityCommandOptions,
     pub(crate) mapping_file: Option<PathBuf>,
+}
+
+impl Drop for Bridge {
+    fn drop(&mut self) {
+        self.image_tasks.cancel();
+    }
 }
 
 #[derive(Clone)]
@@ -192,10 +210,19 @@ impl Bridge {
         online: Arc<AtomicBool>,
         cache: CachePolicy,
     ) -> Self {
+        let image_tasks = flight::ImageTasks::default();
         Self {
+            remote_images: remote_image::RemoteImages::new(store.clone(), image_tasks.clone()),
+            local_images: local_image::LocalImages::default(),
+            materials: Arc::new(materials::Materials::new(
+                store.clone(),
+                qq.clone(),
+                image_tasks.clone(),
+            )),
+            rich_images: rich_image::RichImages::default(),
+            image_tasks,
             qq,
             group_member_mentions: true,
-            image_client: Default::default(),
             store,
             self_id,
             state: BotState::new(online),
@@ -208,35 +235,28 @@ impl Bridge {
 
     /// 使用指定的网络地址解析图片服务域名。
     pub fn with_image_host(mut self, host: &str, address: std::net::SocketAddr) -> Self {
-        let client = remote_image::client_builder(None)
-            .resolve(host, address)
-            .build()
-            .map_err(qbridge_qq::diagnostics::http)
-            .map_err(ActionError::BadParam);
-        self.image_client = client.into();
+        self.remote_images.resolve_host(host, address);
         self
     }
 
-    pub(crate) fn with_image_proxy(mut self, proxy: Option<reqwest::Proxy>) -> Self {
-        if let Some(proxy) = proxy {
-            self.image_client = remote_image::client_builder(Some(proxy))
-                .build()
-                .map_err(qbridge_qq::diagnostics::http)
-                .map_err(ActionError::BadParam)
-                .into();
-        }
+    pub(crate) fn with_image_download(
+        mut self,
+        proxy: Option<reqwest::Proxy>,
+        domains: Vec<String>,
+        budget_bytes: usize,
+        url_ttl_secs: i64,
+    ) -> Self {
+        self.remote_images
+            .configure(proxy, domains, budget_bytes, url_ttl_secs);
         self
     }
 
-    fn image_http(&self) -> Result<reqwest::Client, ActionError> {
-        self.image_client
-            .get_or_init(|| {
-                remote_image::client_builder(None)
-                    .build()
-                    .map_err(qbridge_qq::diagnostics::http)
-                    .map_err(ActionError::BadParam)
-            })
-            .clone()
+    pub(crate) async fn sync_image_materials(&self) -> Result<(), ActionError> {
+        self.materials.refresh().await
+    }
+
+    pub(crate) async fn stop_image_tasks(&self) {
+        self.image_tasks.stop().await;
     }
 
     pub fn with_group_member_mentions(mut self, enabled: bool) -> Self {

@@ -6,6 +6,7 @@ use crate::{
         plan::{
             self, Body, MediaKind, MediaPlan, MediaSource, Plan, StreamState, TextFormat, TextPart,
         },
+        remote_image::host_for_log,
     },
     error::{ActionError, NotFoundKind, UnsupportedKind},
     store::Conversation,
@@ -288,6 +289,7 @@ enum ResolvedBody {
     Media {
         media: MediaPlan,
         text: String,
+        has_caption: bool,
     },
     Markdown {
         markdown: Markdown,
@@ -354,6 +356,7 @@ async fn resolve(
         }
         Body::Media { media, text } => ResolvedBody::Media {
             media,
+            has_caption: !text.is_empty(),
             text: resolve_text(bridge, &text, TextFormat::Plain).await?,
         },
         Body::Markdown { markdown, keyboard } => ResolvedBody::Markdown {
@@ -509,10 +512,18 @@ async fn resolve_text(
             TextPart::Text(value) => text.push_str(value),
             TextPart::AtAll => text.push_str("<qqbot-at-everyone />"),
             TextPart::Image { source, file_name } => {
-                text.push_str(
-                    &markdown_image::resolve(bridge, &mut uploaded_images, source, file_name)
-                        .await?,
-                );
+                match markdown_image::resolve(bridge, &mut uploaded_images, source, file_name).await
+                {
+                    Ok(rendered) => text.push_str(&rendered),
+                    Err(error) => {
+                        let url = match source {
+                            MediaSource::Url(url) => url,
+                            _ => return Err(error),
+                        };
+                        markdown_image::log_replacement(error, "image_segment", url)?;
+                        markdown_image::push_placeholder(&mut text, index + 1 < parts.len());
+                    }
+                }
             }
             TextPart::Avatar(id) => {
                 let openid = bridge
@@ -559,15 +570,9 @@ async fn resolve_text(
 async fn deliver(
     bridge: &Bridge,
     resolved: Resolved,
-    cached_message: Message,
+    mut cached_message: Message,
     now: i64,
 ) -> Result<i32, ActionError> {
-    let file_info = match &resolved.body {
-        ResolvedBody::Media { media, .. } => {
-            Some(upload(bridge, resolved.conversation, &resolved.openid, media).await?)
-        }
-        _ => None,
-    };
     if let ResolvedBody::Stream { state, text } = resolved.body {
         let Peer::User(user) = peer(resolved.conversation, &resolved.openid)? else {
             return Err(ActionError::Unsupported(
@@ -677,13 +682,71 @@ async fn deliver(
         return cached.map(|()| local_id);
     }
     let cache_message = !matches!(&resolved.body, ResolvedBody::InputNotify { .. });
+    let mut used_materials = Vec::new();
     let mut base_outgoing = match resolved.body {
         ResolvedBody::Text(text) => qbridge_qq::OutgoingMessage::text(text),
-        ResolvedBody::Media { text, .. } => qbridge_qq::OutgoingMessage::media(
-            file_info.unwrap_or_default(),
-            (!text.is_empty()).then_some(text),
-        ),
+        ResolvedBody::Media {
+            media,
+            mut text,
+            has_caption,
+        } => {
+            let result = upload(bridge, resolved.conversation, &resolved.openid, &media).await;
+            match result {
+                Ok(file_info) => {
+                    // QQ 会在富媒体图片与配文之间自动换行
+                    if media.kind == MediaKind::Image && text.starts_with('\n') {
+                        text.remove(0);
+                    }
+                    tracing::debug!(msg_type = 7, has_caption, "selected rich media message");
+                    qbridge_qq::OutgoingMessage::media(
+                        file_info,
+                        (!text.is_empty()).then_some(text),
+                    )
+                }
+                Err(error @ ActionError::ImageTooLarge { bytes, limit_bytes }) => {
+                    let host = match &media.source {
+                        MediaSource::Url(url) => host_for_log(url),
+                        _ => String::new(),
+                    };
+                    let scene = match resolved.conversation {
+                        Conversation::Group(_) => "group",
+                        Conversation::Private(_) => "private",
+                    };
+                    if !has_caption {
+                        tracing::error!(
+                            scene,
+                            host,
+                            bytes,
+                            limit_bytes,
+                            "oversized rich image cannot be sent"
+                        );
+                        return Err(error);
+                    }
+                    tracing::warn!(
+                        scene,
+                        host,
+                        bytes,
+                        limit_bytes,
+                        "oversized rich image replaced with text"
+                    );
+                    let placeholder = format!("{}\n", markdown_image::TOO_LARGE);
+                    if let Some(image) = cached_message
+                        .0
+                        .iter_mut()
+                        .find(|part| matches!(part, Segment::Image(_)))
+                    {
+                        *image = Segment::Text(placeholder.clone());
+                    }
+                    qbridge_qq::OutgoingMessage::text(placeholder + &text)
+                }
+                Err(error) => return Err(error),
+            }
+        }
         ResolvedBody::Markdown { markdown, keyboard } => {
+            if let Markdown::Content { content } = &markdown {
+                used_materials = markdown::material_urls(content);
+            }
+            tracing::debug!(msg_type = 2, "selected Markdown message");
             qbridge_qq::OutgoingMessage::markdown(markdown, keyboard)
         }
         ResolvedBody::Card(card) => qbridge_qq::OutgoingMessage::card(card),
@@ -752,6 +815,7 @@ async fn deliver(
         let active_peer = peer(resolved.conversation, &resolved.openid)?;
         bridge.qq.send_message(&active_peer, &base_outgoing).await?
     };
+    bridge.materials.used(used_materials).await;
     if !cache_message {
         return Ok(0);
     }
@@ -799,23 +863,16 @@ async fn upload(
     media: &MediaPlan,
 ) -> Result<String, ActionError> {
     let peer = peer(conversation, openid)?;
+    if media.kind == MediaKind::Image {
+        return bridge.rich_images.upload(bridge, peer, media).await;
+    }
     let source = match &media.source {
-        MediaSource::Url(url) if media.kind == MediaKind::Image => {
-            let image = super::remote_image::download(
-                &bridge.image_http()?,
-                url,
-                limits::CHUNKED_MEDIA_MAX_BYTES,
-            )
-            .await?;
-            return upload_local_file(bridge, &peer, media.kind, image.file_name, &image.path)
-                .await;
-        }
         MediaSource::Url(url) => qbridge_qq::MediaSource::Url {
             url: url.clone(),
             file_name: (media.kind == MediaKind::File).then(|| media.file_name.clone()),
         },
-        MediaSource::Base64(encoded) => qbridge_qq::MediaSource::Data {
-            file_data: encoded.clone(),
+        MediaSource::Bytes(bytes) => qbridge_qq::MediaSource::Data {
+            file_data: STANDARD.encode(bytes),
             file_name: media.file_name.clone(),
         },
         MediaSource::File(path) => {
@@ -874,7 +931,7 @@ async fn upload_local_file(
     file_info(bridge.qq.upload_media(peer, &upload).await?)
 }
 
-fn file_info(uploaded: qbridge_qq::UploadedMedia) -> Result<String, ActionError> {
+pub(super) fn file_info(uploaded: qbridge_qq::UploadedMedia) -> Result<String, ActionError> {
     if uploaded.file_info.is_empty() {
         return Err(ActionError::Platform(qbridge_qq::Error::decode(
             "QQ upload response omitted file_info",

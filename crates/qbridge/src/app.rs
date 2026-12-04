@@ -522,7 +522,8 @@ async fn run_once(
         &config.storage_path,
         &config.qq.app_id,
         config.identity.clone(),
-    )?;
+    )
+    .inspect_err(|error| tracing::error!(path = %config.storage_path.display(), reason = %error, "could not open bridge database"))?;
     let custom_mappings = CustomMappings::load(&config.mapping_file, config.self_id)?;
     store.apply_custom_mappings(&custom_mappings).await?;
     let qq = Arc::new(match (&endpoints.api_base, &endpoints.token_url) {
@@ -543,7 +544,12 @@ async fn run_once(
             config.cache.policy(),
         )
         .with_group_member_mentions(config.qq.group_member_mentions)
-        .with_image_proxy(config.image_download_proxy.clone())
+        .with_image_download(
+            config.image_download_proxy.clone(),
+            config.image_force_upload_domains.clone(),
+            config.image_memory_budget_bytes,
+            config.cache.image_url_ttl_secs,
+        )
         .with_identity_commands(
             config.identity_commands.clone(),
             Some(config.mapping_file.clone()),
@@ -666,6 +672,20 @@ async fn run_once(
             }
         }
     });
+    let material_bridge = bridge.clone();
+    let material_cancel = cancel.clone();
+    let material_interval = config.cache.media_image_sync_interval;
+    let material_task = tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(material_interval);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                biased;
+                _ = material_cancel.cancelled() => break,
+                _ = ticker.tick() => { let _ = material_bridge.sync_image_materials().await; }
+            }
+        }
+    });
     web_manager
         .set_runtime(RuntimeState::Running {
             bridge: bridge.clone(),
@@ -693,6 +713,8 @@ async fn run_once(
     cancel.cancel();
     hub.shutdown();
     let shutdown = async {
+        bridge.stop_image_tasks().await;
+        let _ = material_task.await;
         for task in http_tasks {
             let _ = task.await;
         }

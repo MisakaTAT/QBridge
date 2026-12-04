@@ -4,7 +4,7 @@ use linkify::{LinkFinder, LinkKind};
 use std::{borrow::Cow, fmt::Write};
 
 mod content;
-pub(super) use content::resolve_images;
+pub(super) use content::{material_urls, resolve_images};
 
 const TEXT_SPECIALS: &str = "\\`*_{}[]()#+-.!|~=$";
 

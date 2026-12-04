@@ -142,11 +142,62 @@ pub enum LogRotation {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ImageDownloadConfig {
+    #[serde(default)]
+    pub force_upload_domains: Vec<String>,
+    #[serde(default = "default_image_memory_budget_mib")]
+    pub memory_budget_mib: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proxy: Option<Secret>,
 }
 
+impl Default for ImageDownloadConfig {
+    fn default() -> Self {
+        Self {
+            force_upload_domains: Vec::new(),
+            memory_budget_mib: default_image_memory_budget_mib(),
+            proxy: None,
+        }
+    }
+}
+
+fn default_image_memory_budget_mib() -> usize {
+    crate::bridge::DEFAULT_IMAGE_MEMORY_BUDGET_MIB
+}
+
 impl ImageDownloadConfig {
+    fn resolve_domains(&self) -> Result<Vec<String>, Error> {
+        self.force_upload_domains
+            .iter()
+            .map(|entry| {
+                let entry = entry.trim().trim_end_matches('.');
+                let (prefix, domain) = entry
+                    .strip_prefix("*.")
+                    .map_or(("", entry), |rest| ("*.", rest));
+                if !domain.contains('*')
+                    && let Ok(url::Host::Domain(domain)) = url::Host::parse(domain)
+                    && domain.split('.').all(|part| !part.is_empty())
+                {
+                    return Ok(format!("{prefix}{domain}"));
+                }
+                Err(Error::Invalid(
+                    "image_download.force_upload_domains entries must be hostnames or *.hostname"
+                        .into(),
+                ))
+            })
+            .collect()
+    }
+
+    fn resolve_memory_budget(&self) -> Result<usize, Error> {
+        self.memory_budget_mib
+            .checked_mul(1024 * 1024)
+            .filter(|bytes| *bytes > 0 && bytes / 1024 <= tokio::sync::Semaphore::MAX_PERMITS)
+            .ok_or_else(|| {
+                Error::Invalid(
+                    "image_download.memory_budget_mib must be a positive supported size".into(),
+                )
+            })
+    }
+
     fn resolve_proxy(&self) -> Result<Option<reqwest::Proxy>, Error> {
         let Some(proxy) = &self.proxy else {
             return Ok(None);
@@ -470,6 +521,10 @@ pub struct CacheConfig {
     pub stream_ttl_secs: i64,
     #[serde(default = "default_cleanup_interval_secs")]
     pub cleanup_interval_secs: u64,
+    #[serde(default = "default_image_url_ttl_secs")]
+    pub image_url_ttl_secs: i64,
+    #[serde(default = "default_media_image_sync_interval_secs")]
+    pub media_image_sync_interval_secs: u64,
 }
 
 impl Default for CacheConfig {
@@ -480,6 +535,8 @@ impl Default for CacheConfig {
             profile_ttl_secs: default_profile_ttl_secs(),
             stream_ttl_secs: default_stream_ttl_secs(),
             cleanup_interval_secs: default_cleanup_interval_secs(),
+            image_url_ttl_secs: default_image_url_ttl_secs(),
+            media_image_sync_interval_secs: default_media_image_sync_interval_secs(),
         }
     }
 }
@@ -498,6 +555,14 @@ fn default_profile_ttl_secs() -> i64 {
 
 fn default_stream_ttl_secs() -> i64 {
     DEFAULT_STREAM_SESSION_TTL
+}
+
+fn default_image_url_ttl_secs() -> i64 {
+    crate::bridge::DEFAULT_IMAGE_URL_TTL
+}
+
+fn default_media_image_sync_interval_secs() -> u64 {
+    12 * 60 * 60
 }
 
 fn default_cleanup_interval_secs() -> u64 {
@@ -582,6 +647,8 @@ impl Secret {
 pub struct ResolvedConfig {
     pub qq: ResolvedQq,
     pub image_download_proxy: Option<reqwest::Proxy>,
+    pub image_force_upload_domains: Vec<String>,
+    pub image_memory_budget_bytes: usize,
     pub storage_path: PathBuf,
     pub identity: crate::store::IdentityOptions,
     pub mapping_file: PathBuf,
@@ -643,6 +710,8 @@ pub struct ResolvedCache {
     pub profile_ttl_secs: i64,
     pub stream_ttl_secs: i64,
     pub cleanup_interval: Duration,
+    pub image_url_ttl_secs: i64,
+    pub media_image_sync_interval: Duration,
 }
 
 impl ResolvedCache {
@@ -896,9 +965,11 @@ impl Config {
             || self.cache.profile_ttl_secs <= 0
             || self.cache.stream_ttl_secs <= 0
             || self.cache.cleanup_interval_secs == 0
+            || self.cache.image_url_ttl_secs <= 0
+            || self.cache.media_image_sync_interval_secs == 0
         {
             return Err(Error::Invalid(
-                "cache TTLs and cleanup_interval_secs must be positive".into(),
+                "cache TTLs and intervals must be positive".into(),
             ));
         }
         let mut reverse_ws = Vec::new();
@@ -964,6 +1035,7 @@ impl Config {
                 token: env_web_token(),
             },
         };
+        let image_download = self.image_download.clone().unwrap_or_default();
         Ok(ResolvedConfig {
             logging: self.logging.clone(),
             qq: ResolvedQq {
@@ -975,10 +1047,9 @@ impl Config {
                 shards,
                 webhook: self.qq.webhook.clone(),
             },
-            image_download_proxy: match &self.image_download {
-                Some(image_download) => image_download.resolve_proxy()?,
-                None => None,
-            },
+            image_download_proxy: image_download.resolve_proxy()?,
+            image_force_upload_domains: image_download.resolve_domains()?,
+            image_memory_budget_bytes: image_download.resolve_memory_budget()?,
             storage_path: self.storage.path.clone(),
             identity: crate::store::IdentityOptions {
                 mode: match self.identity.mode {
@@ -1020,6 +1091,10 @@ impl Config {
                 profile_ttl_secs: self.cache.profile_ttl_secs,
                 stream_ttl_secs: self.cache.stream_ttl_secs,
                 cleanup_interval: Duration::from_secs(self.cache.cleanup_interval_secs),
+                image_url_ttl_secs: self.cache.image_url_ttl_secs,
+                media_image_sync_interval: Duration::from_secs(
+                    self.cache.media_image_sync_interval_secs,
+                ),
             },
             web,
         })
