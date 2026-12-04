@@ -55,7 +55,7 @@ flowchart LR
 - 一个已开通 QQ 官方机器人 API 的应用
 - 按需开通 Markdown、群管理、素材上传、群成员等平台权限
 
-部分群成员接口需要 QQ 开放平台额外授权。没有权限时接口会返回平台错误，通常为 `11253 应用无接口访问权限`。
+部分群成员接口需要 QQ 开放平台额外授权，常见权限错误是 `11253 应用无接口访问权限`。
 
 ## 快速开始
 
@@ -95,14 +95,14 @@ target/release/qbridge
 
 在初始化页或主页面把密钥切到「环境变量」模式时，会自动填入对应的默认变量名（`QBRIDGE_QQ_SECRET`、`QBRIDGE_TOKEN`），配置文件中只记录 `{ env = "..." }`。
 
-| 环境变量 | 说明 | 默认值 |
-| --- | --- | --- |
-| `QBRIDGE_WEB_ENABLED` | 配置中省略 `[web]` 段时是否启用面板（`true`/`false`） | `false`（Docker 镜像为 `true`；无配置文件时总是启用） |
-| `QBRIDGE_WEB_BIND` | Web 面板监听地址 | `127.0.0.1:5780`（Docker 镜像为 `0.0.0.0:5780`） |
-| `QBRIDGE_WEB_TOKEN` | 未配置 `[web].token` 时的面板密码或初始密码 | 未设置时随机生成并打印到标准输出 |
-| `QBRIDGE_QQ_SECRET` | `qbridge.example.toml` 和面板默认引用的 QQ `AppSecret` | 无 |
-| `QBRIDGE_TOKEN` | `qbridge.example.toml` 和面板默认引用的 OB11 `access_token` | 无 |
-| `QBRIDGE_POST_SECRET` | `qbridge.example.toml` 默认引用的 HTTP POST 签名密钥 | 无 |
+| 环境变量              | 说明                                                        | 默认值                                                |
+| --------------------- | ----------------------------------------------------------- | ----------------------------------------------------- |
+| `QBRIDGE_WEB_ENABLED` | 配置中省略 `[web]` 段时是否启用面板（`true`/`false`）       | `false`（Docker 镜像为 `true`；无配置文件时总是启用） |
+| `QBRIDGE_WEB_BIND`    | Web 面板监听地址                                            | `127.0.0.1:5780`（Docker 镜像为 `0.0.0.0:5780`）      |
+| `QBRIDGE_WEB_TOKEN`   | 未配置 `[web].token` 时的面板密码或初始密码                 | 未设置时随机生成并打印到标准输出                      |
+| `QBRIDGE_QQ_SECRET`   | `qbridge.example.toml` 和面板默认引用的 QQ `AppSecret`      | 无                                                    |
+| `QBRIDGE_TOKEN`       | `qbridge.example.toml` 和面板默认引用的 OB11 `access_token` | 无                                                    |
+| `QBRIDGE_POST_SECRET` | `qbridge.example.toml` 默认引用的 HTTP POST 签名密钥        | 无                                                    |
 
 ### 手动编写配置文件
 
@@ -118,14 +118,14 @@ target/release/qbridge
 
 下表用 `qbridge` 代表可执行文件。源码构建后用 `target/release/qbridge`；在发布包解压目录中用 `./qbridge`。
 
-| 用途 | 命令 | 说明 |
-| --- | --- | --- |
-| 启动 | `qbridge` | 读取当前目录的 `qbridge.toml`；文件不存在时进入 Web 初始化 |
-| 指定配置启动 | `qbridge --config ./bot.toml` | 使用指定的配置文件 |
-| 检查配置 | `qbridge --check` | 校验配置和所需的环境变量，不连接 QQ，也不启动服务 |
-| 检查指定配置 | `qbridge --check --config ./bot.toml` | 只校验指定的配置文件及其所需的环境变量 |
-| 查看版本 | `qbridge --version` 或 `qbridge -V` | 输出程序版本，不读取配置 |
-| 查看帮助 | `qbridge --help` 或 `qbridge -h` | 显示命令用法，不读取配置 |
+| 用途         | 命令                                  | 说明                                                       |
+| ------------ | ------------------------------------- | ---------------------------------------------------------- |
+| 启动         | `qbridge`                             | 读取当前目录的 `qbridge.toml`；文件不存在时进入 Web 初始化 |
+| 指定配置启动 | `qbridge --config ./bot.toml`         | 使用指定的配置文件                                         |
+| 检查配置     | `qbridge --check`                     | 校验配置和所需的环境变量，不连接 QQ，也不启动服务          |
+| 检查指定配置 | `qbridge --check --config ./bot.toml` | 只校验指定的配置文件及其所需的环境变量                     |
+| 查看版本     | `qbridge --version` 或 `qbridge -V`   | 输出程序版本，不读取配置                                   |
+| 查看帮助     | `qbridge --help` 或 `qbridge -h`      | 显示命令用法，不读取配置                                   |
 
 发布包的版本来自 Git tag，例如 `v0.1.0-beta.2` 显示为 `qbridge 0.1.0-beta.2`；本地构建默认显示 `qbridge 0.0.0-dev`。
 
@@ -348,12 +348,12 @@ docker logs qbridge
 
 ## 下游接口
 
-| 接口 | 地址 | 说明 |
-| --- | --- | --- |
-| HTTP API | `http://{http.bind}/{action}` | 支持 JSON、query 和表单；也接受尾斜线 |
-| 正向 WebSocket | `ws://{forward_ws.bind}/`、`/api`、`/event` | `/` 同时收发，`/api` 只发动作，`/event` 只收事件 |
-| 反向 WebSocket | `reverse_ws[].url` | 连接时发送 `X-Self-ID`、`X-Client-Role`，配置了 `access_token` 时发送 `Authorization: Bearer` |
-| HTTP POST | `http_post[].url` | 支持 `X-Signature` HMAC-SHA1 签名 |
+| 接口           | 地址                                        | 说明                                                                                          |
+| -------------- | ------------------------------------------- | --------------------------------------------------------------------------------------------- |
+| HTTP API       | `http://{http.bind}/{action}`               | 支持 JSON、query 和表单；也接受尾斜线                                                         |
+| 正向 WebSocket | `ws://{forward_ws.bind}/`、`/api`、`/event` | `/` 同时收发，`/api` 只发动作，`/event` 只收事件                                              |
+| 反向 WebSocket | `reverse_ws[].url`                          | 连接时发送 `X-Self-ID`、`X-Client-Role`，配置了 `access_token` 时发送 `Authorization: Bearer` |
+| HTTP POST      | `http_post[].url`                           | 支持 `X-Signature` HMAC-SHA1 签名                                                             |
 
 HTTP 和 WebSocket 支持：
 
@@ -371,19 +371,19 @@ HTTP API 的动作参数支持 JSON、query 和表单；HTTP POST 上报事件�
 - **被动回复与主动兜底**：单聊和群聊被动回复有效期均为 60 分钟；单聊每条入站消息最多 4 次，群聊普通群 5 次（机器人开发者为该群群主或管理员时为 50 次）。QBridge 将未过期的入站消息作为被动回复池按最早优先（FIFO）自动维护 `msg_seq`（群聊先轮转消耗各消息前 5 次，再按需使用 6~50 次）；当无可用被动上下文或被动回复被 QQ 明确拒绝（过期/超限）时，自动降级为主动消息兜底发送（流式消息除外）。
 - **主动消息**：消息参数带 `active: true` 时跳过被动上下文。
 - **消息缓存**：入站和机器人发出的消息都会写入 SQLite，供 `get_msg`、`get_image`、引用和撤回使用；TTL 与清理间隔可在 `[cache]` 中配置，入站消息缓存时长与 QQ 被动回复窗口解耦。
-- **身份映射**：QQ OpenID 持久化在数据库中，群号与 QQ 号命名空间独立；支持通过独立映射文件（`[identity].mapping_file`，默认 `data/mappings.toml`）持久化自定义群号与 QQ 号映射，删库重建后会自动从映射文件恢复，手动编辑该文件后需重启 QBridge（或调用 `set_restart`）生效。可在 `[identity.commands]` 中按需开启内置命令 `/getopenid`（群聊获取群、`me` 或 `@成员` OpenID，私聊获取用户 OpenID；已绑定映射时同时输出真实号码）和 `/registermapping`（群聊支持 `<群号>`、`me <QQ号>`、`@成员 <QQ号>` 及 `unbind [me|@成员]`，私聊支持 `<QQ号>` 与 `unbind`，通过命令修改即时生效），支持自定义命令名；仅 `admin_openids` 中的管理员可操作群和他人，非管理员默认全部拒绝（`admin_openids` 为空时同理），开启 `allow_self_mapping` 后允许非管理员自助查询、绑定或解绑自己。
-- **profile 缓存**：好友列表和群成员列表会读取昵称/名片缓存，减少重复接口调用。
+- **身份映射**：同一用户 OpenID 在私聊和群聊共用一个号码。支持通过独立映射文件（`[identity].mapping_file`，默认 `data/mappings.toml`）持久化自定义群号与 QQ 号映射，删库重建后会自动从映射文件恢复，手动编辑后需重启 QBridge 或调用 `set_restart` 才会生效。可在 `[identity.commands]` 中按需开启内置命令 `/getopenid`（群聊获取群、`me` 或 `@成员` OpenID，私聊获取用户 OpenID；已绑定映射时同时输出真实号码）和 `/registermapping`（群聊支持 `<群号>`、`me <QQ号>`、`@成员 <QQ号>` 及 `unbind [me|@成员]`，私聊支持 `<QQ号>` 与 `unbind`，通过命令修改即时生效），支持自定义命令名；仅 `admin_openids` 中的管理员可操作群和他人，非管理员默认全部拒绝（`admin_openids` 为空时同理），开启 `allow_self_mapping` 后允许非管理员自助查询、绑定或解绑自己。
+- **资料缓存**：个人资料和各群的成员资料分别保存，`[cache].profile_ttl_secs` 默认 600 秒。好友列表从本地读取实际收到过私聊消息的用户。群成员详情优先使用新鲜资料，群成员列表每次先查 QQ，两者都可在 QQ 失败时回退到本群缓存。
 - **Web 身份映射**。打开映射页后，可按 OpenID 或数字 ID 搜索已知身份，每页显示 50 条。
 - **大文件**：本地媒体流式读取，按 QQ `upload_prepare`/分片流程上传。
 - **URL 图片**。Markdown 默认保留公网图片外链，取得宽高时附上尺寸。回环地址、私网 IP、本地文件以及 `[image_download].force_upload_domains` 匹配的图源使用 QQ 素材引用。远程整图下载在内存中完成，每张最多 20 MB。相同 URL 的并发请求共享下载，正文总预算可用 `memory_budget_mib` 配置。
 - **图片下载代理**。在 `[image_download]` 或 Web 管理页设置 `proxy`。未配置时直连，显式回环地址、私网 IP 和 `localhost` 始终直连。每次重定向按当次 URL 的主机选路。代理认证支持 URL 中的用户名和密码，也可用 `proxy = { env = "QBRIDGE_IMAGE_DOWNLOAD_PROXY" }` 读取。
 
-  | 代理类型 | `proxy` 地址示例 |
-  | --- | --- |
-  | HTTP | `http://127.0.0.1:7890` |
-  | HTTPS | `https://proxy.example.com:8443` |
-  | SOCKS5 | `socks5://127.0.0.1:1080` |
-  | SOCKS5H（由代理解析域名） | `socks5h://127.0.0.1:1080` |
+  | 代理类型                  | `proxy` 地址示例                 |
+  | ------------------------- | -------------------------------- |
+  | HTTP                      | `http://127.0.0.1:7890`          |
+  | HTTPS                     | `https://proxy.example.com:8443` |
+  | SOCKS5                    | `socks5://127.0.0.1:1080`        |
+  | SOCKS5H（由代理解析域名） | `socks5h://127.0.0.1:1080`       |
 
   代理需要认证时，将 `用户名:密码@` 写在主机地址前。例如 `http://proxy-user:proxy-password@127.0.0.1:7890` 或 `socks5h://proxy-user:proxy-password@127.0.0.1:1080`。用户名或密码中的 URL 保留字符需要百分号编码，例如密码 `p@ss` 写成 `p%40ss`。
 
@@ -413,11 +413,11 @@ HTTP API 的动作参数支持 JSON、query 和表单；HTTP POST 上报事件�
 data/qbridge.sqlite
 ```
 
-数据库保存身份、消息缓存、Gateway 会话、profile 缓存和图片缓存。
+数据库保存 OpenID 映射、消息、个人与群成员资料、Gateway 会话和图片缓存。数据库按 `app_id` 绑定到机器人应用。
 
 Beta 阶段只支持当前数据库结构版本。若版本不匹配，QBridge 会提示手动删除数据库。重启后会创建新库，原有消息缓存和自动分配的 ID 随删库清除。
 
-图片缓存更新后的数据库版本为 `20261204`。旧版部署需停止服务，手动删除 `[storage].path` 指向的 SQLite 文件后重启。独立映射文件中的自定义绑定会在启动时重新导入。
+图片缓存更新后的数据库版本为 `20261205`。旧版部署需停止服务，手动删除 `[storage].path` 指向的 SQLite 文件后重启。独立映射文件中的自定义绑定会在启动时重新导入。
 
 ## 开发
 

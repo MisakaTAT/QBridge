@@ -4,12 +4,11 @@
 
 ## 1. 标识与状态
 
-- 对外 `user_id`、`group_id`、`message_id` 都是本地数字 ID；QQ OpenID 与官方消息 ID 只出现在 `qq` 扩展字段中。
+- 对外 `user_id`、`group_id`、`message_id` 都是本地数字 ID。事件的 `qq` 扩展字段保留 QQ OpenID 和官方消息 ID。
 - `self_id` 来自顶层 `self_id` 配置。
-- 数字 ID 是 `entity.id`；外部 OpenID 存在 `identity` 表。`User` 和 `Member` 共用同一个 `user` 实体，同一 OpenID 跨私聊/群聊返回同一个数字 ID。
-- `[identity].mode` 可选 `hash`（默认，按 OpenID 确定性生成）或 `sequence`（按首次出现顺序自增）。`hash` 模式碰撞时返回失败，不重排已有 ID。
-- 同一实体可绑定多个身份，支持 bind / unbind / merge / export；数据库绑定 `app_id`，不能跨机器人复用。
-- 消息句柄是本地 int32；QQ 官方消息 ID 保留在缓存事件的 `qq.message_id` 中。
+- `user_mapping` 和 `group_mapping` 提供当前生效号码。私聊用户和群成员的 OpenID 相同时共用一个用户映射，群号与用户号各自唯一。每个数据库绑定一个 `app_id`。
+- `[identity].mode` 可选默认的 `hash` 或 `sequence`。前者按确定性哈希分配号码，碰撞时报错。后者在两张映射表已分配的最大自动号之后取号，跳过已占用号码。`mappings.toml` 中的手工号优先生效，并在启动或 `set_restart` 时全量对账。
+- 本地消息 ID 为 int32。引用、被动回复和撤回按消息所属的会话 OpenID 定位。`get_msg` 查询时按当前映射生成 OneBot 事件，包括发送者、群和提及的号码。`delete_msg` 接收本地消息 ID，由 QBridge 查出 QQ 官方消息 ID 和会话 OpenID 后发送撤回请求。
 
 ## 2. 动作
 
@@ -25,11 +24,11 @@
 | `send_forward_msg` | 支持扩展 | 同上，按 `message_type` 或目标字段决定场景 |
 | `delete_msg` | 支持 | 可撤回机器人消息；群聊中可撤回已缓存的群成员消息，需要机器人有对应权限 |
 | `delete_group_msg` | 支持扩展 | 撤回已缓存的群聊消息（可选校验 `group_id`） |
-| `get_msg` | 支持 | 返回本地缓存的消息事件；过期或不存在返回 `MESSAGE_NOT_CACHED` |
+| `get_msg` | 支持 | 从本地消息缓存还原 OneBot 事件并使用当前生效号码。过期或不存在时返回 `MESSAGE_NOT_CACHED` |
 | `get_image` | 支持 | 只查询入站消息缓存中的图片 URL；不下载文件 |
 | `get_group_info` | 支持 | 调用 QQ 群信息接口 |
-| `get_group_member_info` | 支持 | 调用 QQ 群成员接口；需要群成员接口权限 |
-| `get_group_member_list` | 支持 | 按 QQ `next_cursor` 翻页聚合，批量解析身份并写入 profile 缓存 |
+| `get_group_member_info` | 支持 | 允许缓存时优先读本群新鲜资料。未命中或 `no_cache=true` 时查 QQ，失败后可回退至本群已有资料。没有可用缓存时返回 QQ 错误 |
+| `get_group_member_list` | 支持 | 每次按 QQ `next_cursor` 翻页。完整成功按 QQ 顺序返回并校准本群名单。失败时合并已验证的前序页，按当前 `user_id` 升序返回本群缓存，包含过期资料 |
 | `set_group_ban` | 支持 | `duration` 秒；0 表示解除禁言 |
 | `get_group_ban` | 支持扩展 | 查询群禁言设置，并把成员 OpenID 映射为本地 `user_id` |
 | `set_group_kick` | 支持 | 调用 QQ 批量移除成员接口；`reject_add_request` / `add_blacklist` 可同步加入黑名单 |
@@ -39,10 +38,10 @@
 | `get_group_bot_state` | 支持扩展 | 查询机器人群内角色、推送设置和入群时间 |
 | `get_group_member_blacklist` | 支持扩展 | 群黑名单列表，分页 |
 | `set_group_member_blacklist` | 支持扩展 | 群黑名单增删，`op=add/del`，单次 1–20 人 |
-| `get_group_list` | 支持 | 有界并发查询已见过的群，按本地 ID 排序；跳过 QQ 返回 HTTP 404 的群，权限错误及其他查询失败仍返回错误 |
-| `get_friend_list` | 支持 | 从本地身份缓存返回 C2C 用户，读取 profile 昵称/名片 |
+| `get_group_list` | 支持 | 按 `group_mapping` 枚举群并有界并发查询 QQ 群名和人数。跳过 QQ 返回 HTTP 404 的群，权限错误及其他查询失败返回错误 |
+| `get_friend_list` | 支持 | 按当前 `user_id` 升序返回实际收到过私聊消息的用户。昵称取未过期的个人资料，备注为空字符串 |
 | `get_online_clients` | 不支持 | QQ 官方机器人 API 无法查询在线客户端，返回 `UNSUPPORTED_ACTION` |
-| `get_avatar` | 支持扩展 | 根据本地实体 ID 返回 QQ 头像直链；User/Member 已统一实体，不需要 `group_id` |
+| `get_avatar` | 支持扩展 | 根据当前用户号码解析 OpenID，返回 QQ 头像直链 |
 | `get_robot_share_link` | 支持扩展 | 生成机器人资料页分享链接 |
 | `join_approval_strategy_create` | 支持扩展 | 创建入群自动审批策略 |
 | `join_approval_strategy_list` | 支持扩展 | 查询策略列表 |
@@ -53,13 +52,13 @@
 | `get_custom_menu` / `set_custom_menu` | 支持扩展 | C2C 自定义菜单读取/覆盖设置 |
 | `get_panel_list` / `create_panel` / `get_panel` / `set_panel` / `delete_panel` / `set_panel_target` | 支持扩展 | 指令面板管理；`get_panel_list` 必须传 `scope=c2c/group/channel/dm` |
 | `get_media_image_list` / `upload_media_image` / `delete_media_image` | 支持扩展 | Markdown 图片素材分页查询、上传（HTTP(S) URL、`base64://` 或 `file://`）与删除释放配额 |
-| `get_stranger_info` | 支持 | 优先读取未过期 `profile_cache`（`no_cache=true` 跳过缓存），未命中时调用 `GET /v2/users/{user_openid}/info` |
+| `get_stranger_info` | 支持 | 优先使用有昵称且未过期的个人资料。未命中或 `no_cache=true` 时调用 `GET /v2/users/{user_openid}/info`，上游失败时返回 QQ 错误 |
 | `get_login_info` | 支持 | 返回配置的 `self_id` 与机器人昵称（Gateway 来自 `READY`，Webhook 等场景首次调用按需拉取 `GET /users/@me`） |
-| `get_status` | 支持 | `online`/`good` 来自 QQ 事件源连接状态；`identity` 返回缓存/批量/profile/绑定等计数 |
+| `get_status` | 支持 | `online`/`good` 来自 QQ 事件源连接状态。`identity` 返回号码和资料缓存、绑定、解绑及清理等计数 |
 | `get_version_info` | 支持 | `app_name=qbridge`、`protocol_version=v11` |
 | `can_send_image` | 支持 | 固定返回 `{"yes": true}` |
 | `can_send_record` | 支持 | 固定返回 `{"yes": true}` |
-| `clean_cache` | 支持 | 删除已过期消息缓存 |
+| `clean_cache` | 支持 | 清理过期消息、个人资料及其他到期缓存。过期群成员资料继续用于失败回退 |
 | `set_restart` | 支持 | 进程内重启；`delay` 单位为毫秒；成功返回 `async` |
 | `.handle_quick_operation` | 支持 | 先展开并校验全部动作，再按展开顺序执行 |
 
@@ -83,6 +82,14 @@ OneBot v11 的 38 个标准动作名中，QBridge 没有实现的会返回 `UNSU
 | `active` | 扩展参数；为真时省略被动回复上下文，主动发送 |
 
 `echo` 为 `null` 时也会返回 `"echo": null`。
+
+### 2.3 资料响应字段
+
+- `get_stranger_info` 返回 `user_id`、`nickname`、`sex`、`age`。未知昵称为 `""`，性别和年龄固定为 `"unknown"`、`0`。
+- `get_friend_list` 的每项包含 `user_id`、`nickname`、`remark`。没有新鲜昵称时返回 `""`，`remark` 始终为 `""`。
+- 群成员详情和列表项共用 15 个字段。`group_id`、`user_id` 取当前生效号码。`nickname`、`card`、`area`、`level`、`title` 的未知值为 `""`，`role` 默认为 `"member"`，`sex` 固定为 `"unknown"`。`age`、`join_time`、`last_sent_time`、`title_expire_time` 的未知值为 `0`。`unfriendly` 和 `card_changeable` 固定为 `false`。两个时间字段使用 int32 Unix 秒，超出范围时返回 `0`。
+
+四个资料动作的缓存命中、QQ 成功及失败回退使用同一响应结构。原有扩展字段 `qq`、`avatar` 和 `local_cache` 已移除。
 
 ## 3. 消息段
 
@@ -164,11 +171,11 @@ OneBot v11 的 38 个标准动作名中，QBridge 没有实现的会返回 `UNSU
 
 - 附件按 MIME 转为 `image`、`record`、`video`；其他类型转为 `qq_attachment` 扩展段。
 - 入站消息附加 `to_me` 布尔字段（私聊与 `GROUP_AT_MESSAGE_CREATE` 为 `true`，`GROUP_MESSAGE_CREATE` 仅在提及机器人时为 `true`）。群消息自动剔除 `@机器人` 与紧随的前导空白，并将 `<qqbot-at-user id="member_openid" />` 和 `<qqbot-at-everyone />` 还原为 OB11 `at` 段。接收时也兼容旧成员标签 `<@openid>` 和 `<@!openid>`。
-- 入站消息解析发送者昵称、群内昵称（`member_nickname` → `sender.card`）与头像并自动写入 `profile_cache`；群聊事件与群资料显式保留 `union_group_openid`。
-- `qq` 扩展字段保留官方消息 ID、作者、`message_scene` 和原始事件数据。
+- 私聊消息更新 `private_profile_cache`。群消息按群和用户 OpenID 更新 `group_profile_cache`，其中 `member_nickname` 对应群名片，消息时间用于记录最近发言。携带资料的提及只更新提及对象自身的资料。明确退群时移除该成员的群资料，机器人离群时清理该群全部成员资料。
+- `qq` 扩展字段保留官方消息 ID、作者、`message_scene` 和事件数据。入站缓存保留 QQ 原始事件体里的 `is_you`，转换时用它识别对机器人的提及，对外事件省略该字段。
 - 群成员和入群申请事件需要 Gateway intent `group_member`（1<<24）；入群申请的 `flag` 格式为 `qq_group:{group_id}:{user_id}:{join_request_id}`，`set_group_add_request` 会解析它。
 - 官方 `GROUP_MEMBER_ADD`/`GROUP_MEMBER_REMOVE` 事件体只有 `timestamp`、`group_openid`、`member_openid`（退出事件另有 `user_openid`），**不包含操作者**。因此 `operator_id` 为 `null`，无法仅凭事件判断是群主/管理员操作还是成员主动退出；只有部分平台版本额外携带 `op_member_openid` 时才能映射操作者和 `kick`。
-- 消息事件写入缓存，供 `get_msg`、`get_image`、被动回复和引用使用；重复的官方消息 ID 会被丢弃。
+- 入站缓存保存 QQ 完整事件体 `d`，出站缓存保存 OneBot 消息段和节点，身份引用以 OpenID 表示。按 ID 引用的合并转发节点和 `get_msg` 共用回读逻辑。重复的官方消息 ID 按会话去重。
 - 事件转换失败只跳过该事件并记录 WARN，不中断事件源。
 - Gateway 启动时优先调用 `/gateway/bot` 获取地址、推荐分片数与并发限额（不可用时回退 `/gateway`），可通过 `qq.shards` 配置 `"auto"`、总分片数 `N` 或单分片 `[id, count]`。各分片独立保存 Resume 检查点；在桥接层处理完事件并尝试提交给下游队列后，才保存用于进程重启的 Resume 序号。同一进程内重连使用最近接收的序号，已排队事件继续处理。若进程在消息写入缓存后、分发前退出，Resume 重放仍可能被消息去重拦截。
 - Webhook 在事件进入内存队列时返回成功，队列满时返回 503 请求 QQ 重试。进程退出会丢失仍在内存中的事件。
