@@ -459,6 +459,42 @@ async fn config_never_leaks_secrets_and_preserves_http_post_secrets_on_removal()
         Some("post-secret-2")
     );
 
+    let current: Value = client
+        .get(server.url("/api/config"))
+        .bearer_auth("panel-secret")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let mut updated = current["config"].clone();
+    updated["image_download_proxy"] = json!({"mode": "unset"});
+    updated["image_force_upload_domains"] = json!(["EXAMPLE.NET.", "*.cdn.example.org"]);
+    updated["image_memory_budget_mib"] = json!(64);
+    updated["cache"]["image_url_ttl_secs"] = json!(600);
+    updated["cache"]["media_image_sync_interval_secs"] = json!(1200);
+    let saved: Value = client
+        .put(server.url("/api/config"))
+        .bearer_auth("panel-secret")
+        .json(&updated)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(saved["saved"], true);
+    let on_disk = Config::load(&config_path).unwrap().resolve().unwrap();
+    assert!(on_disk.image_download_proxy.is_none());
+    assert_eq!(
+        on_disk.image_force_upload_domains,
+        ["example.net", "*.cdn.example.org"]
+    );
+    assert_eq!(on_disk.image_memory_budget_bytes, 64 * 1024 * 1024);
+    assert_eq!(on_disk.cache.image_url_ttl_secs, 600);
+    assert_eq!(on_disk.cache.media_image_sync_interval.as_secs(), 1200);
+
     server.stop().await;
 }
 

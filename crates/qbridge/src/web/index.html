@@ -664,7 +664,7 @@
           <div class="bg-white border border-stone-200 rounded-xl p-6 mb-6 grid sm:grid-cols-3 gap-3 items-start">
             <div>
               <h3 class="font-medium text-stone-900">图片下载代理</h3>
-              <p class="text-xs text-stone-500 mt-0.5">仅用于下载 URL 图片，默认直连。</p>
+              <p class="text-xs text-stone-500 mt-0.5">未配置时直连。回环和私网 IP 始终直连。</p>
             </div>
             <div class="sm:col-span-2 min-w-0">
               <div data-secret="image-download-proxy" data-optional data-default-env="QBRIDGE_IMAGE_DOWNLOAD_PROXY"></div>
@@ -677,6 +677,10 @@
                 <li><code>socks5h://proxy-user:proxy-password@127.0.0.1:1080</code>（带认证）</li>
               </ul>
               <p class="mt-2 text-xs text-stone-500">用户名或密码中的 URL 保留字符需要编码，例如 <code>@</code> 写成 <code>%40</code>。</p>
+              <label for="f-image-domains" class="block mt-4 text-sm text-stone-700">强制转存的图片域名</label>
+              <textarea id="f-image-domains" rows="2" placeholder="example.com, *.example.org" class="w-full mt-1 px-3 py-2 rounded-lg border border-stone-300 font-mono"></textarea>
+              <label for="f-image-memory" class="block mt-4 text-sm text-stone-700">图片下载内存预算 (MiB)</label>
+              <input id="f-image-memory" type="number" min="1" class="w-full mt-1 h-9 px-3 rounded-lg border border-stone-300 font-mono" />
             </div>
           </div>
 
@@ -723,6 +727,14 @@
               <div>
                 <label for="f-c-cleanup" class="block text-xs text-stone-500 mb-1">过期清理间隔 (s)</label>
                 <input id="f-c-cleanup" type="number" min="1" class="w-full h-9 px-3 rounded-lg border border-stone-300 font-mono" />
+              </div>
+              <div>
+                <label for="f-c-image-url" class="block text-xs text-stone-500 mb-1">图片 URL 缓存 TTL (s)</label>
+                <input id="f-c-image-url" type="number" min="1" class="w-full h-9 px-3 rounded-lg border border-stone-300 font-mono" />
+              </div>
+              <div>
+                <label for="f-c-material-sync" class="block text-xs text-stone-500 mb-1">图片素材同步间隔 (s)</label>
+                <input id="f-c-material-sync" type="number" min="1" class="w-full h-9 px-3 rounded-lg border border-stone-300 font-mono" />
               </div>
             </div>
           </details>
@@ -1125,6 +1137,8 @@
         $("f-web-on").checked = Boolean(c.web.enabled);
         $("f-web-bind").value = c.web.bind || "127.0.0.1:5780";
         mountSecret("image-download-proxy", c.image_download_proxy);
+        $("f-image-domains").value = (c.image_force_upload_domains || []).join("\n");
+        $("f-image-memory").value = c.image_memory_budget_mib;
 
         $("f-storage").value = c.storage_path || "data/qbridge.sqlite";
         $("f-body").value = c.limits.max_body_bytes;
@@ -1136,6 +1150,8 @@
         $("f-c-profile").value = c.cache.profile_ttl_secs;
         $("f-c-stream").value = c.cache.stream_ttl_secs;
         $("f-c-cleanup").value = c.cache.cleanup_interval_secs;
+        $("f-c-image-url").value = c.cache.image_url_ttl_secs;
+        $("f-c-material-sync").value = c.cache.media_image_sync_interval_secs;
 
         syncVisibility();
         setDirty(false);
@@ -1174,6 +1190,8 @@
             webhook_path: $("f-wh-path").value.trim(),
           },
           image_download_proxy: readSecret("image-download-proxy"),
+          image_force_upload_domains: $("f-image-domains").value.split(/[\n,]/).map((s) => s.trim()).filter(Boolean),
+          image_memory_budget_mib: Number($("f-image-memory").value),
           storage_path: $("f-storage").value.trim(),
           identity: {
             mode: $("f-id-mode").value,
@@ -1201,6 +1219,8 @@
             profile_ttl_secs: Number($("f-c-profile").value),
             stream_ttl_secs: Number($("f-c-stream").value),
             cleanup_interval_secs: Number($("f-c-cleanup").value),
+            image_url_ttl_secs: Number($("f-c-image-url").value),
+            media_image_sync_interval_secs: Number($("f-c-material-sync").value),
           },
           web: {
             enabled: $("f-web-on").checked,
