@@ -11,6 +11,8 @@ use serde_json::{Map, Value};
 pub struct Envelope {
     pub id: Option<String>,
     pub dispatch: Dispatch,
+    /// 消息事件未经类型转换的 QQ `d`，保留上游的字段和值类型。
+    pub raw_message: Option<Value>,
 }
 
 impl Envelope {
@@ -19,16 +21,19 @@ impl Envelope {
         let event_type = value.get("t")?.as_str()?;
         let id = value.get("id").and_then(Value::as_str).map(str::to_owned);
         let data = value.get("d").cloned().unwrap_or(Value::Null);
-        Some(Self {
-            id,
-            dispatch: Dispatch::parse(event_type, data),
-        })
+        Some(Self::parse(id, event_type, data))
     }
 
     pub fn parse(id: Option<String>, event_type: &str, data: Value) -> Self {
+        let raw_message = matches!(
+            event_type,
+            "C2C_MESSAGE_CREATE" | "GROUP_AT_MESSAGE_CREATE" | "GROUP_MESSAGE_CREATE"
+        )
+        .then(|| data.clone());
         Self {
             id,
             dispatch: Dispatch::parse(event_type, data),
+            raw_message,
         }
     }
 }
@@ -146,16 +151,15 @@ impl Author {
             .or_else(|| self.user_openid.as_deref().filter(|id| !id.is_empty()))
     }
 
-    /// 发送者昵称，兼容 `username` / `nickname` / `member_nickname`。
+    /// 发送者昵称，优先使用 `username`，兼容旧载荷的 `nickname`。
     pub fn display_nickname(&self) -> Option<&str> {
         self.username
             .as_deref()
-            .filter(|name| !name.is_empty())
-            .or_else(|| self.nickname.as_deref().filter(|name| !name.is_empty()))
+            .filter(|name| !name.trim().is_empty())
             .or_else(|| {
-                self.member_nickname
+                self.nickname
                     .as_deref()
-                    .filter(|name| !name.is_empty())
+                    .filter(|name| !name.trim().is_empty())
             })
     }
 
@@ -163,7 +167,7 @@ impl Author {
     pub fn group_card(&self) -> Option<&str> {
         self.member_nickname
             .as_deref()
-            .filter(|card| !card.is_empty())
+            .filter(|card| !card.trim().is_empty())
     }
 }
 

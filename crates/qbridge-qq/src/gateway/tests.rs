@@ -145,7 +145,7 @@ async fn reports_safe_tcp_error_kind_when_token_endpoint_is_unreachable() {
         Client::with_endpoints("app", "dummy", &base, &format!("{base}/secret-path")).unwrap();
     let detail = client.access_token().await.unwrap_err().to_string();
     assert!(
-        detail.contains("refused") && !detail.contains("secret-path"),
+        detail.contains("tcp connect error") && !detail.contains("secret-path"),
         "{detail}"
     );
 }

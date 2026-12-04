@@ -516,13 +516,13 @@ async fn paginates_group_members_by_cursor() {
     );
     let client = service.client();
     let first = client.group_members(&group(), None).await.unwrap();
-    assert_eq!(first.members[0].member_openid, "M1");
+    assert_eq!(first.members[0].member_openid.as_str(), "M1");
     assert_eq!(first.next_cursor, "NEXT");
     let second = client
         .group_members(&group(), Some(&first.next_cursor))
         .await
         .unwrap();
-    assert_eq!(second.members[0].member_openid, "M2");
+    assert_eq!(second.members[0].member_openid.as_str(), "M2");
     let requests = service.fake.requests();
     assert_eq!(requests[0].query, "");
     assert_eq!(requests[1].query, "cursor=NEXT");

@@ -417,16 +417,24 @@ pub struct UserInfo {
     pub username: Option<String>,
     #[serde(default)]
     pub avatar: Option<String>,
+    #[serde(default)]
+    pub union_openid: Option<String>,
+    #[serde(default)]
+    pub allow_proactive_msg: Option<bool>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
 
 impl UserInfo {
     pub fn display_name(&self) -> Option<&str> {
-        self.nickname
+        self.username
             .as_deref()
-            .filter(|name| !name.is_empty())
-            .or_else(|| self.username.as_deref().filter(|name| !name.is_empty()))
+            .filter(|name| !name.trim().is_empty())
+            .or_else(|| {
+                self.nickname
+                    .as_deref()
+                    .filter(|name| !name.trim().is_empty())
+            })
     }
 }
 
@@ -448,9 +456,11 @@ pub struct GroupInfo {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Member {
-    pub member_openid: String,
+    pub member_openid: crate::openid::MemberOpenId,
     #[serde(default)]
     pub username: Option<String>,
+    #[serde(default)]
+    pub nickname: Option<String>,
     #[serde(default)]
     pub member_role: Option<String>,
     #[serde(default)]
@@ -465,9 +475,7 @@ pub struct Member {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MemberPage {
-    #[serde(default)]
     pub members: Vec<Member>,
-    #[serde(default)]
     pub next_cursor: String,
 }
 

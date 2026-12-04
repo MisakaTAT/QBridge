@@ -1213,14 +1213,19 @@ impl Client {
         group: &GroupOpenId,
         member: &MemberOpenId,
     ) -> Result<Member, Error> {
-        self.request(
-            Method::GET,
-            GROUP_MEMBER,
-            &[group.as_str(), member.as_str()],
-            &[],
-            None,
-        )
-        .await
+        let info: Member = self
+            .request(
+                Method::GET,
+                GROUP_MEMBER,
+                &[group.as_str(), member.as_str()],
+                &[],
+                None,
+            )
+            .await?;
+        if &info.member_openid != member {
+            return Err(Error::decode("QQ returned a different group member"));
+        }
+        Ok(info)
     }
 
     /// 查询一页群成员。`cursor` 为空表示第一页。
@@ -1233,8 +1238,15 @@ impl Client {
         if let Some(cursor) = cursor.filter(|cursor| !cursor.is_empty()) {
             query.push(("cursor", cursor));
         }
-        self.request(Method::GET, GROUP_MEMBERS, &[group.as_str()], &query, None)
-            .await
+        let page: MemberPage = self
+            .request(Method::GET, GROUP_MEMBERS, &[group.as_str()], &query, None)
+            .await?;
+        if page.members.len() > 30 {
+            return Err(Error::decode(
+                "QQ returned more than 30 group members in one page",
+            ));
+        }
+        Ok(page)
     }
 
     /// 查询群禁言设置。
