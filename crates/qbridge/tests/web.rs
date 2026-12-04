@@ -712,7 +712,7 @@ async fn mappings_crud_in_running_mode() {
 
     let store = Store::open(&db_path, "102030405").unwrap();
     let seen_user_id = store
-        .identity(IdentityKind::Member, "USER_OPENID_SEEN")
+        .identity(IdentityKind::User, "USER_OPENID_SEEN")
         .await
         .unwrap();
     let (server, hub) = running_server(config_path, mapping_path, store.clone()).await;
@@ -783,13 +783,13 @@ async fn mappings_crud_in_running_mode() {
 }
 
 #[tokio::test]
-async fn mappings_propagates_identity_export_error() {
+async fn mappings_propagates_mapping_read_error() {
     let dir = TempDir::new("identity-export");
     let db_path = dir.join("store.sqlite");
     drop(Store::open(&db_path, "102030405").unwrap());
     rusqlite::Connection::open(&db_path)
         .unwrap()
-        .execute("DROP TABLE identity", [])
+        .execute("DROP TABLE user_mapping", [])
         .unwrap();
     let store = Store::open(&db_path, "102030405").unwrap();
     let (server, hub) =

@@ -1,7 +1,10 @@
-//! 自定义群号与 QQ 号映射的独立 TOML 持久化文件。
+//! OpenID 号码分配、映射事务及自定义映射文件。
 
-use qbridge_qq::{GroupOpenId, UserOpenId};
+use super::{Error, MessageNumber, Store, database};
+use qbridge_qq::{GroupOpenId, Peer, UserOpenId};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
+use sha1::{Digest, Sha1};
 use std::{
     collections::{BTreeMap, HashSet},
     path::Path,
@@ -20,6 +23,8 @@ pub enum MappingError {
     Serialize(#[from] toml::ser::Error),
     #[error("invalid mapping: {0}")]
     Invalid(String),
+    #[error("invalid mapping: duplicate {0} id mapping: {1}")]
+    Duplicate(&'static str, i64),
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -47,9 +52,28 @@ impl CustomMappings {
     }
 
     pub fn validate(&self, self_id: i64) -> Result<(), MappingError> {
-        validate_group_entries(&self.groups, self_id)?;
-        validate_user_entries(&self.users, self_id)?;
+        for kind in IdentityKind::ALL {
+            let entries = match kind {
+                IdentityKind::Group => &self.groups,
+                IdentityKind::User => &self.users,
+            };
+            let mut seen = HashSet::with_capacity(entries.len());
+            for (openid, &id) in entries {
+                kind.validate_openid(openid)?;
+                validate_target_id(kind.name(), id, self_id)?;
+                if !seen.insert(id) {
+                    return Err(MappingError::Duplicate(kind.name(), id));
+                }
+            }
+        }
         Ok(())
+    }
+
+    pub(crate) fn entries_mut(&mut self, kind: IdentityKind) -> &mut BTreeMap<String, i64> {
+        match kind {
+            IdentityKind::Group => &mut self.groups,
+            IdentityKind::User => &mut self.users,
+        }
     }
 
     /// 原子写入映射文件（同目录临时文件 + rename）。
@@ -85,44 +109,6 @@ impl CustomMappings {
     }
 }
 
-fn validate_group_entries(
-    entries: &BTreeMap<String, i64>,
-    self_id: i64,
-) -> Result<(), MappingError> {
-    let mut seen = HashSet::with_capacity(entries.len());
-    for (openid, &id) in entries {
-        if GroupOpenId::new(openid).is_err() {
-            return Err(MappingError::Invalid("invalid group openid".into()));
-        }
-        validate_target_id("group", id, self_id)?;
-        if !seen.insert(id) {
-            return Err(MappingError::Invalid(format!(
-                "duplicate group id mapping: {id}"
-            )));
-        }
-    }
-    Ok(())
-}
-
-fn validate_user_entries(
-    entries: &BTreeMap<String, i64>,
-    self_id: i64,
-) -> Result<(), MappingError> {
-    let mut seen = HashSet::with_capacity(entries.len());
-    for (openid, &id) in entries {
-        if UserOpenId::new(openid).is_err() {
-            return Err(MappingError::Invalid("invalid user openid".into()));
-        }
-        validate_target_id("user", id, self_id)?;
-        if !seen.insert(id) {
-            return Err(MappingError::Invalid(format!(
-                "duplicate user id mapping: {id}"
-            )));
-        }
-    }
-    Ok(())
-}
-
 fn validate_target_id(kind: &str, id: i64, self_id: i64) -> Result<(), MappingError> {
     if id <= 0 {
         return Err(MappingError::Invalid(format!(
@@ -135,4 +121,630 @@ fn validate_target_id(kind: &str, id: i64, self_id: i64) -> Result<(), MappingEr
         )));
     }
     Ok(())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum IdentityKind {
+    User,
+    Group,
+}
+
+impl IdentityKind {
+    const ALL: [Self; 2] = [Self::Group, Self::User];
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::User => "user",
+            Self::Group => "group",
+        }
+    }
+
+    fn table(self) -> &'static str {
+        match self {
+            Self::User => "user_mapping",
+            Self::Group => "group_mapping",
+        }
+    }
+
+    pub(crate) fn validate_openid(self, openid: &str) -> Result<(), MappingError> {
+        match self {
+            Self::User => UserOpenId::new(openid).map(|_| ()),
+            Self::Group => GroupOpenId::new(openid).map(|_| ()),
+        }
+        .map_err(|_| MappingError::Invalid(format!("invalid {} openid", self.name())))
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum IdentityIdMode {
+    Sequence,
+    #[default]
+    Hash,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IdentityOptions {
+    pub mode: IdentityIdMode,
+    pub salt: String,
+    pub bits: u8,
+}
+
+impl Default for IdentityOptions {
+    fn default() -> Self {
+        Self {
+            mode: IdentityIdMode::Hash,
+            salt: "qbridge".into(),
+            bits: 52,
+        }
+    }
+}
+
+impl IdentityOptions {
+    fn deterministic_id(&self, app_id: &str, kind: IdentityKind, openid: &str) -> i64 {
+        let mut hash = Sha1::new();
+        for part in ["qbridge", self.salt.as_str(), app_id, kind.name(), openid] {
+            hash.update(part.as_bytes());
+            hash.update([0]);
+        }
+        let digest = hash.finalize();
+        let mut raw = [0u8; 8];
+        raw.copy_from_slice(&digest[..8]);
+        let id = u64::from_be_bytes(raw) & ((1u64 << self.bits) - 1);
+        id.max(1) as i64
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MappingChange {
+    pub previous_id: Option<i64>,
+    pub(crate) previous_custom_id: Option<i64>,
+    pub onebot_id: i64,
+    pub changed: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnregisterOutcome {
+    NotMapped,
+    Unbound { previous_id: i64, new_id: i64 },
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct KnownIdentity {
+    #[serde(rename = "entity_id")]
+    onebot_id: i64,
+    kind: String,
+    openid: String,
+}
+
+const MAX_CACHED_NUMBERS: usize = 32_768;
+const MAX_AUTO_ID: &str = "SELECT MAX(COALESCE((SELECT MAX(auto_id) FROM user_mapping), 0),
+                                    COALESCE((SELECT MAX(auto_id) FROM group_mapping), 0))";
+
+impl Store {
+    /// 查询或分配号码。同一个用户 OpenID 在私聊和群聊中共用一行。
+    pub async fn identity(&self, kind: IdentityKind, openid: &str) -> Result<i64, Error> {
+        let key = (kind, openid.to_owned());
+        self.metrics.lookups.fetch_add(1, Ordering::Relaxed);
+        if let Some(id) = self.identity_cache.lock().unwrap().get(&key).copied() {
+            self.metrics.cache_hits.fetch_add(1, Ordering::Relaxed);
+            return Ok(id);
+        }
+        self.metrics.cache_misses.fetch_add(1, Ordering::Relaxed);
+        kind.validate_openid(openid)
+            .map_err(|_| Error::InvalidConfig)?;
+        let store = self.clone();
+        self.call(move |connection| {
+            let transaction = connection
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(database)?;
+            let id = store.ensure_mapping(&transaction, key.0, &key.1)?;
+            transaction.commit().map_err(database)?;
+            let mut cache = store.identity_cache.lock().unwrap();
+            if cache.len() >= MAX_CACHED_NUMBERS {
+                cache.clear();
+            }
+            cache.insert(key, id);
+            Ok(id)
+        })
+        .await
+    }
+
+    pub(super) fn ensure_mapping(
+        &self,
+        transaction: &Transaction<'_>,
+        kind: IdentityKind,
+        openid: &str,
+    ) -> Result<i64, Error> {
+        if let Some(id) = mapping_id(transaction, kind, openid)? {
+            return Ok(id);
+        }
+        let id = match self.identity_options.mode {
+            IdentityIdMode::Hash => {
+                let id = self
+                    .identity_options
+                    .deterministic_id(&self.app_id, kind, openid);
+                if mapping_openid(transaction, kind, id)?.is_some() {
+                    return Err(Error::IdentityCollision);
+                }
+                id
+            }
+            IdentityIdMode::Sequence => {
+                let mut id: i64 = transaction
+                    .query_row(MAX_AUTO_ID, [], |row| row.get(0))
+                    .map_err(database)?;
+                loop {
+                    id = id.checked_add(1).ok_or(Error::IdExhausted)?;
+                    let occupied: bool = transaction
+                        .query_row(
+                            "SELECT EXISTS(SELECT 1 FROM user_mapping WHERE onebot_id=?1
+                                       UNION ALL SELECT 1 FROM group_mapping WHERE onebot_id=?1)",
+                            [id],
+                            |row| row.get(0),
+                        )
+                        .map_err(database)?;
+                    if !occupied {
+                        break id;
+                    }
+                }
+            }
+        };
+        transaction
+            .execute(
+                &format!(
+                    "INSERT INTO {}(openid, auto_id) VALUES (?1, ?2)",
+                    kind.table()
+                ),
+                params![openid, id],
+            )
+            .map_err(database)?;
+        Ok(id)
+    }
+
+    pub(crate) async fn with_message_numbers<T: Send + 'static>(
+        &self,
+        create: bool,
+        render: impl FnOnce(&MessageNumber<'_>) -> Result<T, Error> + Send + 'static,
+    ) -> Result<T, Error> {
+        let store = self.clone();
+        self.call(move |connection| {
+            let behavior = if create {
+                TransactionBehavior::Immediate
+            } else {
+                TransactionBehavior::Deferred
+            };
+            let transaction = connection
+                .transaction_with_behavior(behavior)
+                .map_err(database)?;
+            let result = render(&|kind, openid| {
+                if create {
+                    store.ensure_mapping(&transaction, kind, openid)
+                } else {
+                    mapping_id(&transaction, kind, openid)?.ok_or(Error::InvalidContent)
+                }
+            })?;
+            transaction.commit().map_err(database)?;
+            Ok(result)
+        })
+        .await
+    }
+
+    pub async fn openid(&self, kind: IdentityKind, id: i64) -> Result<Option<String>, Error> {
+        self.call(move |connection| mapping_openid(connection, kind, id))
+            .await
+    }
+
+    pub(crate) async fn message_openids(
+        &self,
+        keys: HashSet<(IdentityKind, i64)>,
+    ) -> Result<std::collections::HashMap<(IdentityKind, i64), String>, Error> {
+        self.call(move |connection| {
+            let transaction = connection.transaction().map_err(database)?;
+            let openids = keys
+                .into_iter()
+                .map(|(kind, id)| {
+                    let openid =
+                        mapping_openid(&transaction, kind, id)?.ok_or(Error::UnknownTarget)?;
+                    Ok(((kind, id), openid))
+                })
+                .collect::<Result<_, Error>>()?;
+            transaction.commit().map_err(database)?;
+            Ok(openids)
+        })
+        .await
+    }
+
+    pub(crate) async fn number(&self, peer: &Peer) -> Result<i64, Error> {
+        let kind = match peer {
+            Peer::User(_) => IdentityKind::User,
+            Peer::Group(_) => IdentityKind::Group,
+        };
+        let openid = peer.openid().to_owned();
+        self.call(move |connection| {
+            mapping_id(connection, kind, &openid).and_then(|id| id.ok_or(Error::UnknownTarget))
+        })
+        .await
+    }
+
+    pub(crate) async fn group_openids(&self) -> Result<Vec<GroupOpenId>, Error> {
+        self.call(move |connection| {
+            let mut statement = connection
+                .prepare_cached("SELECT openid FROM group_mapping ORDER BY onebot_id")
+                .map_err(database)?;
+            let rows = statement
+                .query_map([], |row| row.get::<_, String>(0))
+                .map_err(database)?;
+            rows.map(|row| {
+                GroupOpenId::new(row.map_err(database)?).map_err(|_| Error::InvalidConfig)
+            })
+            .collect()
+        })
+        .await
+    }
+
+    pub(crate) async fn known_identities(
+        &self,
+        search: String,
+        offset: i64,
+        limit: i64,
+    ) -> Result<Vec<KnownIdentity>, Error> {
+        self.call(move |connection| {
+            let mut statement = connection
+                .prepare_cached(
+                    "SELECT onebot_id, kind, openid FROM (
+                    SELECT onebot_id, 'group' AS kind, openid FROM group_mapping
+                    UNION ALL SELECT onebot_id, 'user', openid FROM user_mapping
+                 ) WHERE ?1='' OR instr(lower(openid), lower(?1)) > 0
+                              OR instr(CAST(onebot_id AS TEXT), ?1) > 0
+                 ORDER BY kind, onebot_id LIMIT ?2 OFFSET ?3",
+                )
+                .map_err(database)?;
+            let rows = statement
+                .query_map(params![search, limit, offset], |row| {
+                    Ok(KnownIdentity {
+                        onebot_id: row.get(0)?,
+                        kind: row.get(1)?,
+                        openid: row.get(2)?,
+                    })
+                })
+                .map_err(database)?;
+            rows.collect::<Result<_, _>>().map_err(database)
+        })
+        .await
+    }
+
+    pub(crate) async fn custom_mappings(&self) -> Result<CustomMappings, Error> {
+        self.call(|connection| read_custom_mappings(connection))
+            .await
+    }
+
+    pub(crate) async fn custom_number(
+        &self,
+        kind: IdentityKind,
+        openid: &str,
+    ) -> Result<Option<i64>, Error> {
+        let openid = openid.to_owned();
+        self.call(move |connection| custom_id(connection, kind, &openid))
+            .await
+    }
+
+    pub async fn apply_custom_mappings(
+        &self,
+        mappings: &CustomMappings,
+        self_id: i64,
+    ) -> Result<(), Error> {
+        let store = self.clone();
+        let mappings = mappings.clone();
+        self.call(move |connection| {
+            let transaction = connection
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(database)?;
+            store.reconcile_mappings(&transaction, &mappings, self_id)?;
+            store.commit_mapping_change(transaction)
+        })
+        .await
+    }
+
+    pub async fn register_custom_mapping(
+        &self,
+        kind: IdentityKind,
+        openid: &str,
+        target_id: i64,
+        mapping_file: Option<&Path>,
+        self_id: i64,
+    ) -> Result<MappingChange, Error> {
+        let change = self
+            .edit_custom_mapping(kind, openid, Some(target_id), mapping_file, self_id)
+            .await?
+            .ok_or(Error::UnknownTarget)?;
+        self.metrics.binds.fetch_add(1, Ordering::Relaxed);
+        Ok(change)
+    }
+
+    pub async fn unregister_custom_mapping(
+        &self,
+        kind: IdentityKind,
+        openid: &str,
+        mapping_file: Option<&Path>,
+        self_id: i64,
+    ) -> Result<UnregisterOutcome, Error> {
+        let Some(change) = self
+            .edit_custom_mapping(kind, openid, None, mapping_file, self_id)
+            .await?
+        else {
+            return Ok(UnregisterOutcome::NotMapped);
+        };
+        self.metrics.unbinds.fetch_add(1, Ordering::Relaxed);
+        Ok(UnregisterOutcome::Unbound {
+            previous_id: change.previous_id.ok_or(Error::UnknownTarget)?,
+            new_id: change.onebot_id,
+        })
+    }
+
+    async fn edit_custom_mapping(
+        &self,
+        kind: IdentityKind,
+        openid: &str,
+        custom: Option<i64>,
+        mapping_file: Option<&Path>,
+        self_id: i64,
+    ) -> Result<Option<MappingChange>, Error> {
+        kind.validate_openid(openid)
+            .map_err(|_| Error::InvalidConfig)?;
+        if let Some(id) = custom {
+            validate_target_id(kind.name(), id, self_id).map_err(|_| Error::InvalidConfig)?;
+        }
+        let store = self.clone();
+        let openid = openid.to_owned();
+        let mapping_file = mapping_file.map(Path::to_path_buf);
+        self.call(move |connection| {
+            let transaction = connection
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(database)?;
+            let mut mappings = read_custom_mappings(&transaction)?;
+            let entries = mappings.entries_mut(kind);
+            let previous_custom_id = entries.get(&openid).copied();
+            if custom.is_none() && previous_custom_id.is_none() {
+                return Ok(None);
+            }
+            let previous_id = mapping_id(&transaction, kind, &openid)?;
+            set_custom(entries, &openid, custom);
+            store.reconcile_mappings(&transaction, &mappings, self_id)?;
+            let onebot_id = mapping_id(&transaction, kind, &openid)?.ok_or(Error::UnknownTarget)?;
+            if let Some(path) = mapping_file {
+                // 手工编辑的其他条目留待重启时统一生效。
+                let mut file = CustomMappings::load(&path, self_id).map_err(mapping_file_error)?;
+                set_custom(file.entries_mut(kind), &openid, custom);
+                validate_mappings(&file, self_id)?;
+                file.save(&path).map_err(mapping_file_error)?;
+            }
+            store.commit_mapping_change(transaction)?;
+            Ok(Some(MappingChange {
+                previous_id,
+                previous_custom_id,
+                onebot_id,
+                changed: previous_id != Some(onebot_id),
+            }))
+        })
+        .await
+    }
+
+    fn commit_mapping_change(&self, transaction: Transaction<'_>) -> Result<(), Error> {
+        let mut cache = self.identity_cache.lock().unwrap();
+        transaction.commit().map_err(database)?;
+        cache.clear();
+        Ok(())
+    }
+
+    fn reconcile_mappings(
+        &self,
+        transaction: &Transaction<'_>,
+        mappings: &CustomMappings,
+        self_id: i64,
+    ) -> Result<(), Error> {
+        validate_mappings(mappings, self_id)?;
+        let groups = mapping_rows(transaction, IdentityKind::Group)?;
+        let users = mapping_rows(transaction, IdentityKind::User)?;
+        let mut reserved: HashSet<_> = groups
+            .values()
+            .chain(users.values())
+            .map(|row| row.effective_id())
+            .collect();
+        reserved.extend(
+            mappings
+                .groups
+                .values()
+                .chain(mappings.users.values())
+                .copied(),
+        );
+        let mut sequence: i64 = transaction
+            .query_row(MAX_AUTO_ID, [], |row| row.get(0))
+            .map_err(database)?;
+        for (kind, rows, custom) in [
+            (IdentityKind::Group, groups, &mappings.groups),
+            (IdentityKind::User, users, &mappings.users),
+        ] {
+            let mut final_rows = BTreeMap::new();
+            let mut final_ids = HashSet::new();
+            for openid in rows
+                .keys()
+                .chain(custom.keys().filter(|openid| !rows.contains_key(*openid)))
+            {
+                let custom_id = custom.get(openid).copied();
+                let mut auto_id = rows.get(openid).and_then(|row| row.auto_id);
+                if auto_id.is_none() {
+                    match self.identity_options.mode {
+                        IdentityIdMode::Hash => {
+                            auto_id = Some(self.identity_options.deterministic_id(
+                                &self.app_id,
+                                kind,
+                                openid,
+                            ))
+                        }
+                        IdentityIdMode::Sequence if custom_id.is_none() => loop {
+                            sequence = sequence.checked_add(1).ok_or(Error::IdExhausted)?;
+                            if reserved.insert(sequence) {
+                                auto_id = Some(sequence);
+                                break;
+                            }
+                        },
+                        IdentityIdMode::Sequence => {}
+                    }
+                }
+                let row = MappingRow { auto_id, custom_id };
+                if !final_ids.insert(row.effective_id()) {
+                    return Err(Error::MappingConflict);
+                }
+                final_rows.insert(openid, row);
+            }
+
+            let table = kind.table();
+            let mut temp = i64::MAX;
+            let mut update_temp = transaction
+                .prepare_cached(&format!("UPDATE {table} SET custom_id=?2 WHERE openid=?1"))
+                .map_err(database)?;
+            for (openid, old) in &rows {
+                if old.effective_id() != final_rows[openid].effective_id() {
+                    while reserved.contains(&temp) || final_ids.contains(&temp) {
+                        temp -= 1;
+                    }
+                    update_temp
+                        .execute(params![openid, temp])
+                        .map_err(database)?;
+                    temp -= 1;
+                }
+            }
+            let mut write = transaction.prepare_cached(&format!(
+                "INSERT INTO {table}(openid, auto_id, custom_id) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(openid) DO UPDATE SET auto_id=excluded.auto_id, custom_id=excluded.custom_id",
+            )).map_err(database)?;
+            for (openid, row) in final_rows {
+                if rows.get(openid) != Some(&row) {
+                    write
+                        .execute(params![openid, row.auto_id, row.custom_id])
+                        .map_err(database)?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(PartialEq, Eq)]
+struct MappingRow {
+    auto_id: Option<i64>,
+    custom_id: Option<i64>,
+}
+
+impl MappingRow {
+    fn effective_id(&self) -> i64 {
+        self.custom_id
+            .or(self.auto_id)
+            .expect("mapping row must have a number")
+    }
+}
+
+fn mapping_rows(
+    connection: &Connection,
+    kind: IdentityKind,
+) -> Result<BTreeMap<String, MappingRow>, Error> {
+    let mut statement = connection
+        .prepare_cached(&format!(
+            "SELECT openid, auto_id, custom_id FROM {}",
+            kind.table()
+        ))
+        .map_err(database)?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok((
+                row.get(0)?,
+                MappingRow {
+                    auto_id: row.get(1)?,
+                    custom_id: row.get(2)?,
+                },
+            ))
+        })
+        .map_err(database)?;
+    rows.collect::<Result<_, _>>().map_err(database)
+}
+
+fn mapping_openid(
+    connection: &Connection,
+    kind: IdentityKind,
+    id: i64,
+) -> Result<Option<String>, Error> {
+    connection
+        .query_row(
+            &format!("SELECT openid FROM {} WHERE onebot_id=?1", kind.table()),
+            [id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(database)
+}
+
+pub(super) fn mapping_id(
+    connection: &Connection,
+    kind: IdentityKind,
+    openid: &str,
+) -> Result<Option<i64>, Error> {
+    connection
+        .query_row(
+            &format!("SELECT onebot_id FROM {} WHERE openid=?1", kind.table()),
+            [openid],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(database)
+}
+
+fn custom_id(
+    connection: &Connection,
+    kind: IdentityKind,
+    openid: &str,
+) -> Result<Option<i64>, Error> {
+    connection
+        .query_row(
+            &format!("SELECT custom_id FROM {} WHERE openid=?1", kind.table()),
+            [openid],
+            |row| row.get(0),
+        )
+        .optional()
+        .map(Option::flatten)
+        .map_err(database)
+}
+
+fn read_custom_mappings(connection: &Connection) -> Result<CustomMappings, Error> {
+    let mut mappings = CustomMappings::default();
+    for kind in IdentityKind::ALL {
+        let mut statement = connection
+            .prepare_cached(&format!(
+                "SELECT openid, custom_id FROM {} WHERE custom_id IS NOT NULL",
+                kind.table()
+            ))
+            .map_err(database)?;
+        let rows = statement
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .map_err(database)?;
+        *mappings.entries_mut(kind) = rows.collect::<Result<_, _>>().map_err(database)?;
+    }
+    Ok(mappings)
+}
+
+fn set_custom(entries: &mut BTreeMap<String, i64>, openid: &str, id: Option<i64>) {
+    if let Some(id) = id {
+        entries.insert(openid.to_owned(), id);
+    } else {
+        entries.remove(openid);
+    }
+}
+
+fn validate_mappings(mappings: &CustomMappings, self_id: i64) -> Result<(), Error> {
+    mappings.validate(self_id).map_err(|error| match error {
+        MappingError::Duplicate(..) => Error::MappingConflict,
+        _ => Error::InvalidConfig,
+    })
+}
+
+fn mapping_file_error(error: MappingError) -> Error {
+    Error::MappingFile(error.to_string())
 }

@@ -1,8 +1,6 @@
-use super::{event, memory_store, text_event};
-use qbridge::store::Conversation;
+use super::{cache_inbound, event, group_peer, memory_store, text_event};
+use qbridge::store::IdentityKind;
 use serde_json::{Value, json};
-
-const GROUP: Conversation = Conversation::Group(1);
 
 fn image_event(segments: Value) -> Value {
     event(10, segments)
@@ -11,16 +9,16 @@ fn image_event(segments: Value) -> Value {
 #[tokio::test]
 async fn finds_an_image_before_a_thousand_newer_inbound_messages() {
     let store = memory_store();
+    store.identity(IdentityKind::Group, "GROUP").await.unwrap();
+    let group = group_peer("GROUP");
     let url = "https://example.com/first.png";
     let image = image_event(json!([{"type":"image", "data":{"file":"first", "url":url}}]));
-    store
-        .save_inbound(GROUP, "image", 10, 100, &image, None)
+    cache_inbound(&store, &group, "image", 10, 100, &image, None)
         .await
         .unwrap();
     let text = text_event(11, "later");
     for n in 0..1000 {
-        store
-            .save_inbound(GROUP, &n.to_string(), 11, 100, &text, None)
+        cache_inbound(&store, &group, &n.to_string(), 11, 100, &text, None)
             .await
             .unwrap();
     }
@@ -33,6 +31,8 @@ async fn finds_an_image_before_a_thousand_newer_inbound_messages() {
 #[tokio::test]
 async fn image_aliases_follow_message_order_expiry_and_recall() {
     let store = memory_store();
+    store.identity(IdentityKind::Group, "GROUP").await.unwrap();
+    let group = group_peer("GROUP");
     let old_url = "http://example.com/old.png";
     let new_url = "https://example.com/new.png";
     let other_url = "https://example.com/other.png";
@@ -43,27 +43,24 @@ async fn image_aliases_follow_message_order_expiry_and_recall() {
         {"type":"image", "data":{"url":"https://example.com/url-only"}}
     ]));
     let new = image_event(json!([{"type":"image", "data":{"file":"shared", "url":new_url}}]));
-    let old_id = store
-        .save_inbound(GROUP, "old", 10, 100, &old, None)
+    let old_id = cache_inbound(&store, &group, "old", 10, 100, &old, None)
         .await
         .unwrap()
         .unwrap();
-    let new_id = store
-        .save_inbound(GROUP, "new", 11, 30, &new, None)
+    let new_id = cache_inbound(&store, &group, "new", 11, 30, &new, None)
         .await
         .unwrap()
         .unwrap();
     let duplicate =
         image_event(json!([{"type":"image", "data":{"file":"excluded", "url":new_url}}]));
     assert!(
-        store
-            .save_inbound(GROUP, "new", 12, 100, &duplicate, None)
+        cache_inbound(&store, &group, "new", 12, 100, &duplicate, None)
             .await
             .unwrap()
             .is_none()
     );
     store
-        .save_outbound(GROUP, "outbound", 12, 100, &duplicate, None)
+        .save_outbound(&group, "outbound", 12, 100, &duplicate["message"], None)
         .await
         .unwrap();
     for (alias, expected) in [

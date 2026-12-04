@@ -7,7 +7,7 @@ use crate::{
     config::{Config, Error as ConfigError, LogLevel, Secret, WebConfig},
     logging::Logging,
     server::Hub,
-    store::{CustomMappings, Error as StoreError, IdentityKind, KnownIdentity, UnregisterOutcome},
+    store::{CustomMappings, Error as StoreError, IdentityKind, UnregisterOutcome},
 };
 use axum::{
     Json, Router,
@@ -695,7 +695,11 @@ async fn get_known_identities(
     let mut rows = match runtime {
         RuntimeState::Running { bridge, .. } => match bridge
             .store()
-            .known_identities(query.q.trim().to_owned(), query.offset, limit + 1)
+            .known_identities(
+                query.q.trim().to_owned(),
+                query.offset,
+                i64::from(limit) + 1,
+            )
             .await
         {
             Ok(rows) => rows,
@@ -721,43 +725,30 @@ async fn get_mappings(
         Ok(context) => context,
         Err(error) => return internal_error(error),
     };
-    let load_path = mapping_file.clone();
-    let mappings = match tokio::task::spawn_blocking(move || {
-        CustomMappings::load(&load_path, self_id)
-    })
-    .await
-    {
-        Ok(Ok(mappings)) => mappings,
-        Ok(Err(error)) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({"error": error.to_string()})),
-            )
-                .into_response();
+    let (mappings, known_identities) = match runtime {
+        RuntimeState::Running { bridge, .. } => {
+            let mappings = match bridge.store().custom_mappings().await {
+                Ok(mappings) => mappings,
+                Err(error) => return internal_error(error),
+            };
+            let known = if query.include_known.unwrap_or(true) {
+                match bridge.store().known_identities(String::new(), 0, -1).await {
+                    Ok(rows) => rows,
+                    Err(error) => return internal_error(error),
+                }
+            } else {
+                Vec::new()
+            };
+            (mappings, known)
         }
-        Err(error) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({"error": error.to_string()})),
-            )
-                .into_response();
-        }
-    };
-    let known_identities = match runtime {
-        RuntimeState::Running { bridge, .. } if query.include_known.unwrap_or(true) => {
-            match bridge.store().export_identities().await {
-                Ok(records) => records,
+        RuntimeState::Setup { .. } => {
+            let path = mapping_file.clone();
+            match tokio::task::spawn_blocking(move || CustomMappings::load(&path, self_id)).await {
+                Ok(Ok(mappings)) => (mappings, Vec::new()),
+                Ok(Err(error)) => return internal_error(error),
                 Err(error) => return internal_error(error),
             }
-            .into_iter()
-            .map(|record| KnownIdentity {
-                entity_id: record.entity_id,
-                kind: record.target_kind,
-                openid: record.external_id,
-            })
-            .collect()
         }
-        _ => Vec::new(),
     };
     let groups: Vec<MappingEntry> = mappings
         .groups
@@ -781,7 +772,7 @@ async fn get_mappings(
 fn parse_mapping_kind(kind: &str) -> Option<IdentityKind> {
     match kind {
         "group" => Some(IdentityKind::Group),
-        "user" => Some(IdentityKind::Member),
+        "user" => Some(IdentityKind::User),
         _ => None,
     }
 }
@@ -829,7 +820,7 @@ async fn add_mapping(
         {
             Ok(change) => Json(json!({
                 "ok": true,
-                "entity_id": change.entity_id,
+                "entity_id": change.onebot_id,
                 "previous_id": change.previous_id,
                 "changed": change.changed,
             }))
@@ -853,14 +844,7 @@ async fn add_mapping(
         RuntimeState::Setup { .. } => {
             let result = tokio::task::spawn_blocking(move || {
                 let mut mappings = CustomMappings::load(&mapping_file, self_id)?;
-                match kind {
-                    IdentityKind::Group => {
-                        mappings.groups.insert(openid, request.id);
-                    }
-                    IdentityKind::User | IdentityKind::Member => {
-                        mappings.users.insert(openid, request.id);
-                    }
-                }
+                mappings.entries_mut(kind).insert(openid, request.id);
                 mappings.validate(self_id)?;
                 mappings.save(&mapping_file)?;
                 Ok::<(), crate::store::MappingError>(())
@@ -923,6 +907,11 @@ async fn delete_mapping(
                 "new_id": new_id,
             }))
             .into_response(),
+            Err(StoreError::MappingConflict) => (
+                StatusCode::CONFLICT,
+                Json(json!({"error": "自动分配的号码已被占用"})),
+            )
+                .into_response(),
             Err(StoreError::InvalidConfig) => (
                 StatusCode::BAD_REQUEST,
                 Json(json!({"error": "OpenID 无效"})),
@@ -937,10 +926,8 @@ async fn delete_mapping(
         RuntimeState::Setup { .. } => {
             let result = tokio::task::spawn_blocking(move || {
                 let mut mappings = CustomMappings::load(&mapping_file, self_id)?;
-                let removed = match kind {
-                    IdentityKind::Group => mappings.groups.remove(&openid),
-                    IdentityKind::User | IdentityKind::Member => mappings.users.remove(&openid),
-                };
+                kind.validate_openid(&openid)?;
+                let removed = mappings.entries_mut(kind).remove(&openid);
                 if removed.is_none() {
                     return Ok::<Option<i64>, crate::store::MappingError>(None);
                 }

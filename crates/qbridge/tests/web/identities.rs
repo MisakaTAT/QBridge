@@ -12,34 +12,37 @@ async fn page(server: &TestServer, query: &str) -> Value {
 }
 
 #[tokio::test]
-async fn search_matches_literal_openid_or_numeric_id_and_pages_tied_entities() {
+async fn search_matches_literal_openid_or_numeric_id_across_number_spaces() {
     let dir = TempDir::new("identity-search");
     let db = dir.join("store.sqlite");
     let store = Store::open(&db, "102030405").unwrap();
-    let id = store.identity(IdentityKind::User, "Case_%A").await.unwrap();
+    let id = 42;
+    let mut mappings = qbridge::store::CustomMappings::default();
+    mappings.groups.insert("Case_A".into(), id);
+    mappings.users.insert("Case_B".into(), id);
+    mappings.users.insert("CaseXY".into(), 60);
     store
-        .bind_identity(IdentityKind::User, "Case_%B", id)
+        .apply_custom_mappings(&mappings, 10_000)
         .await
         .unwrap();
-    store.identity(IdentityKind::Group, "CaseXY").await.unwrap();
     let (server, hub) =
         running_server(dir.join("config.toml"), dir.join("mappings.toml"), store).await;
 
-    let first = page(&server, "?q=%20cAsE_%25%20&limit=1").await;
+    let first = page(&server, "?q=%20cAsE_%20&limit=1").await;
     assert_eq!(
         first["known_identities"],
-        json!([{"entity_id":id,"kind":"user","openid":"Case_%A"}])
+        json!([{"entity_id":id,"kind":"group","openid":"Case_A"}])
     );
     assert_eq!(first["has_more"], true);
-    let last = page(&server, "?q=case_%25&limit=1&offset=1").await;
+    let last = page(&server, "?q=case_&limit=1&offset=1").await;
     assert_eq!(
         last["known_identities"],
-        json!([{"entity_id":id,"kind":"user","openid":"Case_%B"}])
+        json!([{"entity_id":id,"kind":"user","openid":"Case_B"}])
     );
     assert_eq!(last["has_more"], false);
     let by_id = page(&server, &format!("?q={id}")).await;
     assert_eq!(by_id["known_identities"].as_array().unwrap().len(), 2);
-    let past_end = page(&server, "?q=case_%25&offset=2").await;
+    let past_end = page(&server, "?q=case_&offset=2").await;
     assert_eq!(past_end["known_identities"], json!([]));
     assert_eq!(past_end["has_more"], false);
     hub.shutdown();
@@ -50,11 +53,12 @@ async fn search_matches_literal_openid_or_numeric_id_and_pages_tied_entities() {
 async fn identity_pages_have_a_bounded_default_and_reject_invalid_ranges() {
     let dir = TempDir::new("identity-limit");
     let store = Store::open(&dir.join("store.sqlite"), "102030405").unwrap();
-    let ids = (0..101).map(|n| format!("USER_{n}")).collect::<Vec<_>>();
-    store
-        .identity_batch(IdentityKind::User, &ids)
-        .await
-        .unwrap();
+    for n in 0..101 {
+        store
+            .identity(IdentityKind::User, &format!("USER_{n}"))
+            .await
+            .unwrap();
+    }
     let (server, hub) =
         running_server(dir.join("config.toml"), dir.join("mappings.toml"), store).await;
     let client = reqwest::Client::new();
@@ -106,18 +110,15 @@ async fn identity_pages_have_a_bounded_default_and_reject_invalid_ranges() {
 }
 
 #[tokio::test]
-async fn mapping_summary_does_not_query_the_identity_table() {
+async fn mapping_summary_shows_applied_numbers_until_reload() {
     let dir = TempDir::new("identity-summary");
-    let db = dir.join("store.sqlite");
-    drop(Store::open(&db, "102030405").unwrap());
-    rusqlite::Connection::open(&db)
-        .unwrap()
-        .execute("DROP TABLE identity", [])
-        .unwrap();
-    let store = Store::open(&db, "102030405").unwrap();
+    let store = Store::open(&dir.join("store.sqlite"), "102030405").unwrap();
     let mapping_path = dir.join("mappings.toml");
     std::fs::write(&mapping_path, "[groups]\nGROUP_A = 42\n").unwrap();
-    let (server, hub) = running_server(dir.join("config.toml"), mapping_path, store).await;
+    let applied = qbridge::store::CustomMappings::load(&mapping_path, 10_000).unwrap();
+    store.apply_custom_mappings(&applied, 10_000).await.unwrap();
+    let (server, hub) = running_server(dir.join("config.toml"), mapping_path.clone(), store).await;
+    std::fs::write(&mapping_path, "[groups]\nGROUP_A = 45\n").unwrap();
     let client = reqwest::Client::new();
     let summary = client
         .get(server.url("/api/mappings?include_known=false"))
@@ -130,13 +131,11 @@ async fn mapping_summary_does_not_query_the_identity_table() {
         summary.json::<Value>().await.unwrap()["groups"],
         json!([{"openid":"GROUP_A", "id":42}])
     );
-    let failed = client
-        .get(server.url("/api/mappings/identities"))
-        .bearer_auth("map-token")
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(failed.status(), 500);
+    let known = page(&server, "").await;
+    assert_eq!(
+        known["known_identities"],
+        json!([{"entity_id":42,"kind":"group","openid":"GROUP_A"}])
+    );
     hub.shutdown();
     server.stop().await;
 }
