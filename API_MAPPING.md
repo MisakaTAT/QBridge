@@ -138,6 +138,7 @@ OneBot v11 的 38 个标准动作名中，QBridge 没有实现的会返回 `UNSU
 | 普通发送 | 从同会话未过期且仍有额度的入站消息池按最早优先（FIFO）取 `d.id` 和下一个 `msg_seq`；群聊先轮转消耗所有消息的前 5 次，再按最早顺序使用 6~50 次 |
 | `reply.id` 指向入站消息 | 优先使用该条消息的被动上下文（有 `msg_idx` 时附加原生引用）；若该条已过窗口或用尽，则从入站消息池借用最早一条可用消息作被动上下文 |
 | `reply.id` 指向机器人消息 | 引用索引用缓存中的 `ext_info.ref_idx`；被动上下文从入站消息池按 FIFO 取最早一条 |
+| `reply.id` 指向引用快照还原的消息 | 返回 `111 QUOTE_REFERENCE_UNAVAILABLE` |
 | `active=true` | 省略 `msg_id`/`msg_seq`，不占用被动序号 |
 | 无可用入站上下文 / 被动回复被 QQ 明确拒绝 | 普通消息记录 WARN 后自动换弹或降级为主动消息发送（省略 `msg_id`/`msg_seq` 与引用）；单聊流式消息仍返回 `REPLY_CONTEXT_UNAVAILABLE` / `REPLY_LIMIT_EXCEEDED`（111） |
 
@@ -148,7 +149,9 @@ OneBot v11 的 38 个标准动作名中，QBridge 没有实现的会返回 `UNSU
 `send_private_forward_msg`、`send_group_forward_msg`、`send_forward_msg` 以及普通发送中的纯 node 消息，都会渲染为一条 QQ 自定义 Markdown。
 
 - 节点正文按原顺序展开，相邻节点用独占一行的 `-----` 分隔。缓存引用节点取原消息正文，嵌套节点使用相同格式。
+- 渲染时跳过节点正文中的 `reply` 段，也跳过因此变空的节点。整份转发没有可发送内容时返回参数错误。普通 `send_msg` 中与 `node` 并列的 `reply` 可为整条转发添加引用。
 - 节点文本使用与图文混排和群成员提及相同的 Markdown 转义和网址识别规则。
+- 节点中的 `at` 发给 QQ 时作为普通文字显示。`at(all)` 显示为 `@全体成员`。引用节点按原消息会话查资料，自定义节点使用发送目标，嵌套节点沿用当前会话。群聊依次使用本地群名片、昵称、ID，私聊依次使用本地昵称、ID。可读取库中仍存在的过期资料，缺失时直接使用ID。
 - 自定义节点接受 OB11 作者字段 `user_id` / `uin` 和 `nickname` / `name`。发送时静默丢弃这些值，`get_msg` 读取本次发送的节点时也会省略它们。
 - 支持自定义节点、本地缓存引用节点、嵌套节点、HTTP(S) URL 图片和本地/Base64 图片。图片沿用 Markdown 的外链与素材规则。同一条转发中的重复 URL 共用解析结果，超限占位的换行按各正文块判断。
 - 缓存引用节点只使用远程图片或已有 QQ 素材。语音、视频等不支持的节点段返回 `UNSUPPORTED_SEGMENT`。
@@ -170,12 +173,16 @@ OneBot v11 的 38 个标准动作名中，QBridge 没有实现的会返回 `UNSU
 | `INTERACTION_CREATE` | `notice` / `interaction`，子类型 `button` |
 
 - 附件按 MIME 转为 `image`、`record`、`video`；其他类型转为 `qq_attachment` 扩展段。
-- 入站消息附加 `to_me` 布尔字段（私聊与 `GROUP_AT_MESSAGE_CREATE` 为 `true`，`GROUP_MESSAGE_CREATE` 仅在提及机器人时为 `true`）。群消息自动剔除 `@机器人` 与紧随的前导空白，并将 `<qqbot-at-user id="member_openid" />` 和 `<qqbot-at-everyone />` 还原为 OB11 `at` 段。接收时也兼容旧成员标签 `<@openid>` 和 `<@!openid>`。
+- 入站消息有非空 `ref_msg_idx` 时去掉正文开头的一个半角空格（给官方bug擦屁股），优先匹配同会话内未过期的真实消息。真实消息重号时取本地 ID 最大的一条，其次复用同索引的有效还原消息。匹配成功后在首位生成 `reply`。
+- 表中无匹配时，从 `qq.data.msg_elements` 取首个 `msg_idx` 精确匹配且能还原内容的元素，按顺序保存有 URL 的图片和非空文本。图片的 `file` 和 `url` 使用原始 URL。存在可用内容时创建还原消息，用其本地 ID 生成 `reply`。`get_msg` 回读时也可补建。
+- `get_msg` 返回还原消息时使用创建时刻，`user_id` 和 `sender.user_id` 都为 `0`。图片可通过 `get_image` 查询，合并转发可通过 `node.id` 展开其正文。撤回返回 `113 MESSAGE_NOT_OWNED`，用作快速操作上下文返回 `111 REPLY_CONTEXT_UNAVAILABLE`。
+- 入站消息附加 `to_me` 布尔字段。私聊与 `GROUP_AT_MESSAGE_CREATE` 为 `true`，`GROUP_MESSAGE_CREATE` 在正文提及机器人时为 `true`。群消息保留以上规则处理后的正文空白，将 `<qqbot-at-user id="member_openid" />`、`<qqbot-at-everyone />`、`<@openid>` 和 `<@!openid>` 转为 OB11 `at` 段。对机器人自身的提及使用 `self_id`。
+- 开启 `[qq].prepend_self_mention_on_group_at` 后，会在正文前补一个 `at(self_id)` 和一个半角空格，有 `reply` 时补在其后。
 - 私聊消息更新 `private_profile_cache`。群消息按群和用户 OpenID 更新 `group_profile_cache`，其中 `member_nickname` 对应群名片，消息时间用于记录最近发言。携带资料的提及只更新提及对象自身的资料。明确退群时移除该成员的群资料，机器人离群时清理该群全部成员资料。
 - `qq` 扩展字段保留官方消息 ID、作者、`message_scene` 和事件数据。入站缓存保留 QQ 原始事件体里的 `is_you`，转换时用它识别对机器人的提及，对外事件省略该字段。
 - 群成员和入群申请事件需要 Gateway intent `group_member`（1<<24）；入群申请的 `flag` 格式为 `qq_group:{group_id}:{user_id}:{join_request_id}`，`set_group_add_request` 会解析它。
 - 官方 `GROUP_MEMBER_ADD`/`GROUP_MEMBER_REMOVE` 事件体只有 `timestamp`、`group_openid`、`member_openid`（退出事件另有 `user_openid`），**不包含操作者**。因此 `operator_id` 为 `null`，无法仅凭事件判断是群主/管理员操作还是成员主动退出；只有部分平台版本额外携带 `op_member_openid` 时才能映射操作者和 `kick`。
-- 入站缓存保存 QQ 完整事件体 `d`，出站缓存保存 OneBot 消息段和节点，身份引用以 OpenID 表示。按 ID 引用的合并转发节点和 `get_msg` 共用回读逻辑。重复的官方消息 ID 按会话去重。
+- 入站缓存（`source_type=0`）原样保存 QQ 事件体 `d`。机器人消息（`source_type=1`）和引用快照还原消息（`source_type=2`）通过 `onebot_content` 保存 OneBot 消息段。被动回复池只使用入站消息。按 ID 引用的合并转发节点和 `get_msg` 共用回读逻辑。
 - 事件转换失败只跳过该事件并记录 WARN，不中断事件源。
 - Gateway 启动时优先调用 `/gateway/bot` 获取地址、推荐分片数与并发限额（不可用时回退 `/gateway`），可通过 `qq.shards` 配置 `"auto"`、总分片数 `N` 或单分片 `[id, count]`。各分片独立保存 Resume 检查点；在桥接层处理完事件并尝试提交给下游队列后，才保存用于进程重启的 Resume 序号。同一进程内重连使用最近接收的序号，已排队事件继续处理。若进程在消息写入缓存后、分发前退出，Resume 重放仍可能被消息去重拦截。
 - Webhook 在事件进入内存队列时返回成功，队列满时返回 503 请求 QQ 重试。进程退出会丢失仍在内存中的事件。

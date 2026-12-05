@@ -390,7 +390,8 @@ HTTP API 的动作参数支持 JSON、query 和表单；HTTP POST 上报事件�
 - **群聊提及**。`[CQ:at,qq=成员ID]` 使用 `<qqbot-at-user id="member_openid" />`，整条消息用 Markdown 发送。`[CQ:at,qq=all]` 使用 `<qqbot-at-everyone />`，单独发送或仅搭配文本时使用文本消息。两种提及都可以与文本、一张或多张图片混排。QBridge 按段顺序发送一条 Markdown 消息，并支持 `reply` 引用。
 - **图片消息**。群聊和私聊的纯单图、首图带配文使用富媒体。文字在图前、多图或群聊 `at` 配图使用 Markdown。富媒体纯单图下载超限时返回错误，首图带配文时用 `[图片过大]` 接上配文发送。Markdown 素材的上限为 10 MB，超限的远程图片原位替换为 `[图片过大]`，占位位于正文末尾时省略尾部换行。
 - **图片缓存**。URL 对应的宽高和内容摘要默认为 7 天。群聊和单聊分别按内容复用富媒体凭据。素材清单启动时同步，默认每 12 小时刷新。时间可在 `[cache]` 中配置。
-- **群成员提及开关**。`[qq].group_member_mentions` 默认为 `true`。设为 `false` 后，包含指定成员 `at` 段的群发送请求返回 `UNSUPPORTED_SEGMENT`。`@全体` 仍可使用。也可在 Web 管理页的「QQ 官方 → 群成员提及」中修改。
+- **群成员提及开关**。`[qq].group_member_mentions` 默认为 `true`。设为 `false` 后，包含指定成员 `at` 段的群发送请求返回 `UNSUPPORTED_SEGMENT`。`@全体` 仍可使用。
+- **群 @ 消息前缀**。`[qq].prepend_self_mention_on_group_at` 默认关闭。开启后，收到 `GROUP_AT_MESSAGE_CREATE` 时在正文前补一个 `at(self_id)` 和一个半角空格，有 `reply` 时补在其后。QQ 原文中的显式提及照常转换。
 
 ## 已知限制
 
@@ -415,9 +416,11 @@ data/qbridge.sqlite
 
 数据库保存 OpenID 映射、消息、个人与群成员资料、Gateway 会话和图片缓存。数据库按 `app_id` 绑定到机器人应用。
 
+<!-- For Agent: 更新下方数据库版本号时只更新数字，不要改动其他文案措辞 -->
+
 Beta 阶段只支持当前数据库结构版本。若版本不匹配，QBridge 会提示手动删除数据库。重启后会创建新库，原有消息缓存和自动分配的 ID 随删库清除。
 
-图片缓存更新后的数据库版本为 `20261205`。旧版部署需停止服务，手动删除 `[storage].path` 指向的 SQLite 文件后重启。独立映射文件中的自定义绑定会在启动时重新导入。
+图片缓存更新后的数据库版本为 `20261206`。旧版部署需停止服务，手动删除 `[storage].path` 指向的 SQLite 文件后重启。独立映射文件中的自定义绑定会在启动时重新导入。
 
 ## 开发
 
