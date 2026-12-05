@@ -101,7 +101,7 @@ async fn database_is_bound_to_its_app_id_and_schema_version() {
     let version: i64 = connection
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 20261205);
+    assert_eq!(version, 20261206);
     connection.execute_batch("PRAGMA user_version=99;").unwrap();
     drop(connection);
     let Err(error) = Store::open(&path, "app") else {

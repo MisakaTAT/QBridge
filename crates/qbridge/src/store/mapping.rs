@@ -1,6 +1,6 @@
 //! OpenID 号码分配、映射事务及自定义映射文件。
 
-use super::{Error, MessageNumber, Store, database};
+use super::{Error, Store, database};
 use qbridge_qq::{GroupOpenId, Peer, UserOpenId};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
@@ -300,34 +300,6 @@ impl Store {
         Ok(id)
     }
 
-    pub(crate) async fn with_message_numbers<T: Send + 'static>(
-        &self,
-        create: bool,
-        render: impl FnOnce(&MessageNumber<'_>) -> Result<T, Error> + Send + 'static,
-    ) -> Result<T, Error> {
-        let store = self.clone();
-        self.call(move |connection| {
-            let behavior = if create {
-                TransactionBehavior::Immediate
-            } else {
-                TransactionBehavior::Deferred
-            };
-            let transaction = connection
-                .transaction_with_behavior(behavior)
-                .map_err(database)?;
-            let result = render(&|kind, openid| {
-                if create {
-                    store.ensure_mapping(&transaction, kind, openid)
-                } else {
-                    mapping_id(&transaction, kind, openid)?.ok_or(Error::InvalidContent)
-                }
-            })?;
-            transaction.commit().map_err(database)?;
-            Ok(result)
-        })
-        .await
-    }
-
     pub async fn openid(&self, kind: IdentityKind, id: i64) -> Result<Option<String>, Error> {
         self.call(move |connection| mapping_openid(connection, kind, id))
             .await
@@ -339,14 +311,12 @@ impl Store {
     ) -> Result<std::collections::HashMap<(IdentityKind, i64), String>, Error> {
         self.call(move |connection| {
             let transaction = connection.transaction().map_err(database)?;
-            let openids = keys
-                .into_iter()
-                .map(|(kind, id)| {
-                    let openid =
-                        mapping_openid(&transaction, kind, id)?.ok_or(Error::UnknownTarget)?;
-                    Ok(((kind, id), openid))
-                })
-                .collect::<Result<_, Error>>()?;
+            let mut openids = std::collections::HashMap::with_capacity(keys.len());
+            for (kind, id) in keys {
+                if let Some(openid) = mapping_openid(&transaction, kind, id)? {
+                    openids.insert((kind, id), openid);
+                }
+            }
             transaction.commit().map_err(database)?;
             Ok(openids)
         })

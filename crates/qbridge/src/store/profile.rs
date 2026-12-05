@@ -202,6 +202,47 @@ impl Store {
         Ok(profile)
     }
 
+    pub(crate) async fn forward_mention_name(
+        &self,
+        peer: &Peer,
+        openid: &str,
+    ) -> Result<Option<String>, Error> {
+        let app_id = self.app_id.clone();
+        let peer = peer.clone();
+        let openid = openid.to_owned();
+        self.call(move |connection| {
+            let names = |row: &Row<'_>| {
+                Ok((
+                    row.get::<_, Option<String>>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                ))
+            };
+            let names = match &peer {
+                Peer::Group(group) => connection.query_row(
+                    "SELECT card, nickname FROM group_profile_cache
+                     WHERE app_id=?1 AND group_openid=?2 AND user_openid=?3",
+                    params![&*app_id, group.as_str(), openid],
+                    names,
+                ),
+                Peer::User(_) => connection.query_row(
+                    "SELECT NULL, nickname FROM private_profile_cache
+                     WHERE app_id=?1 AND user_openid=?2",
+                    params![&*app_id, openid],
+                    names,
+                ),
+            }
+            .optional()
+            .map_err(database)?;
+            Ok(names.and_then(|(card, nickname)| {
+                [card, nickname]
+                    .into_iter()
+                    .flatten()
+                    .find(|name| !name.trim().is_empty())
+            }))
+        })
+        .await
+    }
+
     pub(crate) async fn private_friends(&self, now: i64) -> Result<Vec<(i64, String)>, Error> {
         let app_id = self.app_id.clone();
         self.call(move |connection| {

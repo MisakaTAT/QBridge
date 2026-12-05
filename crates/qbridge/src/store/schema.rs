@@ -4,7 +4,7 @@ use super::{Error, database};
 use rusqlite::{Connection, Transaction, TransactionBehavior, params};
 use serde_json::Value;
 
-const SCHEMA_VERSION: i64 = 20261205;
+const SCHEMA_VERSION: i64 = 20261206;
 
 pub(super) fn prepare(connection: &mut Connection) -> Result<(), Error> {
     let version: i64 = connection
@@ -15,7 +15,12 @@ pub(super) fn prepare(connection: &mut Connection) -> Result<(), Error> {
     } else if version != SCHEMA_VERSION {
         return Err(Error::SchemaVersion(version));
     }
-    Ok(())
+    connection
+        .execute_batch(
+            "CREATE INDEX IF NOT EXISTS message_reference ON message(reference)
+             WHERE reference IS NOT NULL;",
+        )
+        .map_err(database)
 }
 
 fn initialize(connection: &mut Connection) -> Result<(), Error> {
@@ -81,30 +86,32 @@ fn initialize(connection: &mut Connection) -> Result<(), Error> {
                 type TEXT NOT NULL CHECK(type IN ('private','group')),
                 user_openid TEXT REFERENCES user_mapping(openid),
                 group_openid TEXT REFERENCES group_mapping(openid),
-                official_id TEXT NOT NULL,
-                inbound INTEGER NOT NULL CHECK(inbound IN (0,1)),
+                official_id TEXT,
+                source_type INTEGER NOT NULL CHECK(source_type IN (0,1,2)),
                 created INTEGER NOT NULL,
                 expires INTEGER NOT NULL,
                 content TEXT,
-                outbound_onebot_content TEXT,
+                onebot_content TEXT,
                 event_type TEXT,
                 event_id TEXT,
                 bot_mention_id TEXT,
                 reference TEXT,
                 next_seq INTEGER NOT NULL DEFAULT 1,
                 CHECK((type='private' AND user_openid IS NOT NULL AND group_openid IS NULL)
-                   OR (type='group' AND group_openid IS NOT NULL AND ((user_openid IS NOT NULL)=inbound))),
-                CHECK((inbound=1 AND content IS NOT NULL AND outbound_onebot_content IS NULL AND event_type IS NOT NULL)
-                   OR (inbound=0 AND content IS NULL AND outbound_onebot_content IS NOT NULL
+                   OR (type='group' AND group_openid IS NOT NULL AND ((user_openid IS NOT NULL)=(source_type=0)))),
+                CHECK((official_id IS NULL)=(source_type=2)),
+                CHECK(source_type<>2 OR (reference IS NOT NULL AND reference<>'')),
+                CHECK((source_type=0 AND content IS NOT NULL AND onebot_content IS NULL AND event_type IS NOT NULL)
+                   OR (source_type IN (1,2) AND content IS NULL AND onebot_content IS NOT NULL
                        AND event_type IS NULL AND event_id IS NULL AND bot_mention_id IS NULL))
              );
              CREATE UNIQUE INDEX message_private_official ON message(user_openid, official_id) WHERE type='private';
              CREATE UNIQUE INDEX message_group_official ON message(group_openid, official_id) WHERE type='group';
              CREATE INDEX message_expiry ON message(expires);
              CREATE INDEX message_private_reply ON message(user_openid, created, id)
-                WHERE type='private' AND inbound=1;
+                WHERE type='private' AND source_type=0;
              CREATE INDEX message_group_reply ON message(group_openid, created, id)
-                WHERE type='group' AND inbound=1;
+                WHERE type='group' AND source_type=0;
              CREATE TABLE message_image (
                 alias TEXT NOT NULL,
                 message_id INTEGER NOT NULL REFERENCES message(id) ON DELETE CASCADE,
@@ -231,6 +238,22 @@ mod tests {
     }
 
     #[test]
+    fn adds_a_non_unique_reference_index_to_an_existing_database() {
+        let mut connection = Connection::open_in_memory().unwrap();
+        initialize(&mut connection).unwrap();
+        prepare(&mut connection).unwrap();
+        prepare(&mut connection).unwrap();
+        let unique: bool = connection
+            .query_row(
+                r#"SELECT "unique" FROM pragma_index_list('message') WHERE name='message_reference'"#,
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(!unique);
+    }
+
+    #[test]
     fn enforces_message_identity_and_body_shapes() {
         let mut connection = Connection::open_in_memory().unwrap();
         connection.execute_batch("PRAGMA foreign_keys=ON").unwrap();
@@ -241,33 +264,83 @@ mod tests {
              INSERT INTO group_mapping(openid, auto_id) VALUES ('G', 1);",
             )
             .unwrap();
-        let insert = |kind, user, group, inbound, raw, sent, id| {
+        let insert = |kind, user, group, source, raw, segments, id| {
             connection.execute(
-            "INSERT INTO message(type,user_openid,group_openid,inbound,content,outbound_onebot_content,event_type,official_id,created,expires)
-             VALUES (?1,?2,?3,?4,?5,?6,CASE WHEN ?4 THEN 'EVENT' END,?7,0,1)",
-            params![kind, user, group, inbound, raw, sent, id],
-        )
+                "INSERT INTO message(type,user_openid,group_openid,source_type,content,onebot_content,
+                                     event_type,official_id,created,expires,reference)
+                 VALUES (?1,?2,?3,?4,?5,?6,CASE WHEN ?4=0 THEN 'EVENT' END,?7,0,1,'REFIDX')",
+                params![kind, user, group, source, raw, segments, id],
+            )
         };
+        let text = Some(r#"[{"type":"text","data":{"text":"hi"}}]"#);
         let valid = [
-            ("private", Some("U"), None, true, Some("{}"), None, "IN"),
-            ("group", Some("U"), Some("G"), true, Some("{}"), None, "IN"),
-            ("private", Some("U"), None, false, None, Some("[]"), "OUT"),
-            ("group", None, Some("G"), false, None, Some("[]"), "OUT"),
+            ("private", Some("U"), None, 0, Some("{}"), None, Some("IN")),
+            (
+                "group",
+                Some("U"),
+                Some("G"),
+                0,
+                Some("{}"),
+                None,
+                Some("IN"),
+            ),
+            ("private", Some("U"), None, 1, None, text, Some("OUT")),
+            ("group", None, Some("G"), 1, None, text, Some("OUT")),
+            ("private", Some("U"), None, 2, None, text, None),
+            ("group", None, Some("G"), 2, None, text, None),
         ];
-        for (kind, user, group, inbound, raw, sent, id) in valid {
-            insert(kind, user, group, inbound, raw, sent, id).unwrap();
-            assert!(insert(kind, user, group, inbound, raw, sent, id).is_err());
+        for (kind, user, group, source, raw, segments, id) in valid {
+            insert(kind, user, group, source, raw, segments, id).unwrap();
+            if id.is_some() {
+                assert!(insert(kind, user, group, source, raw, segments, id).is_err());
+            }
         }
         let invalid = [
-            ("group", None, Some("G"), true, Some("{}"), None),
-            ("group", Some("U"), Some("G"), false, None, Some("[]")),
-            ("private", Some("U"), Some("G"), true, Some("{}"), None),
-            ("private", None, None, true, Some("{}"), None),
-            ("private", Some("U"), None, true, Some("{}"), Some("[]")),
-            ("private", Some("U"), None, false, None, None),
+            (
+                "group",
+                None,
+                Some("G"),
+                0,
+                Some("{}"),
+                None,
+                Some("INVALID"),
+            ),
+            (
+                "group",
+                Some("U"),
+                Some("G"),
+                1,
+                None,
+                text,
+                Some("INVALID"),
+            ),
+            (
+                "private",
+                Some("U"),
+                Some("G"),
+                0,
+                Some("{}"),
+                None,
+                Some("INVALID"),
+            ),
+            ("private", None, None, 0, Some("{}"), None, Some("INVALID")),
+            (
+                "private",
+                Some("U"),
+                None,
+                0,
+                Some("{}"),
+                text,
+                Some("INVALID"),
+            ),
+            ("private", Some("U"), None, 1, None, None, Some("INVALID")),
+            ("private", Some("U"), None, 1, None, text, None),
+            ("group", Some("U"), Some("G"), 2, None, text, None),
+            ("group", None, Some("G"), 2, None, text, Some("INVALID")),
+            ("group", None, Some("G"), 3, None, text, None),
         ];
-        for (kind, user, group, inbound, raw, sent) in invalid {
-            let error = insert(kind, user, group, inbound, raw, sent, "INVALID").unwrap_err();
+        for (kind, user, group, source, raw, segments, id) in invalid {
+            let error = insert(kind, user, group, source, raw, segments, id).unwrap_err();
             assert_eq!(
                 error.sqlite_error_code(),
                 Some(rusqlite::ErrorCode::ConstraintViolation)

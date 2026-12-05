@@ -3,7 +3,7 @@
 //! 单个连接，所有操作经 `spawn_blocking` 执行。结构版本由 `PRAGMA user_version` 记录。
 
 use qbridge_qq::{GroupOpenId, MemberOpenId, Peer, UserOpenId};
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
 mod gateway;
 pub(crate) mod images;
@@ -39,7 +39,7 @@ pub enum Error {
     #[error("the database belongs to a different app_id")]
     AppMismatch,
     #[error(
-        "database schema version {0} is not supported. Stop QBridge, keep mappings.toml, move or delete the database at storage.path, then restart"
+        "database schema version {0} is not supported. Stop QBridge, keep mappings.toml, back up the database at storage.path, then move or delete the database and restart"
     )]
     SchemaVersion(i64),
     #[error("deterministic identity id collision")]
@@ -129,12 +129,119 @@ pub struct InboundBody<'a> {
     pub segments: &'a Value,
 }
 
-pub(crate) type MessageNumber<'a> = dyn Fn(IdentityKind, &str) -> Result<i64, Error> + 'a;
+pub(crate) struct MessageTransaction<'a> {
+    store: &'a Store,
+    transaction: &'a Transaction<'a>,
+    create_mappings: bool,
+    now: i64,
+}
+
+impl MessageTransaction<'_> {
+    pub(crate) fn number(&self, kind: IdentityKind, openid: &str) -> Result<i64, Error> {
+        if self.create_mappings {
+            self.store.ensure_mapping(self.transaction, kind, openid)
+        } else {
+            mapping::mapping_id(self.transaction, kind, openid)?.ok_or(Error::InvalidContent)
+        }
+    }
+
+    pub(crate) fn reply_id(
+        &self,
+        peer: &Peer,
+        reference: &str,
+        official_id: &str,
+    ) -> Result<Option<i32>, Error> {
+        let (kind, column) = message_scope(peer);
+        self.transaction
+            .query_row(
+                &format!(
+                    "SELECT id FROM message WHERE type='{kind}' AND {column}=?1 AND reference=?2
+                     AND expires>?3 AND (source_type=2 OR official_id<>?4)
+                     ORDER BY source_type=2, id DESC LIMIT 1"
+                ),
+                params![peer.openid(), reference, self.now, official_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(database)
+    }
+
+    pub(crate) fn save_snapshot(
+        &self,
+        peer: &Peer,
+        reference: &str,
+        ttl_secs: i64,
+        segments: &Value,
+    ) -> Result<i32, Error> {
+        let transaction = self.transaction;
+        schema::ensure_id_available(transaction)?;
+        let (kind, _) = message_scope(peer);
+        let (user, group) = message_targets(peer);
+        transaction
+            .execute(
+                "INSERT INTO message(type,user_openid,group_openid,source_type,created,expires,
+                                     onebot_content,reference)
+                 VALUES(?1,?2,?3,2,?4,?5,?6,?7)",
+                params![
+                    kind,
+                    user,
+                    group,
+                    self.now,
+                    self.now.saturating_add(ttl_secs),
+                    serde_json::to_string(segments)?,
+                    reference
+                ],
+            )
+            .map_err(database)?;
+        let id = i32::try_from(transaction.last_insert_rowid()).map_err(|_| Error::IdExhausted)?;
+        schema::index_images(transaction, id, segments)?;
+        Ok(id)
+    }
+
+    pub(crate) fn save_inbound(
+        &self,
+        peer: &Peer,
+        official_id: &str,
+        created: i64,
+        expires: i64,
+        content: InboundBody<'_>,
+        reference: Option<&str>,
+    ) -> Result<Option<i32>, Error> {
+        if !content.data.is_object() {
+            return Err(Error::InvalidContent);
+        }
+        let transaction = self.transaction;
+        schema::ensure_id_available(transaction)?;
+        let (kind, _) = message_scope(peer);
+        let (private, group) = message_targets(peer);
+        let user = private.or_else(|| content.member.map(MemberOpenId::as_str));
+        let raw = serde_json::to_string(content.data)?;
+        let inserted = transaction
+            .execute(
+                "INSERT INTO message(type,user_openid,group_openid,official_id,source_type,created,expires,
+                                     content,event_type,event_id,bot_mention_id,reference)
+                 VALUES(?1,?2,?3,?4,0,?5,?6,?7,?8,?9,?10,?11) ON CONFLICT DO NOTHING",
+                params![kind, user, group, official_id, created, expires, raw, content.event_type,
+                        content.event_id, content.bot_mention_id, reference],
+            )
+            .map_err(database)?;
+        if inserted == 0 {
+            return Ok(None);
+        }
+        let id = i32::try_from(transaction.last_insert_rowid()).map_err(|_| Error::IdExhausted)?;
+        schema::index_images(transaction, id, content.segments)?;
+        Ok(Some(id))
+    }
+
+    pub(crate) fn message(&self, id: i32) -> Result<Option<CachedMessage>, Error> {
+        Store::read_message(self.transaction, id, self.now)
+    }
+}
 
 #[derive(Debug)]
 pub struct CachedMessage {
     pub peer: Peer,
-    pub official_id: String,
+    pub official_id: Option<String>,
     pub created: i64,
     pub reference: Option<String>,
     pub content: CachedContent,
@@ -150,6 +257,7 @@ pub enum CachedContent {
         bot_mention_id: Option<String>,
     },
     Outbound(Value),
+    Snapshot(Value),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -301,6 +409,32 @@ impl Store {
         }
     }
 
+    pub(crate) async fn with_message_transaction<T: Send + 'static>(
+        &self,
+        create_mappings: bool,
+        now: i64,
+        operation: impl FnOnce(&MessageTransaction<'_>) -> Result<Option<T>, Error> + Send + 'static,
+    ) -> Result<Option<T>, Error> {
+        let store = self.clone();
+        self.call(move |connection| {
+            let transaction = connection
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(database)?;
+            let result = operation(&MessageTransaction {
+                store: &store,
+                transaction: &transaction,
+                create_mappings,
+                now,
+            })?;
+            // 重复事件入库返回 None，此时连同可能新建的引用快照一起回滚。
+            if result.is_some() {
+                transaction.commit().map_err(database)?;
+            }
+            Ok(result)
+        })
+        .await
+    }
+
     /// 缓存完整 QQ 事件体。重复的官方 ID 返回 None。
     pub async fn save_inbound(
         &self,
@@ -311,41 +445,31 @@ impl Store {
         content: InboundBody<'_>,
         reference: Option<&str>,
     ) -> Result<Option<i32>, Error> {
-        if !content.data.is_object() {
-            return Err(Error::InvalidContent);
-        }
         let peer = peer.clone();
         let official_id = official_id.to_owned();
         let reference = reference.map(str::to_owned);
-        let raw = serde_json::to_string(content.data)?;
+        let data = content.data.clone();
         let event_type = content.event_type.to_owned();
         let event_id = content.event_id.map(str::to_owned);
         let member = content.member.cloned();
         let bot_mention_id = content.bot_mention_id.map(str::to_owned);
         let segments = content.segments.clone();
-        self.call(move |connection| {
-            let transaction = connection
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(database)?;
-            schema::ensure_id_available(&transaction)?;
-            let (kind, _) = message_scope(&peer);
-            let (private, group) = message_targets(&peer);
-            let user = private.or_else(|| member.as_ref().map(MemberOpenId::as_str));
-            let inserted = transaction
-                .execute(
-                    "INSERT INTO message(type,user_openid,group_openid,official_id,inbound,created,expires,
-                                         content,event_type,event_id,bot_mention_id,reference)
-                     VALUES(?1,?2,?3,?4,1,?5,?6,?7,?8,?9,?10,?11) ON CONFLICT DO NOTHING",
-                    params![kind, user, group, official_id, created, expires, raw, event_type, event_id, bot_mention_id, reference],
-                )
-                .map_err(database)?;
-            if inserted == 0 {
-                return Ok(None);
-            }
-            let id = i32::try_from(transaction.last_insert_rowid()).map_err(|_| Error::IdExhausted)?;
-            schema::index_images(&transaction, id, &segments)?;
-            transaction.commit().map_err(database)?;
-            Ok(Some(id))
+        self.with_message_transaction(false, created, move |messages| {
+            messages.save_inbound(
+                &peer,
+                &official_id,
+                created,
+                expires,
+                InboundBody {
+                    data: &data,
+                    event_type: &event_type,
+                    event_id: event_id.as_deref(),
+                    member: member.as_ref(),
+                    bot_mention_id: bot_mention_id.as_deref(),
+                    segments: &segments,
+                },
+                reference.as_deref(),
+            )
         })
         .await
     }
@@ -376,9 +500,9 @@ impl Store {
             let (user, group) = message_targets(&peer);
             transaction
                 .execute(
-                    "INSERT INTO message(type,user_openid,group_openid,official_id,inbound,created,
-                                         expires,outbound_onebot_content,reference)
-                     VALUES(?1,?2,?3,?4,0,?5,?6,?7,?8)",
+                    "INSERT INTO message(type,user_openid,group_openid,official_id,source_type,created,
+                                         expires,onebot_content,reference)
+                     VALUES(?1,?2,?3,?4,1,?5,?6,?7,?8)",
                     params![
                         kind,
                         user,
@@ -418,8 +542,8 @@ impl Store {
         self.call(move |connection| {
             let updated = connection
                 .execute(
-                    "UPDATE message SET outbound_onebot_content=?1, created=?2, expires=?3,
-                     reference=COALESCE(?4, reference) WHERE id=?5 AND inbound=0",
+                    "UPDATE message SET onebot_content=?1, created=?2, expires=?3,
+                     reference=COALESCE(?4, reference) WHERE id=?5 AND source_type=1",
                     params![segments, created, expires, reference, id],
                 )
                 .map_err(database)?;
@@ -432,10 +556,18 @@ impl Store {
     }
 
     pub async fn message(&self, id: i32, now: i64) -> Result<Option<CachedMessage>, Error> {
-        self.call(move |connection| {
-            let row = connection.query_row(
-                "SELECT type, user_openid, group_openid, official_id, created, reference, inbound,
-                        content, outbound_onebot_content, event_type, event_id, bot_mention_id
+        self.call(move |connection| Self::read_message(connection, id, now))
+            .await
+    }
+
+    fn read_message(
+        connection: &Connection,
+        id: i32,
+        now: i64,
+    ) -> Result<Option<CachedMessage>, Error> {
+        let row = connection.query_row(
+                "SELECT type, user_openid, group_openid, official_id, created, reference, source_type,
+                        content, onebot_content, event_type, event_id, bot_mention_id
                  FROM message WHERE id=?1 AND expires>?2",
                 params![id, now],
                 |row| Ok((
@@ -445,7 +577,7 @@ impl Store {
                     row.get(3)?,
                     row.get(4)?,
                     row.get(5)?,
-                    row.get::<_, bool>(6)?,
+                    row.get::<_, i64>(6)?,
                     row.get::<_, Option<String>>(7)?,
                     row.get::<_, Option<String>>(8)?,
                     row.get::<_, Option<String>>(9)?,
@@ -453,25 +585,26 @@ impl Store {
                     row.get(11)?,
                 )),
             ).optional().map_err(database)?;
-            let Some((
-                kind,
-                user,
-                group,
-                official_id,
-                created,
-                reference,
-                inbound,
-                raw,
-                segments,
-                event_type,
-                event_id,
-                bot_mention_id,
-            )) = row
-            else {
-                return Ok(None);
-            };
-            let peer = stored_peer(&kind, user.as_deref(), group.as_deref())?;
-            let content = if inbound {
+        let Some((
+            kind,
+            user,
+            group,
+            official_id,
+            created,
+            reference,
+            source_type,
+            raw,
+            segments,
+            event_type,
+            event_id,
+            bot_mention_id,
+        )) = row
+        else {
+            return Ok(None);
+        };
+        let peer = stored_peer(&kind, user.as_deref(), group.as_deref())?;
+        let content = match source_type {
+            0 => {
                 let raw = raw.ok_or(Error::InvalidContent)?;
                 let member = if kind == "group" {
                     Some(
@@ -488,18 +621,35 @@ impl Store {
                     member,
                     bot_mention_id,
                 }
-            } else {
-                CachedContent::Outbound(serde_json::from_str(
-                    &segments.ok_or(Error::InvalidContent)?,
-                )?)
-            };
-            Ok(Some(CachedMessage {
-                peer,
-                official_id,
-                created,
-                reference,
-                content,
-            }))
+            }
+            1 | 2 => {
+                let segments = serde_json::from_str(&segments.ok_or(Error::InvalidContent)?)?;
+                if source_type == 1 {
+                    CachedContent::Outbound(segments)
+                } else {
+                    CachedContent::Snapshot(segments)
+                }
+            }
+            _ => return Err(Error::InvalidContent),
+        };
+        Ok(Some(CachedMessage {
+            peer,
+            official_id,
+            created,
+            reference,
+            content,
+        }))
+    }
+
+    pub(crate) async fn is_snapshot(&self, id: i32) -> Result<bool, Error> {
+        self.call(move |connection| {
+            connection
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM message WHERE id=?1 AND source_type=2)",
+                    [id],
+                    |row| row.get(0),
+                )
+                .map_err(database)
         })
         .await
     }
@@ -509,19 +659,25 @@ impl Store {
         let (kind, column) = message_scope(peer);
         let openid = peer.openid().to_owned();
         self.call(move |connection| {
-            let row: Option<(Option<String>, bool)> = connection
+            let row: Option<(Option<String>, i64)> = connection
                 .query_row(
-                    &format!("SELECT reference, inbound FROM message WHERE id=?1 AND type='{kind}' AND {column}=?2 AND expires>?3"),
+                    &format!(
+                        "SELECT reference, source_type FROM message WHERE id=?1 AND
+                         (source_type=2 OR (type='{kind}' AND {column}=?2 AND expires>?3))"
+                    ),
                     params![id, openid, now],
                     |row| Ok((row.get(0)?, row.get(1)?)),
                 )
                 .optional()
                 .map_err(database)?;
-            let (reference, inbound) = row.ok_or(Error::ReplyContextUnavailable)?;
+            let (reference, source_type) = row.ok_or(Error::ReplyContextUnavailable)?;
             let reference = reference.filter(|reference| !reference.is_empty());
-            if !inbound && reference.is_none() {
-                return Err(Error::QuoteReferenceUnavailable);
-            }
+            let inbound = match source_type {
+                0 => true,
+                1 if reference.is_some() => false,
+                1 | 2 => return Err(Error::QuoteReferenceUnavailable),
+                _ => return Err(Error::InvalidContent),
+            };
             Ok(Quote { reference, inbound })
         })
         .await
@@ -547,7 +703,7 @@ impl Store {
                     let selected: Option<(i32, String, i64)> = transaction
                         .query_row(
                             &format!("SELECT id, official_id, next_seq FROM message \
-                             WHERE id=?1 AND type='{kind}' AND {column}=?2 AND inbound=1 \
+                             WHERE id=?1 AND type='{kind}' AND {column}=?2 AND source_type=0 \
                              AND expires>?3 AND created>?4 AND created<=?3+30"),
                             params![
                                 id,
@@ -570,7 +726,7 @@ impl Store {
                     let selected: Option<(i32, String, i64)> = transaction
                         .query_row(
                             &format!("SELECT id, official_id, next_seq FROM message \
-                             WHERE type='{kind}' AND {column}=?1 AND inbound=1 \
+                             WHERE type='{kind}' AND {column}=?1 AND source_type=0 \
                              AND expires>?2 AND created>?3 AND created<=?2+30 \
                              AND next_seq<=?4 \
                              ORDER BY CASE WHEN next_seq<=?5 THEN 0 ELSE 1 END, created ASC, id ASC \
@@ -592,7 +748,7 @@ impl Store {
                         let has_any_in_window: Option<i64> = transaction
                             .query_row(
                                 &format!("SELECT 1 FROM message \
-                                 WHERE type='{kind}' AND {column}=?1 AND inbound=1 \
+                                 WHERE type='{kind}' AND {column}=?1 AND source_type=0 \
                                  AND expires>?2 AND created>?3 AND created<=?2+30 \
                                  LIMIT 1"),
                                 params![
@@ -637,7 +793,8 @@ impl Store {
             connection
                 .execute(
                     &format!(
-                        "UPDATE message SET next_seq=MAX(next_seq, ?1) WHERE id=?2 AND type='{kind}' AND {column}=?3"
+                        "UPDATE message SET next_seq=MAX(next_seq, ?1)
+                         WHERE id=?2 AND type='{kind}' AND {column}=?3 AND source_type=0"
                     ),
                     params![exhausted, message_id, openid],
                 )
@@ -651,13 +808,20 @@ impl Store {
         self.call(move |connection| {
             let row = connection
                 .query_row(
-                    "SELECT type, user_openid, group_openid, official_id, inbound FROM message WHERE id=?1",
+                    "SELECT type, user_openid, group_openid, official_id, source_type FROM message WHERE id=?1",
                     [id],
-                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?, row.get::<_, Option<String>>(2)?, row.get(3)?, row.get(4)?)),
+                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?, row.get::<_, Option<String>>(2)?, row.get::<_, Option<String>>(3)?, row.get::<_, i64>(4)?)),
                 )
                 .optional()
                 .map_err(database)?;
-            let (kind, user, group, official_id, inbound) = row.ok_or(Error::MessageNotCached)?;
+            let (kind, user, group, official_id, source_type) = row.ok_or(Error::MessageNotCached)?;
+            let inbound = match source_type {
+                0 => true,
+                1 => false,
+                2 => return Err(Error::NotOwned),
+                _ => return Err(Error::InvalidContent),
+            };
+            let official_id = official_id.ok_or(Error::InvalidContent)?;
             let peer = stored_peer(&kind, user.as_deref(), group.as_deref())?;
             Ok(RecallTarget { peer, official_id, inbound })
         }).await
@@ -666,23 +830,24 @@ impl Store {
     /// 删除机器人自己发出的缓存消息。
     pub async fn remove_outbound(&self, id: i32) -> Result<(), Error> {
         self.call(move |connection| {
-            let inbound: Option<bool> = connection
+            let source_type: Option<i64> = connection
                 .query_row(
-                    "SELECT inbound FROM message WHERE id=?1",
+                    "SELECT source_type FROM message WHERE id=?1",
                     params![id],
                     |row| row.get(0),
                 )
                 .optional()
                 .map_err(database)?;
-            match inbound {
+            match source_type {
                 None => Err(Error::MessageNotCached),
-                Some(true) => Err(Error::NotOwned),
-                Some(false) => {
+                Some(0 | 2) => Err(Error::NotOwned),
+                Some(1) => {
                     connection
                         .execute("DELETE FROM message WHERE id=?1", params![id])
                         .map_err(database)?;
                     Ok(())
                 }
+                Some(_) => Err(Error::InvalidContent),
             }
         })
         .await
@@ -692,7 +857,10 @@ impl Store {
     pub async fn remove_recalled(&self, id: i32) -> Result<(), Error> {
         self.call(move |connection| {
             let removed = connection
-                .execute("DELETE FROM message WHERE id=?1", params![id])
+                .execute(
+                    "DELETE FROM message WHERE id=?1 AND source_type IN (0,1)",
+                    params![id],
+                )
                 .map_err(database)?;
             if removed == 0 {
                 return Err(Error::MessageNotCached);
@@ -702,7 +870,7 @@ impl Store {
         .await
     }
 
-    /// 在入站消息缓存中查找图片 URL。
+    /// 在入站消息及引用快照的图片索引中查找 URL。
     pub async fn image_url(&self, file: &str, now: i64) -> Result<Option<String>, Error> {
         let file = file.to_owned();
         self.call(move |connection| {
