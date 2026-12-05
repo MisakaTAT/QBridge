@@ -355,6 +355,8 @@ async fn config_never_leaks_secrets_and_preserves_http_post_secrets_on_removal()
     let mut cfg = initial["config"].clone();
     assert_eq!(cfg["qq"]["group_member_mentions"], true);
     cfg["qq"]["group_member_mentions"] = json!(false);
+    assert_eq!(cfg["qq"]["prepend_self_mention_on_group_at"], false);
+    cfg["qq"]["prepend_self_mention_on_group_at"] = json!(true);
     assert_eq!(cfg["image_download_proxy"], json!({"mode": "unset"}));
     cfg["image_download_proxy"] = json!({
         "mode": "literal",
@@ -432,6 +434,13 @@ async fn config_never_leaks_secrets_and_preserves_http_post_secrets_on_removal()
             .remove("group_member_mentions"),
         Some(json!(false))
     );
+    assert_eq!(
+        updated["qq"]
+            .as_object_mut()
+            .unwrap()
+            .remove("prepend_self_mention_on_group_at"),
+        Some(json!(true))
+    );
     let second_item = updated["http_post"][1].clone();
     updated["http_post"] = json!([second_item]);
     server.reload_rx.close();
@@ -449,6 +458,7 @@ async fn config_never_leaks_secrets_and_preserves_http_post_secrets_on_removal()
 
     let on_disk = Config::load(&config_path).unwrap().resolve().unwrap();
     assert!(!on_disk.qq.group_member_mentions);
+    assert!(on_disk.qq.prepend_self_mention_on_group_at);
     assert_eq!(on_disk.qq.secret, "qq-secret-val");
     assert!(on_disk.image_download_proxy.is_some());
     assert_eq!(on_disk.access_token.as_deref(), Some("ob11-secret-val"));

@@ -546,6 +546,7 @@ async fn run_once(
             config.cache.policy(),
         )
         .with_group_member_mentions(config.qq.group_member_mentions)
+        .with_prepend_self_mention_on_group_at(config.qq.prepend_self_mention_on_group_at)
         .with_image_download(
             config.image_download_proxy.clone(),
             config.image_force_upload_domains.clone(),

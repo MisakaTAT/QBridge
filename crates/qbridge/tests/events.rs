@@ -5,7 +5,10 @@ use qbridge::{
     bridge::Bridge,
     store::{IdentityKind, Store},
 };
-use qbridge_ob11::{Action, Event, EventKind, MessageFormat, action::GetGroupMemberInfo};
+use qbridge_ob11::{
+    Action, Event, EventKind, MessageFormat,
+    action::{GetGroupMemberInfo, MessageRef},
+};
 use qbridge_qq::Envelope;
 use serde_json::{Value, json};
 
@@ -43,7 +46,10 @@ async fn rereads_inbound_numbers_after_reopen_and_old_number_reuse() {
     let message_id = i32::try_from(pushed["message_id"].as_i64().unwrap()).unwrap();
     assert_eq!(pushed["user_id"], 31);
     assert_eq!(pushed["group_id"], 300);
-    assert_eq!(pushed["raw_message"], "hello [CQ:at,qq=32]");
+    assert_eq!(
+        pushed["raw_message"],
+        "[CQ:at,qq=10000] [CQ:at,qq=10000] hello [CQ:at,qq=32]"
+    );
 
     mappings
         .groups
@@ -73,7 +79,10 @@ async fn rereads_inbound_numbers_after_reopen_and_old_number_reuse() {
     assert_eq!(cached["user_id"], 41);
     assert_eq!(cached["sender"]["user_id"], 41);
     assert_eq!(cached["sender"]["card"], "名片");
-    assert_eq!(cached["raw_message"], "hello [CQ:at,qq=42]");
+    assert_eq!(
+        cached["raw_message"],
+        "[CQ:at,qq=10000] [CQ:at,qq=10000] hello [CQ:at,qq=42]"
+    );
     assert_eq!(cached["to_me"], true);
     assert_eq!(cached["qq"]["event_id"], "OUTER-EVENT");
     assert!(cached["qq"]["data"]["mentions"][0].get("is_you").is_none());
@@ -136,6 +145,381 @@ async fn translates_c2c_messages_and_caches_content() {
     assert_eq!(value["user_id"], user);
     let quote = store.quote(&private_peer("USER"), id, 0).await.unwrap();
     assert_eq!(quote.reference.as_deref(), Some("REF"));
+}
+
+#[tokio::test]
+async fn c2c_replies_use_local_ids_in_events_and_get_msg() {
+    let service = service().await;
+    let bridge = service.bridge(memory_store());
+    let time = now();
+    let incoming = |id: &str, content: &str, ext: &[&str]| {
+        Envelope::parse(
+            None,
+            "C2C_MESSAGE_CREATE",
+            json!({
+                "id": id, "timestamp": time, "author": {"user_openid": "USER"},
+                "content": content, "message_scene": {"ext": ext},
+            }),
+        )
+    };
+    let a = event_value(
+        &bridge
+            .translate(incoming("A", "original", &["msg_idx=REFIDX_A=x"]))
+            .await
+            .unwrap(),
+    );
+    let a_id = a["message_id"].to_string();
+    let b = bridge
+        .translate(incoming(
+            "B",
+            "  answer",
+            &["ref_msg_idx=REFIDX_A=x", "msg_idx=REFIDX_B"],
+        ))
+        .await
+        .unwrap();
+    let b_event = event_value(&b);
+    assert_eq!(
+        b_event["message"],
+        json!([
+            {"type": "reply", "data": {"id": a_id}},
+            {"type": "text", "data": {"text": " answer"}},
+        ])
+    );
+    assert_eq!(
+        b_event["raw_message"],
+        format!("[CQ:reply,id={a_id}] answer")
+    );
+    assert_eq!(
+        b.to_value(MessageFormat::String)["message"],
+        b_event["raw_message"]
+    );
+    assert_eq!(b_event["qq"]["data"]["content"], "  answer");
+    assert_eq!(
+        b_event["qq"]["message_scene"]["ext"][0],
+        "ref_msg_idx=REFIDX_A=x"
+    );
+
+    let c = event_value(
+        &bridge
+            .translate(incoming(
+                "C",
+                " ",
+                &["ref_msg_idx=REFIDX_B", "msg_idx=REFIDX_B"],
+            ))
+            .await
+            .unwrap(),
+    );
+    assert_eq!(
+        c["message"],
+        json!([
+            {"type": "reply", "data": {"id": b_event["message_id"].to_string()}},
+        ])
+    );
+
+    for pushed in [b_event, c] {
+        let message_id = i32::try_from(pushed["message_id"].as_i64().unwrap()).unwrap();
+        let cached = qbridge::bridge::query::get_msg(&bridge, MessageRef { message_id }, time)
+            .await
+            .unwrap();
+        assert_eq!(cached["message"], pushed["message"]);
+        assert_eq!(cached["raw_message"], pushed["raw_message"]);
+        assert_eq!(cached["qq"]["data"], pushed["qq"]["data"]);
+    }
+}
+
+#[tokio::test]
+async fn missing_private_quotes_use_the_first_usable_snapshot_and_reuse_its_id() {
+    let service = service().await;
+    let bridge = service.bridge(memory_store());
+    let time = now();
+    let incoming = |id: &str, user: &str, elements: Value| {
+        Envelope::parse(
+            None,
+            "C2C_MESSAGE_CREATE",
+            json!({
+                "id": id, "timestamp": time - 10, "author": {"user_openid": user},
+                "content": "  reply", "message_scene": {"ext": ["ref_msg_idx=REFIDX_A=x"]},
+                "msg_elements": elements,
+            }),
+        )
+    };
+    let first = "https://example.com/first.png";
+    let second = "https://example.com/second.jpg";
+    let literal = " [CQ:at,qq=10000]";
+    let pushed = bridge
+        .translate(incoming(
+            "B",
+            "USER",
+            json!([
+                {"msg_idx": "REFIDX_A", "content": "wrong index"},
+                {"msg_idx": "REFIDX_A=x", "attachments": [{"content_type": "audio/mpeg", "url": first}]},
+                {"msg_idx": "REFIDX_A=x", "content": literal, "attachments": [
+                    {"content_type": "image/png", "url": first},
+                    {"content_type": "image/png", "url": ""},
+                    {"content_type": "image/jpeg", "url": second},
+                ]},
+                {"msg_idx": "REFIDX_A=x", "content": "later match"},
+            ]),
+        ))
+        .await
+        .unwrap();
+    let pushed = event_value(&pushed);
+    assert_eq!(pushed["message"][0]["type"], "reply");
+    let reply_id = pushed["message"][0]["data"]["id"].as_str().unwrap();
+    assert_eq!(
+        pushed["raw_message"],
+        format!("[CQ:reply,id={reply_id}] reply")
+    );
+
+    let message_id = reply_id.parse().unwrap();
+    let snapshot = qbridge::bridge::query::get_msg(&bridge, MessageRef { message_id }, now())
+        .await
+        .unwrap();
+    assert_eq!(snapshot["message_id"], message_id);
+    assert_eq!(snapshot["real_id"], message_id);
+    assert_eq!(snapshot["user_id"], 0);
+    assert_eq!(snapshot["sender"]["user_id"], 0);
+    assert_eq!(snapshot["message_type"], "private");
+    assert!(snapshot["time"].as_i64().unwrap() >= time);
+    assert_eq!(
+        snapshot["message"],
+        json!([
+            {"type": "image", "data": {"url": first, "file": first}},
+            {"type": "image", "data": {"url": second, "file": second}},
+            {"type": "text", "data": {"text": literal}},
+        ])
+    );
+    assert!(
+        snapshot["raw_message"]
+            .as_str()
+            .unwrap()
+            .ends_with(" &#91;CQ:at,qq=10000&#93;")
+    );
+    assert_eq!(
+        qbridge::bridge::query::get_image(&bridge, second, now())
+            .await
+            .unwrap()["url"],
+        second
+    );
+
+    let same = event_value(
+        &bridge
+            .translate(incoming("C", "USER", json!([])))
+            .await
+            .unwrap(),
+    );
+    assert_eq!(same["message"][0], pushed["message"][0]);
+    let other = event_value(
+        &bridge
+            .translate(incoming("X", "OTHER", json!([])))
+            .await
+            .unwrap(),
+    );
+    assert_eq!(
+        other["message"],
+        json!([{"type": "text", "data": {"text": " reply"}}])
+    );
+    let duplicate = incoming(
+        "X",
+        "OTHER",
+        json!([{"msg_idx": "REFIDX_A=x", "content": "duplicate"}]),
+    );
+    assert!(bridge.translate(duplicate).await.is_none());
+    let empty = incoming(
+        "Y",
+        "OTHER",
+        json!([
+            null,
+            {"msg_idx": "REFIDX_A=x", "content": "", "attachments": [null, {"content_type":"image/png"}]},
+        ]),
+    );
+    let empty = event_value(&bridge.translate(empty).await.unwrap());
+    assert_eq!(empty["message"], other["message"]);
+}
+
+#[tokio::test]
+async fn expired_quotes_rebuild_once_for_concurrent_reads_without_extending_the_snapshot_ttl() {
+    let service = service().await;
+    let store = memory_store();
+    let bridge = service
+        .bridge_with_cache(
+            store.clone(),
+            qbridge::bridge::CachePolicy {
+                inbound_ttl_secs: 30,
+                ..Default::default()
+            },
+        )
+        .with_prepend_self_mention_on_group_at(true);
+    let time = now();
+    let group = store.identity(IdentityKind::Group, "GROUP").await.unwrap();
+    let original = json!([{"type": "text", "data": {"text": "original"}}]);
+    let real_id = store
+        .save_outbound(
+            &group_peer("GROUP"),
+            "A",
+            time - 1,
+            time + 10,
+            &original,
+            Some("REFIDX_A"),
+        )
+        .await
+        .unwrap();
+    let incoming = Envelope::parse(
+        None,
+        "GROUP_AT_MESSAGE_CREATE",
+        json!({
+            "id": "B", "group_openid": "GROUP", "timestamp": time,
+            "author": {"member_openid": "SENDER"}, "content": " ",
+            "message_scene": {"ext": ["ref_msg_idx=REFIDX_A"]},
+            "msg_elements": [{"msg_idx": "REFIDX_A", "content": "preview"}],
+        }),
+    );
+    let pushed = event_value(&bridge.translate(incoming).await.unwrap());
+    assert_eq!(pushed["message"][0]["data"]["id"], real_id.to_string());
+    let message_id = i32::try_from(pushed["message_id"].as_i64().unwrap()).unwrap();
+    let read = |at| qbridge::bridge::query::get_msg(&bridge, MessageRef { message_id }, at);
+    let (left, right) = tokio::join!(read(time + 10), read(time + 10));
+    let rebuilt = left.unwrap();
+    assert_eq!(right.unwrap()["message"], rebuilt["message"]);
+    let id = rebuilt["message"][0]["data"]["id"].as_str().unwrap();
+    let snapshot_id = id.parse::<i32>().unwrap();
+    assert_ne!(snapshot_id, real_id);
+    assert_eq!(
+        rebuilt["raw_message"],
+        format!("[CQ:reply,id={id}][CQ:at,qq=10000] ")
+    );
+    assert_eq!(rebuilt["message"][1], pushed["message"][1]);
+    assert_eq!(rebuilt["message"][2], pushed["message"][2]);
+    let snapshot = qbridge::bridge::query::get_msg(
+        &bridge,
+        MessageRef {
+            message_id: snapshot_id,
+        },
+        time + 39,
+    )
+    .await
+    .unwrap();
+    assert_eq!(snapshot["time"], time + 10);
+    assert_eq!(snapshot["group_id"], group);
+    assert_eq!(snapshot["raw_message"], "preview");
+
+    // An existing outbound message can acquire a fresh expiry on stream updates.
+    store
+        .update_outbound(real_id, time + 11, time + 20, &original, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        read(time + 11).await.unwrap()["message"][0]["data"]["id"],
+        real_id.to_string()
+    );
+    assert_eq!(
+        read(time + 39).await.unwrap()["message"][0]["data"]["id"],
+        id
+    );
+    assert_eq!(
+        qbridge::bridge::query::get_msg(
+            &bridge,
+            MessageRef {
+                message_id: snapshot_id
+            },
+            time + 40
+        )
+        .await,
+        Err(qbridge::error::ActionError::NotFound(
+            qbridge::error::NotFoundKind::MessageNotCached
+        ))
+    );
+    let fresh = read(time + 40).await.unwrap();
+    assert_ne!(fresh["message"][0]["data"]["id"], id);
+}
+
+#[tokio::test]
+async fn group_replies_select_the_latest_unexpired_message_in_the_same_conversation() {
+    let service = service().await;
+    let store = memory_store();
+    let bridge = service.bridge(store.clone());
+    let time = now();
+    let group = store.identity(IdentityKind::Group, "GROUP").await.unwrap();
+    let peer = group_peer("GROUP");
+    let reference = Some("REFIDX_SHARED");
+    let original = message_event("group", group, "original", time);
+    let older_id = cache_inbound(
+        &store,
+        &peer,
+        "OLDER",
+        time,
+        time + 120,
+        &original,
+        reference,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let bot_id = store
+        .save_outbound(
+            &peer,
+            "BOT",
+            time,
+            time + 60,
+            &original["message"],
+            reference,
+        )
+        .await
+        .unwrap();
+
+    for (scope, kind, id, expires) in [
+        (peer, IdentityKind::Group, "EXPIRED", time - 1),
+        (
+            group_peer("OTHER"),
+            IdentityKind::Group,
+            "OTHER-GROUP",
+            time + 300,
+        ),
+        (
+            private_peer("GROUP"),
+            IdentityKind::User,
+            "PRIVATE",
+            time + 300,
+        ),
+    ] {
+        store.identity(kind, scope.openid()).await.unwrap();
+        store
+            .save_outbound(
+                &scope,
+                id,
+                time - 10,
+                expires,
+                &original["message"],
+                reference,
+            )
+            .await
+            .unwrap();
+    }
+
+    let incoming = Envelope::parse(
+        None,
+        "GROUP_MESSAGE_CREATE",
+        json!({
+            "id": "ANSWER", "timestamp": time, "group_openid": "GROUP",
+            "author": {"member_openid": "SENDER"}, "content": " \tanswer\n",
+            "message_scene": {"ext": ["ref_msg_idx=REFIDX_SHARED"]},
+        }),
+    );
+    let pushed = event_value(&bridge.translate(incoming).await.unwrap());
+    let reply = |id: i32| json!({"type": "reply", "data": {"id": id.to_string()}});
+    let text = json!({"type": "text", "data": {"text": "\tanswer\n"}});
+    assert_eq!(pushed["message"], json!([reply(bot_id), text]));
+
+    let message_id = i32::try_from(pushed["message_id"].as_i64().unwrap()).unwrap();
+    for (at, expected) in [
+        (time + 60, json!([reply(older_id), text])),
+        (time + 120, json!([text])),
+    ] {
+        let cached = qbridge::bridge::query::get_msg(&bridge, MessageRef { message_id }, at)
+            .await
+            .unwrap();
+        assert_eq!(cached["message"], expected);
+    }
 }
 
 #[tokio::test]
@@ -520,7 +904,7 @@ async fn group_message_scene_reference_is_stored_for_quotes() {
 }
 
 #[tokio::test]
-async fn group_messages_set_to_me_strip_bot_mention_and_map_member_mentions() {
+async fn group_messages_preserve_explicit_mentions_and_whitespace() {
     let service = service().await;
     let store = memory_store();
     let bridge = service.bridge(store.clone());
@@ -552,7 +936,9 @@ async fn group_messages_set_to_me_strip_bot_mention_and_map_member_mentions() {
     assert_eq!(
         value["message"],
         json!([
-            {"type": "text", "data": {"text": "/ping "}},
+            {"type": "text", "data": {"text": "  "}},
+            {"type": "at", "data": {"qq": "10000"}},
+            {"type": "text", "data": {"text": "   /ping "}},
             {"type": "at", "data": {"qq": other_id.to_string()}},
             {"type": "text", "data": {"text": " "}},
             {"type": "at", "data": {"qq": "all"}},
@@ -564,6 +950,7 @@ async fn group_messages_set_to_me_strip_bot_mention_and_map_member_mentions() {
         "d": {
             "id": "G-PLAIN-1",
             "content": "hi <@!OTHER_MEMBER>",
+            "mentions": [{"member_openid": "OTHER_MEMBER", "bot": true}],
             "timestamp": "2099-01-01T00:00:00Z",
             "group_openid": "GROUP",
             "author": {"member_openid": "SENDER"}
@@ -584,7 +971,8 @@ async fn group_messages_set_to_me_strip_bot_mention_and_map_member_mentions() {
         "t": "GROUP_MESSAGE_CREATE",
         "d": {
             "id": "G-PLAIN-2",
-            "content": "<@!BOT_OPENID_1> status",
+            "content": "<@BOT_OPENID_1> 111",
+            "mentions": [{"member_openid": "BOT_OPENID_1", "bot": true}],
             "timestamp": "2099-01-01T00:00:00Z",
             "group_openid": "GROUP",
             "author": {"member_openid": "SENDER"}
@@ -593,12 +981,148 @@ async fn group_messages_set_to_me_strip_bot_mention_and_map_member_mentions() {
     .unwrap();
     let bot_mention_value = event_value(&bridge.translate(group_msg_mentioning_bot).await.unwrap());
     assert_eq!(bot_mention_value["to_me"], true);
+    assert_eq!(bot_mention_value["raw_message"], "[CQ:at,qq=10000] 111");
     assert_eq!(
         bot_mention_value["message"],
         json!([
-            {"type": "text", "data": {"text": "status"}},
+            {"type": "at", "data": {"qq": "10000"}},
+            {"type": "text", "data": {"text": " 111"}},
         ])
     );
+}
+
+#[tokio::test]
+async fn group_at_prefix_adds_one_space_and_keeps_existing_segments() {
+    let service = service().await;
+    let bridge = service
+        .bridge(memory_store())
+        .with_prepend_self_mention_on_group_at(true);
+    let at = json!({"type": "at", "data": {"qq": "10000"}});
+    let text = |value: &str| json!({"type": "text", "data": {"text": value}});
+
+    for (id, event_type, content, segments, cq) in [
+        (
+            "1",
+            "GROUP_AT_MESSAGE_CREATE",
+            "111",
+            json!([at, text(" 111")]),
+            "[CQ:at,qq=10000] 111",
+        ),
+        (
+            "2",
+            "GROUP_AT_MESSAGE_CREATE",
+            " 111\n",
+            json!([at, text("  111\n")]),
+            "[CQ:at,qq=10000]  111\n",
+        ),
+        (
+            "3",
+            "GROUP_AT_MESSAGE_CREATE",
+            "<@BOT> 111",
+            json!([at, text(" "), at, text(" 111")]),
+            "[CQ:at,qq=10000] [CQ:at,qq=10000] 111",
+        ),
+        (
+            "4",
+            "GROUP_AT_MESSAGE_CREATE",
+            "",
+            json!([at, text(" ")]),
+            "[CQ:at,qq=10000] ",
+        ),
+        (
+            "5",
+            "GROUP_MESSAGE_CREATE",
+            "<@BOT> 111",
+            json!([at, text(" 111")]),
+            "[CQ:at,qq=10000] 111",
+        ),
+    ] {
+        let incoming = Envelope::parse(
+            None,
+            event_type,
+            json!({
+                "id": id, "group_openid": "GROUP", "timestamp": now(),
+                "author": {"member_openid": "SENDER"},
+                "content": content, "mentions": [{"member_openid": "BOT", "is_you": true}],
+            }),
+        );
+        let event = bridge.translate(incoming).await.unwrap();
+        let array = event_value(&event);
+        let string = event.to_value(MessageFormat::String);
+        assert_eq!(array["to_me"], true, "{id}");
+        assert_eq!(array["message"], segments, "{id}");
+        assert_eq!(array["raw_message"], cq, "{id}");
+        assert_eq!(string["message"], cq, "{id}");
+    }
+}
+
+#[tokio::test]
+async fn cached_group_at_reply_and_attachment_use_current_prefix_option_and_preserve_qq_body() {
+    let service = service().await;
+    let store = memory_store();
+    let disabled = service.bridge(store.clone());
+    let enabled = service
+        .bridge(store.clone())
+        .with_prepend_self_mention_on_group_at(true);
+    let time = now();
+    let original = Envelope::parse(
+        None,
+        "GROUP_MESSAGE_CREATE",
+        json!({
+            "id": "ORIGINAL", "group_openid": "GROUP", "timestamp": time,
+            "author": {"member_openid": "OTHER"}, "content": "original",
+            "message_scene": {"ext": ["msg_idx=REFIDX_PICTURE"]},
+        }),
+    );
+    let original = event_value(&disabled.translate(original).await.unwrap());
+    let original_id = original["message_id"].to_string();
+    let data = json!({
+        "id": "PIC", "group_openid": "GROUP", "timestamp": time,
+        "author": {"member_openid": "SENDER"},
+        "content": " ", "message_scene": {"ext": ["ref_msg_idx=REFIDX_PICTURE"]},
+        "attachments": [{"content_type": "image/png", "url": "https://example.com/a.png"}],
+        "mentions": [{"member_openid": "BOT", "is_you": true}], "unknown": [1, null],
+    });
+    let incoming = Envelope::parse(None, "GROUP_AT_MESSAGE_CREATE", data.clone());
+    let pushed = event_value(&disabled.translate(incoming).await.unwrap());
+    let message_id = i32::try_from(pushed["message_id"].as_i64().unwrap()).unwrap();
+    assert_eq!(pushed["message"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        pushed["message"][0],
+        json!({"type": "reply", "data": {"id": original_id}})
+    );
+    assert_eq!(pushed["message"][1]["type"], "image");
+    let cached = qbridge::bridge::query::get_msg(
+        &enabled,
+        qbridge_ob11::action::MessageRef { message_id },
+        time,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        cached["message"],
+        json!([
+            pushed["message"][0],
+            {"type": "at", "data": {"qq": "10000"}},
+            {"type": "text", "data": {"text": " "}},
+            pushed["message"][1],
+        ])
+    );
+    let cq_reply = format!("[CQ:reply,id={original_id}]");
+    let cq_attachment = pushed["raw_message"]
+        .as_str()
+        .unwrap()
+        .strip_prefix(&cq_reply)
+        .unwrap();
+    assert_eq!(
+        cached["raw_message"],
+        format!("{cq_reply}[CQ:at,qq=10000] {cq_attachment}")
+    );
+    let record = store.message(message_id, time).await.unwrap().unwrap();
+    let qbridge::store::CachedContent::Inbound { data: stored, .. } = record.content else {
+        panic!("expected inbound message");
+    };
+    assert_eq!(stored, data);
 }
 
 #[tokio::test]
@@ -719,7 +1243,7 @@ async fn group_messages_map_angle_bracket_and_qqbot_at_user_mentions() {
     assert_eq!(
         value["message"],
         json!([
-            {"type": "text", "data": {"text": "hi "}},
+            {"type": "text", "data": {"text": " hi "}},
             {"type": "at", "data": {"qq": mem_a.to_string()}},
             {"type": "text", "data": {"text": " and "}},
             {"type": "at", "data": {"qq": mem_b.to_string()}},

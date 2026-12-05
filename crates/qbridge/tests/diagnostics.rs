@@ -56,7 +56,7 @@ async fn checkpoint_and_skipped_event_report_the_sqlite_error_without_row_conten
     let db = rusqlite::Connection::open(&file).unwrap();
     db.execute_batch("INSERT INTO gateway_session VALUES (0,'private-session',-1,1,1)")
         .unwrap();
-    db.execute_batch("CREATE TRIGGER deny_message BEFORE INSERT ON message BEGIN SELECT RAISE(ABORT, 'private-content'); END").unwrap();
+    db.execute_batch("CREATE TRIGGER deny_message BEFORE INSERT ON message WHEN NEW.source_type=0 BEGIN SELECT RAISE(ABORT, 'private-content'); END").unwrap();
     db.execute_batch("CREATE TRIGGER deny_clear BEFORE DELETE ON gateway_session BEGIN SELECT RAISE(ABORT, 'private-content'); END").unwrap();
     drop(db);
     let store = Store::open(&file, "app").unwrap();
@@ -78,11 +78,27 @@ async fn checkpoint_and_skipped_event_report_the_sqlite_error_without_row_conten
     let event = Envelope::parse(
         None,
         "C2C_MESSAGE_CREATE",
-        json!({"id":"m", "timestamp":"1000", "content":"text", "author":{"user_openid":"USER"}}),
+        json!({
+            "id": "m", "timestamp": "1000", "content": " text", "author": {"user_openid": "USER"},
+            "message_scene": {"ext": ["ref_msg_idx=REFIDX_A"]},
+            "msg_elements": [{"msg_idx": "REFIDX_A", "attachments": [
+                {"content_type": "image/png", "url": "https://example.com/quote.png"},
+            ]}],
+        }),
     );
     assert!(bridge.translate(event).await.is_none());
     let log = recorder.text();
     drop(bridge);
+    let db = rusqlite::Connection::open(&file).unwrap();
+    let rows: (i64, i64) = db
+        .query_row(
+            "SELECT (SELECT count(*) FROM message), (SELECT count(*) FROM message_image)",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(rows, (0, 0));
+    drop(db);
     std::fs::remove_file(file).unwrap();
     assert!(corrupt.is_err(), "corrupt session was treated as missing");
     assert!(checkpoint.contains("1811"), "{checkpoint}");
@@ -238,7 +254,7 @@ async fn changing_mapping_leaves_corrupt_cached_message_untouched() {
     drop(store);
     let db = rusqlite::Connection::open(&path).unwrap();
     db.execute(
-        "UPDATE message SET outbound_onebot_content='broken' WHERE id=?1",
+        "UPDATE message SET onebot_content='broken' WHERE id=?1",
         [id],
     )
     .unwrap();

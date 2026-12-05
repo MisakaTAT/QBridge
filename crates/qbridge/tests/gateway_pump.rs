@@ -178,7 +178,10 @@ queue_capacity = 4
         "other group delivered with QQ reply held: {:?}",
         other_started.elapsed()
     );
-    assert_eq!(other["raw_message"], "other group");
+    assert_eq!(
+        other["raw_message"],
+        "[CQ:at,qq=10000] [CQ:at,qq=10000] other group"
+    );
     assert_eq!(other["user_id"], 54321);
     assert!(other["qq"]["data"]["mentions"][0].get("is_you").is_none());
     send(&mut ws, group(5, "C", "last in window")).await;
@@ -238,7 +241,7 @@ queue_capacity = 4
     assert_eq!(checkpoint(&store).unwrap(), 7);
     let (raw, event_type, event_id, bot_id, author): (String, String, String, String, String) = store.query_row(
         "SELECT content,event_type,event_id,bot_mention_id,user_openid FROM message
-         WHERE type='group' AND group_openid='B' AND official_id='msg-4' AND outbound_onebot_content IS NULL",
+         WHERE type='group' AND group_openid='B' AND official_id='msg-4' AND onebot_content IS NULL",
         [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
     ).unwrap();
     assert_eq!(

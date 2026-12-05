@@ -37,6 +37,7 @@ heartbeat_ms = 15000                       # 心跳事件间隔（毫秒）；0 
 [qq]
 app_id = "123456"                          # QQ 开放平台机器人 AppID
 group_member_mentions = true               # 允许 OB11 at 段以 Markdown 提及指定群成员（默认开启）
+prepend_self_mention_on_group_at = false   # 为 GROUP_AT_MESSAGE_CREATE 补 @机器人 和空格，有引用时补在引用之后
 secret = { env = "QBRIDGE_QQ_SECRET" }     # QQ 开放平台机器人 AppSecret
 source = "gateway"                         # 事件接收方式：gateway（WebSocket）| webhook（HTTP 回调）
 intents = ["group_and_c2c", "group_member", "interaction"] # 仅 gateway 使用；可选：group_and_c2c、group_member、interaction

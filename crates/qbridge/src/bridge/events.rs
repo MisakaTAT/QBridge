@@ -8,9 +8,9 @@ use super::notices::{
     translate_interaction,
 };
 use crate::{
-    bridge::Bridge,
+    bridge::{Bridge, unix_now},
     store::{
-        Error as StoreError, IdentityKind, InboundBody, MessageNumber, passive_window,
+        Error as StoreError, IdentityKind, InboundBody, MessageTransaction, passive_window,
         profile::{GroupProfileUpdate, PrivateProfileUpdate},
     },
 };
@@ -79,7 +79,7 @@ async fn translate_event(bridge: &Bridge, envelope: Envelope) -> Option<Event> {
         message @ (Dispatch::C2cMessage(_)
         | Dispatch::GroupAtMessage(_)
         | Dispatch::GroupMessage(_)) => {
-            translate_message(bridge, event_id.as_deref(), message, raw_message.as_ref()).await
+            translate_message(bridge, event_id, message, raw_message).await
         }
         Dispatch::FriendAdd(event) => {
             translate_friend(
@@ -217,72 +217,85 @@ async fn translate_event(bridge: &Bridge, envelope: Envelope) -> Option<Event> {
 
 async fn translate_message(
     bridge: &Bridge,
-    event_id: Option<&str>,
+    event_id: Option<String>,
     dispatch: Dispatch,
-    raw: Option<&Value>,
+    raw: Option<Value>,
 ) -> Result<Option<Event>, String> {
     let raw = raw.ok_or("QQ message omitted its raw event body")?;
     let bot_mention_id = match &dispatch {
         Dispatch::GroupAtMessage(_) | Dispatch::GroupMessage(_) => bridge.state.bot_id().await,
         _ => None,
     };
-    let render_bot = bot_mention_id.clone();
-    let render_event_id = event_id.map(str::to_owned);
-    let self_id = bridge.self_id;
-    let RenderedInbound {
-        peer,
-        member,
-        official_id,
-        event_type,
-        reference,
-        mut event,
-    } = bridge
+    let options = InboundRenderOptions::new(bridge);
+    let event = bridge
         .store
-        .with_message_numbers(true, move |number| {
-            render_inbound(
-                self_id,
+        .with_message_transaction(true, unix_now(), move |messages| {
+            let RenderedInbound {
+                peer,
+                member,
+                official_id,
+                event_type,
+                reference,
+                mut event,
+                ..
+            } = render_inbound(
+                &options,
                 0,
                 &dispatch,
-                render_event_id.as_deref(),
-                render_bot.as_deref(),
-                number,
-            )
+                event_id.as_deref(),
+                bot_mention_id.as_deref(),
+                messages,
+            )?;
+            let EventKind::Message(message) = &mut event.kind else {
+                unreachable!()
+            };
+            let expires = event
+                .time
+                .saturating_add(options.inbound_ttl_secs.max(passive_window(&peer)));
+            let segments = message.message.to_value();
+            let id = messages.save_inbound(
+                &peer,
+                &official_id,
+                event.time,
+                expires,
+                InboundBody {
+                    data: &raw,
+                    event_type,
+                    event_id: event_id.as_deref(),
+                    member: member.as_ref(),
+                    bot_mention_id: bot_mention_id.as_deref(),
+                    segments: &segments,
+                },
+                reference.as_deref(),
+            )?;
+            let Some(id) = id else {
+                return Ok(None);
+            };
+            message.message_id = id;
+            Ok(Some(event))
         })
         .await
-        .map_err(|error| format!("cannot render the QQ message: {error}"))?;
-
-    let EventKind::Message(message) = &mut event.kind else {
-        unreachable!()
-    };
-    let expires = event
-        .time
-        .saturating_add(bridge.cache.inbound_ttl_secs.max(passive_window(&peer)));
-    let segments = message.message.to_value();
-    let id = bridge
-        .store
-        .save_inbound(
-            &peer,
-            &official_id,
-            event.time,
-            expires,
-            InboundBody {
-                data: raw,
-                event_type,
-                event_id,
-                member: member.as_ref(),
-                bot_mention_id: bot_mention_id.as_deref(),
-                segments: &segments,
-            },
-            reference.as_deref(),
-        )
-        .await
         .map_err(|error| format!("cannot cache the QQ message: {error}"))?;
-    let Some(id) = id else {
+    if event.is_none() {
         tracing::debug!("duplicate QQ message was ignored");
-        return Ok(None);
-    };
-    message.message_id = id;
-    Ok(Some(event))
+    }
+    Ok(event)
+}
+
+pub(super) struct InboundRenderOptions {
+    pub self_id: i64,
+    prepend_self_mention_on_group_at: bool,
+    inbound_ttl_secs: i64,
+}
+
+impl InboundRenderOptions {
+    pub(super) fn new(bridge: &Bridge) -> Self {
+        Self {
+            self_id: bridge.self_id,
+            prepend_self_mention_on_group_at: bridge.prepend_self_mention_on_group_at,
+            inbound_ttl_secs: bridge.cache.inbound_ttl_secs,
+        }
+    }
 }
 
 pub(super) struct RenderedInbound {
@@ -292,90 +305,140 @@ pub(super) struct RenderedInbound {
     event_type: &'static str,
     reference: Option<String>,
     pub event: Event,
+    /// 与个人提及段一一对应，用于合并转发时查找原成员资料。
+    pub mention_openids: Vec<Option<String>>,
 }
 
 pub(super) fn render_inbound(
-    self_id: i64,
+    options: &InboundRenderOptions,
     message_id: i32,
     dispatch: &Dispatch,
     event_id: Option<&str>,
     bot_mention_id: Option<&str>,
-    number: &MessageNumber<'_>,
+    messages: &MessageTransaction<'_>,
 ) -> Result<RenderedInbound, StoreError> {
-    let (peer, member, event_type, author, scene, official_id, time, message, to_me, data) =
-        match dispatch {
-            Dispatch::C2cMessage(message) => {
-                let user = message
-                    .author
-                    .user_openid()
-                    .ok_or(StoreError::InvalidContent)
-                    .and_then(|openid| {
-                        UserOpenId::new(openid).map_err(|_| StoreError::InvalidContent)
-                    })?;
-                (
-                    Peer::User(user),
-                    None,
-                    "C2C_MESSAGE_CREATE",
-                    &message.author,
-                    &message.message_scene,
-                    &message.id,
-                    &message.timestamp,
-                    build_message(&message.content, &message.attachments)
-                        .map_err(|_| StoreError::InvalidContent)?,
-                    true,
-                    serde_json::to_value(message)?,
-                )
-            }
-            Dispatch::GroupAtMessage(message) | Dispatch::GroupMessage(message) => {
-                let group = GroupOpenId::new(message.group_openid.as_str())
-                    .map_err(|_| StoreError::InvalidContent)?;
-                let member = message
-                    .author
-                    .member_openid()
-                    .ok_or(StoreError::InvalidContent)
-                    .and_then(|openid| {
-                        MemberOpenId::new(openid).map_err(|_| StoreError::InvalidContent)
-                    })?;
-                let at_event = matches!(dispatch, Dispatch::GroupAtMessage(_));
-                let event_type = if at_event {
-                    "GROUP_AT_MESSAGE_CREATE"
-                } else {
-                    "GROUP_MESSAGE_CREATE"
-                };
-                let (parsed, to_me) =
-                    build_group_message(message, at_event, bot_mention_id, number)?;
-                let mut data = serde_json::to_value(message)?;
-                if let Some(mentions) = data.get_mut("mentions").and_then(Value::as_array_mut) {
-                    for mention in mentions.iter_mut().filter_map(Value::as_object_mut) {
-                        mention.remove("is_you");
-                    }
+    let self_id = options.self_id;
+    let at_event = matches!(dispatch, Dispatch::GroupAtMessage(_));
+    let (peer, member, event_type, author, scene, official_id, time, body, data) = match dispatch {
+        Dispatch::C2cMessage(message) => {
+            let user = message
+                .author
+                .user_openid()
+                .ok_or(StoreError::InvalidContent)
+                .and_then(|openid| {
+                    UserOpenId::new(openid).map_err(|_| StoreError::InvalidContent)
+                })?;
+            (
+                Peer::User(user),
+                None,
+                "C2C_MESSAGE_CREATE",
+                &message.author,
+                &message.message_scene,
+                &message.id,
+                &message.timestamp,
+                (&message.content, &message.attachments, None),
+                serde_json::to_value(message)?,
+            )
+        }
+        Dispatch::GroupAtMessage(message) | Dispatch::GroupMessage(message) => {
+            let group = GroupOpenId::new(message.group_openid.as_str())
+                .map_err(|_| StoreError::InvalidContent)?;
+            let member = message
+                .author
+                .member_openid()
+                .ok_or(StoreError::InvalidContent)
+                .and_then(|openid| {
+                    MemberOpenId::new(openid).map_err(|_| StoreError::InvalidContent)
+                })?;
+            let event_type = if at_event {
+                "GROUP_AT_MESSAGE_CREATE"
+            } else {
+                "GROUP_MESSAGE_CREATE"
+            };
+            let mut data = serde_json::to_value(message)?;
+            if let Some(mentions) = data.get_mut("mentions").and_then(Value::as_array_mut) {
+                for mention in mentions.iter_mut().filter_map(Value::as_object_mut) {
+                    mention.remove("is_you");
                 }
-                (
-                    Peer::Group(group),
-                    Some(member),
-                    event_type,
-                    &message.author,
-                    &message.message_scene,
-                    &message.id,
-                    &message.timestamp,
-                    parsed,
-                    to_me,
-                    data,
-                )
             }
-            _ => return Err(StoreError::InvalidContent),
-        };
+            (
+                Peer::Group(group),
+                Some(member),
+                event_type,
+                &message.author,
+                &message.message_scene,
+                &message.id,
+                &message.timestamp,
+                (
+                    &message.content,
+                    &message.attachments,
+                    Some(message.mentions.as_slice()),
+                ),
+                data,
+            )
+        }
+        _ => return Err(StoreError::InvalidContent),
+    };
     let time = message_time(official_id, time).map_err(|_| StoreError::InvalidContent)?;
+    let mut segments = Vec::new();
+    let mut mention_openids = Vec::new();
+    let (content, attachments, mentions) = body;
+    let content = content.as_str();
+    let content = if let Some(reference) = scene_index(scene, "ref_msg_idx=") {
+        if let Some(id) = messages.reply_id(&peer, reference, official_id)? {
+            segments.push(Segment::Reply(id));
+        } else if let Some(snapshot) = quoted_snapshot(&data, reference) {
+            let id = messages.save_snapshot(
+                &peer,
+                reference,
+                options.inbound_ttl_secs,
+                &snapshot.to_value(),
+            )?;
+            segments.push(Segment::Reply(id));
+        }
+        // QQ 在引用消息的正文前额外加了一个半角空格。
+        content.strip_prefix(' ').unwrap_or(content)
+    } else {
+        content
+    };
+    let to_me = if let Some(mentions) = mentions {
+        if at_event && options.prepend_self_mention_on_group_at {
+            segments.push(Segment::At(AtTarget::User(self_id)));
+            segments.push(Segment::Text(" ".into()));
+            let openid = mentions
+                .iter()
+                .filter(|mention| is_you(mention))
+                .find_map(Author::mention_openid)
+                .or(bot_mention_id);
+            mention_openids.push(openid.map(str::to_owned));
+        }
+        let mentions_bot = append_group_content(
+            &mut segments,
+            content,
+            mentions,
+            self_id,
+            bot_mention_id,
+            messages,
+            &mut mention_openids,
+        )?;
+        at_event || mentions_bot
+    } else {
+        push_text_segment(&mut segments, content);
+        true
+    };
+    append_attachments(&mut segments, attachments).map_err(|_| StoreError::InvalidContent)?;
+    segments.retain(|segment| !matches!(segment, Segment::Text(text) if text.is_empty()));
+
     let user_openid = member
         .as_ref()
         .map_or_else(|| peer.openid(), MemberOpenId::as_str);
-    let user_id = number(IdentityKind::User, user_openid)?;
+    let user_id = messages.number(IdentityKind::User, user_openid)?;
     let scene_type = match &peer {
         Peer::User(_) => MessageScene::Private {
             sub_type: PrivateSubType::Friend,
         },
         Peer::Group(group) => MessageScene::Group {
-            group_id: number(IdentityKind::Group, group.as_str())?,
+            group_id: messages.number(IdentityKind::Group, group.as_str())?,
             sub_type: GroupSubType::Normal,
             anonymous: None,
         },
@@ -389,7 +452,7 @@ pub(super) fn render_inbound(
             .map(str::to_owned),
         role: member.as_ref().and_then(|_| role(author)),
     };
-    let mut message = MessageEvent::new(scene_type, message_id, user_id, message, sender);
+    let mut message = MessageEvent::new(scene_type, message_id, user_id, Message(segments), sender);
     message.extra.insert("to_me".into(), Value::Bool(to_me));
     message.extra.insert(
         "qq".into(),
@@ -407,7 +470,8 @@ pub(super) fn render_inbound(
         member,
         official_id: official_id.clone(),
         event_type,
-        reference: scene_reference(scene),
+        reference: scene_index(scene, "msg_idx=").map(str::to_owned),
+        mention_openids,
         event: Event {
             time,
             self_id,
@@ -416,59 +480,52 @@ pub(super) fn render_inbound(
     })
 }
 
-fn build_group_message(
-    message: &GroupMessage,
-    is_at_event: bool,
+fn append_group_content(
+    segments: &mut Vec<Segment>,
+    mut rest: &str,
+    mentions: &[Author],
+    self_id: i64,
     bot_id: Option<&str>,
-    number: &MessageNumber<'_>,
-) -> Result<(Message, bool), StoreError> {
-    let mut segments = Vec::new();
-    let mut to_me = is_at_event;
-    let mut trim_leading_space = is_at_event;
-    let mut rest = message.content.as_str();
-
+    messages: &MessageTransaction<'_>,
+    mention_openids: &mut Vec<Option<String>>,
+) -> Result<bool, StoreError> {
+    let mut to_me = false;
     while !rest.is_empty() {
         let Some((index, tag)) = next_group_mention(rest) else {
-            push_text_segment(&mut segments, rest, &mut trim_leading_space);
+            push_text_segment(segments, rest);
             break;
         };
-        if index > 0 {
-            push_text_segment(&mut segments, &rest[..index], &mut trim_leading_space);
-        }
+        push_text_segment(segments, &rest[..index]);
         match tag {
             GroupMention::All(len) => {
-                trim_leading_space = false;
                 segments.push(Segment::At(AtTarget::All));
                 rest = &rest[index + len..];
             }
             GroupMention::User { id, len } => {
-                if bot_id == Some(id)
-                    || message
-                        .mentions
+                let user_id = if bot_id == Some(id)
+                    || mentions
                         .iter()
                         .any(|mention| is_you(mention) && mention.mention_openid() == Some(id))
                 {
                     to_me = true;
-                    trim_leading_space = true;
+                    Some(self_id)
                 } else if qbridge_qq::MemberOpenId::new(id).is_ok() {
-                    let user_id = number(IdentityKind::User, id)?;
-                    trim_leading_space = false;
-                    segments.push(Segment::At(AtTarget::User(user_id)));
+                    Some(messages.number(IdentityKind::User, id)?)
                 } else {
-                    push_text_segment(
-                        &mut segments,
-                        &rest[index..index + len],
-                        &mut trim_leading_space,
-                    );
+                    None
+                };
+                if let Some(user_id) = user_id {
+                    segments.push(Segment::At(AtTarget::User(user_id)));
+                    mention_openids.push(Some(id.to_owned()));
+                } else {
+                    push_text_segment(segments, &rest[index..index + len]);
                 }
                 rest = &rest[index + len..];
             }
         }
     }
 
-    append_attachments(&mut segments, &message.attachments)
-        .map_err(|_| StoreError::InvalidContent)?;
-    Ok((Message(segments), to_me))
+    Ok(to_me)
 }
 
 pub(super) enum GroupMention<'a> {
@@ -553,33 +610,12 @@ fn extract_tag_id(attrs: &str) -> Option<&str> {
     None
 }
 
-fn push_text_segment(segments: &mut Vec<Segment>, text: &str, trim_leading_space: &mut bool) {
-    let text = if *trim_leading_space {
-        let trimmed = text.trim_start();
-        if !trimmed.is_empty() {
-            *trim_leading_space = false;
-        }
-        trimmed
-    } else {
-        text
-    };
-    if text.is_empty() {
-        return;
-    }
+fn push_text_segment(segments: &mut Vec<Segment>, text: &str) {
     if let Some(Segment::Text(existing)) = segments.last_mut() {
         existing.push_str(text);
     } else {
         segments.push(Segment::Text(text.to_owned()));
     }
-}
-
-fn build_message(content: &str, attachments: &[Attachment]) -> Result<Message, &'static str> {
-    let mut segments = Vec::new();
-    if !content.is_empty() {
-        segments.push(Segment::Text(content.to_owned()));
-    }
-    append_attachments(&mut segments, attachments)?;
-    Ok(Message(segments))
 }
 
 fn append_attachments(
@@ -667,16 +703,58 @@ fn message_extra(
     qq
 }
 
-fn scene_reference(scene: &Option<Value>) -> Option<String> {
+fn scene_index<'a>(scene: &'a Option<Value>, prefix: &str) -> Option<&'a str> {
     scene
         .as_ref()?
         .get("ext")?
         .as_array()?
         .iter()
         .filter_map(Value::as_str)
-        .find_map(|entry| entry.strip_prefix("msg_idx="))
-        .filter(|reference| !reference.is_empty())
-        .map(str::to_owned)
+        .find_map(|entry| entry.strip_prefix(prefix).filter(|value| !value.is_empty()))
+}
+
+fn quoted_snapshot(data: &Value, reference: &str) -> Option<Message> {
+    for element in data.get("msg_elements")?.as_array()? {
+        if element.get("msg_idx").and_then(Value::as_str) != Some(reference) {
+            continue;
+        }
+        let mut segments = Vec::new();
+        if let Some(attachments) = element.get("attachments").and_then(Value::as_array) {
+            for attachment in attachments {
+                let Some(content_type) = attachment.get("content_type").and_then(Value::as_str)
+                else {
+                    continue;
+                };
+                // TODO: 还原引用快照中的非图片附件。
+                if !content_type.starts_with("image/") {
+                    continue;
+                }
+                let Some(url) = attachment
+                    .get("url")
+                    .and_then(Value::as_str)
+                    .filter(|url| !url.is_empty())
+                else {
+                    continue;
+                };
+                segments.push(Segment::Image(Media {
+                    file: url.to_owned(),
+                    url: Some(url.to_owned()),
+                    extra: Map::new(),
+                }));
+            }
+        }
+        if let Some(content) = element
+            .get("content")
+            .and_then(Value::as_str)
+            .filter(|text| !text.is_empty())
+        {
+            segments.push(Segment::Text(content.to_owned()));
+        }
+        if !segments.is_empty() {
+            return Some(Message(segments));
+        }
+    }
+    None
 }
 
 fn normalize_unix_timestamp(value: i64) -> i64 {

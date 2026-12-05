@@ -124,6 +124,7 @@ pub struct Bridge {
     rich_images: rich_image::RichImages,
     pub(crate) qq: Arc<Client>,
     group_member_mentions: bool,
+    prepend_self_mention_on_group_at: bool,
     pub(crate) store: Store,
     pub(crate) self_id: i64,
     pub(crate) state: BotState,
@@ -224,6 +225,7 @@ impl Bridge {
             image_tasks,
             qq,
             group_member_mentions: true,
+            prepend_self_mention_on_group_at: false,
             store,
             self_id,
             state: BotState::new(online),
@@ -262,6 +264,11 @@ impl Bridge {
 
     pub fn with_group_member_mentions(mut self, enabled: bool) -> Self {
         self.group_member_mentions = enabled;
+        self
+    }
+
+    pub fn with_prepend_self_mention_on_group_at(mut self, enabled: bool) -> Self {
+        self.prepend_self_mention_on_group_at = enabled;
         self
     }
 
@@ -350,6 +357,15 @@ impl Bridge {
     }
 
     async fn quick_operation(&self, operation: QuickOperation) -> Result<Value, ActionError> {
+        let context = &operation.context;
+        if context.get("post_type").and_then(Value::as_str) == Some("message")
+            && let Some(id) = context
+                .get("message_id")
+                .and_then(|id| qbridge_ob11::lenient::int32(id).ok())
+            && self.store.is_snapshot(id).await?
+        {
+            return Err(crate::store::Error::ReplyContextUnavailable.into());
+        }
         let expanded =
             quick_operation::expand(self.self_id, &operation.context, &operation.operation)?;
         let mut calls = Vec::with_capacity(expanded.len());

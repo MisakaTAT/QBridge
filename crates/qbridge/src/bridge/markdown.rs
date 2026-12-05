@@ -52,7 +52,7 @@ pub(super) fn push_text(output: &mut String, text: &str) {
     push_escaped(output, &text[rendered_end..]);
 }
 
-fn push_escaped(output: &mut String, text: &str) {
+pub(super) fn push_escaped(output: &mut String, text: &str) {
     let mut line_start = output.is_empty() || output.ends_with('\n');
     let mut characters = text.chars().peekable();
     while let Some(character) = characters.next() {

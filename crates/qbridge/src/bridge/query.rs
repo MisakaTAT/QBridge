@@ -14,6 +14,7 @@ use serde_json::{Value, json};
 pub async fn get_msg(bridge: &Bridge, request: MessageRef, now: i64) -> Result<Value, ActionError> {
     let mut event = message_cache::read(bridge, request.message_id, now)
         .await?
+        .event
         .to_value(MessageFormat::Array);
     if let Value::Object(object) = &mut event {
         object.insert("real_id".into(), Value::from(request.message_id));

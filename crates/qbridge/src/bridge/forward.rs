@@ -2,12 +2,18 @@
 
 use crate::{
     bridge::{
-        Bridge, markdown::push_text, markdown_image, message_cache, remote_image::ImageBytes,
+        Bridge,
+        markdown::{push_escaped, push_text},
+        markdown_image,
+        message_cache::{self, SendOpenIds},
+        remote_image::ImageBytes,
     },
     error::{ActionError, UnsupportedKind},
+    store::IdentityKind,
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
-use qbridge_ob11::{EventKind, Media, Message, Node, Segment};
+use qbridge_ob11::{AtTarget, EventKind, Media, Message, Node, Segment};
+use qbridge_qq::Peer;
 
 /// 在发送和缓存之前丢弃自定义节点的作者字段。
 pub(super) fn discard_authors(node: &mut Node) {
@@ -30,6 +36,33 @@ pub(super) fn discard_authors(node: &mut Node) {
 
 /// 按节点顺序渲染合并转发正文。
 pub async fn render(bridge: &Bridge, nodes: &[Node], now: i64) -> Result<String, ActionError> {
+    render_nodes(bridge, nodes, now, None).await
+}
+
+pub(super) async fn render_for_send(
+    bridge: &Bridge,
+    peer: &Peer,
+    nodes: &[Node],
+    openids: &SendOpenIds,
+    now: i64,
+) -> Result<String, ActionError> {
+    let bot_id = bridge.state.bot_id().await;
+    let source = MentionSource {
+        peer,
+        targets: MentionTargets::Outbound {
+            openids,
+            bot_id: bot_id.as_deref(),
+        },
+    };
+    render_nodes(bridge, nodes, now, Some(source)).await
+}
+
+async fn render_nodes(
+    bridge: &Bridge,
+    nodes: &[Node],
+    now: i64,
+    mut source: Option<MentionSource<'_>>,
+) -> Result<String, ActionError> {
     if nodes.is_empty() {
         return Err(ActionError::BadParam(
             "forward messages must contain at least one node".into(),
@@ -38,13 +71,19 @@ pub async fn render(bridge: &Bridge, nodes: &[Node], now: i64) -> Result<String,
     let mut renderer = Renderer {
         bridge,
         now,
-        output: String::new(),
         remote_images: Default::default(),
     };
+    let mut output = String::new();
     for node in nodes {
-        renderer.render_node(node, false).await?;
+        let rendered = renderer.render_node(node, false, source.as_mut()).await?;
+        push_block(&mut output, rendered);
     }
-    Ok(renderer.output)
+    if output.is_empty() {
+        return Err(ActionError::BadParam(
+            "forward message content must not be empty".into(),
+        ));
+    }
+    Ok(output)
 }
 
 async fn upload_local_image(
@@ -94,33 +133,77 @@ fn percent_decode(value: &str) -> String {
 struct Renderer<'a> {
     bridge: &'a Bridge,
     now: i64,
-    output: String,
     remote_images: markdown_image::RemoteImages,
 }
 
-impl Renderer<'_> {
-    fn push_block(&mut self, text: &str) {
-        if text.is_empty() {
-            return;
-        }
-        if !self.output.is_empty() {
-            if !self.output.ends_with('\n') {
-                self.output.push('\n');
-            }
-            self.output.push_str("\n-----\n\n");
-        }
-        self.output.push_str(text);
-    }
+struct MentionSource<'a> {
+    peer: &'a Peer,
+    targets: MentionTargets<'a>,
+}
 
-    async fn render_node(&mut self, node: &Node, from_cache: bool) -> Result<(), ActionError> {
+enum MentionTargets<'a> {
+    Outbound {
+        openids: &'a SendOpenIds,
+        bot_id: Option<&'a str>,
+    },
+    Cached(std::slice::Iter<'a, Option<String>>),
+}
+
+impl<'a> MentionSource<'a> {
+    fn openid(&mut self, user_id: i64, self_id: i64) -> Option<&'a str> {
+        match &mut self.targets {
+            MentionTargets::Outbound { bot_id, .. } if user_id == self_id => *bot_id,
+            MentionTargets::Outbound { openids, .. } => openids
+                .get(&(IdentityKind::User, user_id))
+                .map(String::as_str),
+            MentionTargets::Cached(openids) => openids.next().and_then(Option::as_deref),
+        }
+    }
+}
+
+fn push_block(output: &mut String, block: String) {
+    if block.is_empty() {
+        return;
+    }
+    if output.is_empty() {
+        *output = block;
+        return;
+    }
+    if !output.ends_with('\n') {
+        output.push('\n');
+    }
+    output.push_str("\n-----\n\n");
+    output.push_str(&block);
+}
+
+fn flush_inline_text(block: &mut String, text: &mut String, after_placeholder: &mut bool) {
+    if std::mem::take(after_placeholder) {
+        push_text(block, "\n");
+    }
+    push_text(block, text);
+    text.clear();
+}
+
+impl Renderer<'_> {
+    async fn render_node(
+        &mut self,
+        node: &Node,
+        from_cache: bool,
+        source: Option<&mut MentionSource<'_>>,
+    ) -> Result<String, ActionError> {
         match node {
-            Node::Custom { content, .. } => self.render_message(content, from_cache).await,
+            Node::Custom { content, .. } => self.render_message(content, from_cache, source).await,
             Node::Reference(id) => {
-                let event = message_cache::read(self.bridge, *id, self.now).await?;
-                let EventKind::Message(message) = event.kind else {
+                let cached = message_cache::read(self.bridge, *id, self.now).await?;
+                let EventKind::Message(message) = cached.event.kind else {
                     unreachable!()
                 };
-                self.render_message(&message.message, true).await
+                let mut source = MentionSource {
+                    peer: &cached.peer,
+                    targets: MentionTargets::Cached(cached.mention_openids.iter()),
+                };
+                self.render_message(&message.message, true, Some(&mut source))
+                    .await
             }
         }
     }
@@ -129,25 +212,53 @@ impl Renderer<'_> {
         &mut self,
         message: &Message,
         from_cache: bool,
-    ) -> Result<(), ActionError> {
-        let before = self.output.len();
+        mut source: Option<&mut MentionSource<'_>>,
+    ) -> Result<String, ActionError> {
+        let mut output = String::new();
         let mut block = String::new();
         let mut pending_text = String::new();
-        for (index, segment) in message.0.iter().enumerate() {
+        // 图片占位只在同一正文块还有内容时补换行。
+        let mut after_placeholder = false;
+        let mut skipped_reply = false;
+        for segment in &message.0 {
             match segment {
+                Segment::Reply(_) => skipped_reply = true,
+                Segment::Text(text) => pending_text.push_str(text),
                 Segment::Node(node) => {
-                    self.push_block(&block);
-                    block.clear();
-                    Box::pin(self.render_node(node, from_cache)).await?;
-                }
-                Segment::Text(text) => {
-                    pending_text.push_str(text);
-                    if !matches!(message.0.get(index + 1), Some(Segment::Text(_))) {
-                        push_text(&mut block, &pending_text);
-                        pending_text.clear();
+                    let rendered =
+                        Box::pin(self.render_node(node, from_cache, source.as_deref_mut())).await?;
+                    if rendered.is_empty() {
+                        skipped_reply = true;
+                        continue;
                     }
+                    if !pending_text.is_empty() {
+                        flush_inline_text(&mut block, &mut pending_text, &mut after_placeholder);
+                    }
+                    push_block(&mut output, std::mem::take(&mut block));
+                    push_block(&mut output, rendered);
+                    after_placeholder = false;
+                }
+                Segment::At(AtTarget::All) => {
+                    flush_inline_text(&mut block, &mut pending_text, &mut after_placeholder);
+                    block.push_str("@全体成员");
+                }
+                Segment::At(AtTarget::User(user_id)) => {
+                    flush_inline_text(&mut block, &mut pending_text, &mut after_placeholder);
+                    let name = if let Some(source) = source.as_deref_mut()
+                        && let Some(openid) = source.openid(*user_id, self.bridge.self_id)
+                    {
+                        self.bridge
+                            .store
+                            .forward_mention_name(source.peer, openid)
+                            .await?
+                    } else {
+                        None
+                    };
+                    block.push('@');
+                    push_escaped(&mut block, &name.unwrap_or_else(|| user_id.to_string()));
                 }
                 Segment::Image(media) => {
+                    flush_inline_text(&mut block, &mut pending_text, &mut after_placeholder);
                     if !block.is_empty() && !block.ends_with('\n') {
                         block.push('\n');
                     }
@@ -159,19 +270,12 @@ impl Renderer<'_> {
                         Err(error) => {
                             let url = media.url.as_deref().unwrap_or(&media.file);
                             markdown_image::log_replacement(error, "forward", url)?;
-                            let following = message.0[index + 1..]
-                                .iter()
-                                .take_while(|part| !matches!(part, Segment::Node(_)))
-                                .any(
-                                    |part| !matches!(part, Segment::Text(text) if text.is_empty()),
-                                );
-                            markdown_image::push_placeholder(&mut block, following);
+                            markdown_image::push_placeholder(&mut block, false);
+                            after_placeholder = true;
                         }
                     }
                 }
                 Segment::Other { .. }
-                | Segment::At(_)
-                | Segment::Reply(_)
                 | Segment::Face(_)
                 | Segment::Record(_)
                 | Segment::Video(_)
@@ -180,13 +284,16 @@ impl Renderer<'_> {
                 }
             }
         }
-        self.push_block(&block);
-        if self.output.len() == before {
+        if !pending_text.is_empty() {
+            flush_inline_text(&mut block, &mut pending_text, &mut after_placeholder);
+        }
+        push_block(&mut output, block);
+        if output.is_empty() && !skipped_reply {
             return Err(ActionError::BadParam(
                 "forward node content must not be empty".into(),
             ));
         }
-        Ok(())
+        Ok(output)
     }
 
     async fn render_image(

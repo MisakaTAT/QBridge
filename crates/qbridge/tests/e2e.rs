@@ -224,6 +224,7 @@ secret = "{SECRET}"
 source = "webhook"
 intents = ["group_and_c2c", "group_member", "interaction"]
 group_member_mentions = false
+prepend_self_mention_on_group_at = false
 
 [qq.webhook]
 bind = "{webhook_address}"
@@ -439,6 +440,28 @@ rate_limit_ms = 10
     assert_eq!(removed["user_id"], member_id);
     assert!(removed["operator_id"].is_null());
 
+    let group_at = json!({
+        "id": "GROUP-AT",
+        "op": 0,
+        "t": "GROUP_AT_MESSAGE_CREATE",
+        "d": {
+            "id": "GROUP-IN-1", "group_openid": "GROUP-MEMBERS", "timestamp": now(),
+            "author": {"member_openid": "ANOTHER-MEMBER"}, "content": " 111",
+        }
+    });
+    let body = group_at.to_string();
+    let response = http
+        .post(format!("http://{webhook_address}/qq/webhook"))
+        .headers(signature(SECRET, "1725442341", body.as_bytes()))
+        .body(body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let group_event = wait_for_post_event(&post_receiver, "GROUP-IN-1").await;
+    assert_eq!(group_event["raw_message"], " 111");
+    let group_message_id = group_event["message_id"].as_i64().unwrap();
+
     let status: Value = http
         .get(format!("{api_url}/get_status"))
         .query(&[("access_token", "OB11TOKEN")])
@@ -464,8 +487,12 @@ rate_limit_ms = 10
         .unwrap();
     assert_eq!(restart["status"], "async");
     assert_eq!(restart["retcode"], 1);
-    let restarted_config =
-        config.replace("message_format = \"array\"", "message_format = \"string\"");
+    let restarted_config = config
+        .replace("message_format = \"array\"", "message_format = \"string\"")
+        .replace(
+            "prepend_self_mention_on_group_at = false",
+            "prepend_self_mention_on_group_at = true",
+        );
     assert_ne!(restarted_config, config);
     std::fs::write(&config_path, restarted_config).unwrap();
     tokio::time::sleep(Duration::from_millis(500)).await;
@@ -489,12 +516,13 @@ rate_limit_ms = 10
     let second = json!({
         "id": "EVENT-2",
         "op": 0,
-        "t": "C2C_MESSAGE_CREATE",
+        "t": "GROUP_AT_MESSAGE_CREATE",
         "d": {
-            "id": "IN-2",
+            "id": "GROUP-IN-2",
+            "group_openid": "GROUP-MEMBERS",
             "content": "after restart",
             "timestamp": timestamp(),
-            "author": {"user_openid": "USER", "username": "Alice"}
+            "author": {"member_openid": "ANOTHER-MEMBER"}
         }
     })
     .to_string();
@@ -515,11 +543,8 @@ rate_limit_ms = 10
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    let after_restart = wait_for_post_event(&post_receiver, "IN-2").await;
-    assert!(
-        after_restart["message"].is_string(),
-        "message_format did not change after restart: {after_restart}"
-    );
+    let after_restart = wait_for_post_event(&post_receiver, "GROUP-IN-2").await;
+    assert_eq!(after_restart["message"], "[CQ:at,qq=10000] after restart");
     let cached: Value = http
         .get(format!("{api_url}/get_msg"))
         .query(&[
@@ -537,6 +562,19 @@ rate_limit_ms = 10
     assert_eq!(cached["data"]["message"][0]["data"]["text"], "hello");
     assert_eq!(cached["data"]["qq"]["event_id"], "EVENT-1");
 
+    let group_cached: Value = http
+        .get(format!("{api_url}/get_msg"))
+        .bearer_auth("OB11TOKEN")
+        .query(&[("message_id", group_message_id)])
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(group_cached["retcode"], 0);
+    assert_eq!(group_cached["data"]["raw_message"], "[CQ:at,qq=10000]  111");
+
     cancel.cancel();
     let result = tokio::time::timeout(Duration::from_secs(5), app_task)
         .await
@@ -548,12 +586,23 @@ rate_limit_ms = 10
     let raw: String = db
         .query_row(
             "SELECT content FROM message WHERE id=?1 AND type='private' AND user_openid='USER'
-         AND group_openid IS NULL AND outbound_onebot_content IS NULL",
+         AND group_openid IS NULL AND onebot_content IS NULL",
             [message_id],
             |row| row.get(0),
         )
         .unwrap();
     assert_eq!(serde_json::from_str::<Value>(&raw).unwrap(), payload["d"]);
+    let raw_group: String = db
+        .query_row(
+            "SELECT content FROM message WHERE id=?1",
+            [group_message_id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&raw_group).unwrap(),
+        group_at["d"]
+    );
     drop(db);
     let _ = std::fs::remove_file(&config_path);
     let _ = std::fs::remove_file(&storage);

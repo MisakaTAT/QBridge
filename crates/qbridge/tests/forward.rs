@@ -1,11 +1,16 @@
 mod common;
 
-use common::{cache_inbound, group_peer, memory_store, service};
-use qbridge::bridge::{forward, send};
+use common::{cache_inbound, group_peer, memory_store, now, service};
+use qbridge::bridge::{Bridge, CachePolicy, forward, query, send};
 use qbridge::error::{ActionError, NotFoundKind, UnsupportedKind};
-use qbridge::store::{CachedContent, IdentityKind, Store};
-use qbridge_ob11::{Media, Message, Node, Segment, Target, action::SendMsg};
+use qbridge::store::{CachedContent, CustomMappings, IdentityKind, Store};
+use qbridge_ob11::{
+    AtTarget, Media, Message, Node, Segment, Target,
+    action::{MessageRef, SendMsg},
+};
+use qbridge_qq::Envelope;
 use serde_json::{Map, json};
+use std::sync::{Arc, atomic::AtomicBool};
 
 fn media(file: &str) -> Media {
     Media {
@@ -81,6 +86,301 @@ async fn renders_custom_and_cached_nodes_with_markdown() {
             "hello&nbsp;&#42;world&#42;\n\n-----\n\nnested\n\n-----\n\nBob 7  \n&gt;&nbsp;end"
         )
     );
+}
+
+#[tokio::test]
+async fn ignores_replies_inside_cached_and_nested_forward_nodes() {
+    let service = service().await;
+    let bridge = service.bridge(memory_store());
+    let time = now();
+    let event = |id: &str, content: &str, index: &str| {
+        Envelope::parse(
+            None,
+            "C2C_MESSAGE_CREATE",
+            json!({
+                "id": id, "timestamp": time, "author": {"user_openid": "USER"},
+                "content": content, "message_scene": {"ext": [index]},
+            }),
+        )
+    };
+    bridge
+        .translate(event("A", "original", "msg_idx=REFIDX_A"))
+        .await
+        .unwrap();
+    let quoted = bridge
+        .translate(event("B", " cached", "ref_msg_idx=REFIDX_A"))
+        .await
+        .unwrap();
+    let qbridge_ob11::EventKind::Message(quoted) = quoted.kind else {
+        panic!("expected a message event");
+    };
+    let reply_only = custom("A", "1", Message(vec![Segment::Reply(999)]));
+    let nested = custom("B", "2", Message(vec![Segment::Node(reply_only.clone())]));
+    let link = custom(
+        "C",
+        "3",
+        Message(vec![
+            Segment::Text("https://exa".into()),
+            Segment::Reply(999),
+            Segment::Text("mp".into()),
+            Segment::Node(nested.clone()),
+            Segment::Text("le.com/".into()),
+        ]),
+    );
+    let nodes = [
+        reply_only.clone(),
+        Node::Reference(quoted.message_id),
+        link,
+        nested.clone(),
+    ];
+    assert_eq!(
+        forward::render(&bridge, &nodes, time).await.unwrap(),
+        "cached\n\n-----\n\n[https://example&#46;com/](https://example.com/)"
+    );
+    assert!(matches!(
+        forward::render(&bridge, &[reply_only, nested], time).await,
+        Err(ActionError::BadParam(_))
+    ));
+}
+
+#[tokio::test]
+async fn sending_a_forward_keeps_its_outer_reply() {
+    let service = service().await;
+    let store = memory_store();
+    let group = store.identity(IdentityKind::Group, "GROUP").await.unwrap();
+    let time = now();
+    let original_id = cache_inbound(
+        &store,
+        &group_peer("GROUP"),
+        "ORIGINAL",
+        time,
+        time + 300,
+        &common::message_event("group", group, "original", time),
+        Some("REFIDX_OUTER"),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let bridge = service.bridge(store);
+    service.fake.respond(200, json!({"id": "FORWARDED"}));
+    send::send(
+        &bridge,
+        SendMsg {
+            target: Target::Group(group),
+            message: Message(vec![
+                Segment::Reply(original_id),
+                Segment::Node(custom(
+                    "A",
+                    "1",
+                    Message(vec![Segment::Reply(999), Segment::Text("forwarded".into())]),
+                )),
+            ]),
+            extra: Map::new(),
+        },
+        time,
+    )
+    .await
+    .unwrap();
+
+    let body = &service.fake.requests()[0].body;
+    assert_eq!(body["message_reference"]["message_id"], "REFIDX_OUTER");
+    assert_eq!(body["markdown"]["content"], "forwarded");
+}
+
+#[tokio::test]
+async fn forward_mentions_use_the_original_group_and_only_local_profiles() {
+    let service = service().await;
+    let store = memory_store();
+    let bridge = service
+        .bridge_with_cache(
+            store.clone(),
+            CachePolicy {
+                profile_ttl_secs: 1,
+                ..CachePolicy::default()
+            },
+        )
+        .with_group_member_mentions(false)
+        .with_prepend_self_mention_on_group_at(true);
+    let time = now();
+    for (group, card) in [("A", "甲*<qqbot-at-everyone />"), ("B", "目标群名片")] {
+        let profiles = Envelope::parse(
+            None,
+            "GROUP_MESSAGE_CREATE",
+            json!({
+                "id": "PROFILES", "group_openid": group, "timestamp": time - 10,
+                "author": {"member_openid": "AUTHOR"},
+                "mentions": [
+                    {"member_openid": "MEMBER", "member_nickname": card, "username": "成员昵称"},
+                    {"member_openid": "NICK_ONLY", "member_nickname": " ", "username": "源群昵称"},
+                    {"member_openid": "BOT", "member_nickname": "源群机器人", "bot": true},
+                ],
+            }),
+        );
+        bridge.translate(profiles).await.unwrap();
+    }
+    bridge.state().set_bot_id("BOT").await;
+    let source = Envelope::parse(
+        None,
+        "GROUP_AT_MESSAGE_CREATE",
+        json!({
+            "id": "ORIGINAL", "group_openid": "A", "timestamp": time,
+            "author": {"member_openid": "AUTHOR"},
+            "content": "<@MEMBER> <@NICK_ONLY> <@UNNAMED> <@all>",
+        }),
+    );
+    let event = bridge
+        .translate(source)
+        .await
+        .unwrap()
+        .to_value(qbridge_ob11::MessageFormat::Array);
+    let source_id = i32::try_from(event["message_id"].as_i64().unwrap()).unwrap();
+    let group_b = store.identity(IdentityKind::Group, "B").await.unwrap();
+    let member = store.identity(IdentityKind::User, "MEMBER").await.unwrap();
+    let unnamed = store.identity(IdentityKind::User, "UNNAMED").await.unwrap();
+    let at = Segment::At(AtTarget::User(member));
+    let node = custom(
+        "ignored",
+        "0",
+        Message(vec![
+            at.clone(),
+            Segment::Node(Node::Reference(source_id)),
+            at,
+        ]),
+    );
+    service.fake.respond(200, json!({"id": "FORWARDED"}));
+    send::send(
+        &bridge,
+        SendMsg {
+            target: Target::Group(group_b),
+            message: Message(vec![Segment::Node(node)]),
+            extra: Map::from_iter([("active".into(), json!(true))]),
+        },
+        time,
+    )
+    .await
+    .unwrap();
+    let requests = service.fake.take_requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].path, "/v2/groups/B/messages");
+    assert_eq!(
+        requests[0].body["markdown"]["content"],
+        format!(
+            "@目标群名片\n\n-----\n\n@源群机器人 @甲&#42;&lt;qqbot&#45;at&#45;everyone /&gt;&nbsp;@源群昵称 @{unnamed} @全体成员\n\n-----\n\n@目标群名片"
+        ),
+    );
+}
+
+#[tokio::test]
+async fn private_forward_keeps_structured_mentions_and_literal_unmapped_numbers() {
+    let service = service().await;
+    let store = memory_store();
+    let mut mappings = CustomMappings::default();
+    mappings.users.insert("MEMBER".into(), 31);
+    store
+        .apply_custom_mappings(&mappings, 10_000)
+        .await
+        .unwrap();
+    let bridge = service.bridge_with_cache(
+        store.clone(),
+        CachePolicy {
+            profile_ttl_secs: 1,
+            ..CachePolicy::default()
+        },
+    );
+    let time = now();
+    let profile = Envelope::parse(
+        None,
+        "C2C_MESSAGE_CREATE",
+        json!({
+            "id": "PRIVATE_PROFILE", "timestamp": time - 10,
+            "author": {"user_openid": "MEMBER", "username": "私聊昵称"},
+        }),
+    );
+    bridge.translate(profile).await.unwrap();
+    let nested = custom(
+        "ignored",
+        "0",
+        Message(vec![
+            Segment::At(AtTarget::User(10_000)),
+            Segment::Text(" ".into()),
+            Segment::At(AtTarget::User(98_765)),
+        ]),
+    );
+    let node = custom(
+        "ignored",
+        "0",
+        Message(vec![Segment::At(AtTarget::User(31)), Segment::Node(nested)]),
+    );
+    service
+        .fake
+        .respond(200, json!({"id": "FORWARDED_PRIVATE"}));
+    let sent = send::send(
+        &bridge,
+        SendMsg {
+            target: Target::Private(31),
+            message: Message(vec![Segment::Node(node)]),
+            extra: Map::from_iter([("active".into(), json!(true))]),
+        },
+        time,
+    )
+    .await
+    .unwrap();
+    let requests = service.fake.take_requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].path, "/v2/users/MEMBER/messages");
+    assert_eq!(
+        requests[0].body["markdown"]["content"],
+        "@私聊昵称\n\n-----\n\n@10000 @98765"
+    );
+    assert!(
+        store
+            .openid(IdentityKind::User, 98_765)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    mappings
+        .users
+        .extend([("MEMBER".into(), 41), ("NEW".into(), 98_765)]);
+    store
+        .apply_custom_mappings(&mappings, 20_000)
+        .await
+        .unwrap();
+    let rereader = Bridge::new(
+        Arc::new(service.client()),
+        store,
+        20_000,
+        Arc::new(AtomicBool::new(true)),
+    );
+    let new_profile = Envelope::parse(
+        None,
+        "C2C_MESSAGE_CREATE",
+        json!({
+            "id": "NEW_PROFILE", "timestamp": time,
+            "author": {"user_openid": "NEW", "username": "另一个用户"},
+        }),
+    );
+    rereader.translate(new_profile).await.unwrap();
+    let message_id = i32::try_from(sent["message_id"].as_i64().unwrap()).unwrap();
+    let cached = query::get_msg(&rereader, MessageRef { message_id }, time)
+        .await
+        .unwrap();
+    let content = &cached["message"][0]["data"]["content"];
+    assert_eq!(content[0], json!({"type": "at", "data": {"qq": "41"}}));
+    assert_eq!(
+        content[1]["data"]["content"],
+        json!([
+            {"type": "at", "data": {"qq": "20000"}},
+            {"type": "text", "data": {"text": " "}},
+            {"type": "at", "data": {"qq": "98765"}},
+        ]),
+    );
+    let forwarded = forward::render(&rereader, &[Node::Reference(message_id)], time)
+        .await
+        .unwrap();
+    assert_eq!(forwarded, "@私聊昵称\n\n-----\n\n@20000 @98765");
+    assert!(service.fake.requests().is_empty());
 }
 
 #[tokio::test]

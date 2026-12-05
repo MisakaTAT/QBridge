@@ -229,6 +229,8 @@ pub struct QqConfig {
     #[serde(default = "default_true")]
     pub group_member_mentions: bool,
     #[serde(default)]
+    pub prepend_self_mention_on_group_at: bool,
+    #[serde(default)]
     pub source: QqSource,
     #[serde(default = "default_intents")]
     pub intents: Vec<IntentName>,
@@ -677,6 +679,7 @@ pub struct ResolvedWeb {
 pub struct ResolvedQq {
     pub app_id: String,
     pub group_member_mentions: bool,
+    pub prepend_self_mention_on_group_at: bool,
     pub secret: String,
     pub source: QqSource,
     pub intents: Intents,
@@ -811,6 +814,7 @@ impl Config {
             qq: QqConfig {
                 app_id: String::new(),
                 group_member_mentions: true,
+                prepend_self_mention_on_group_at: false,
                 source: QqSource::Gateway,
                 intents: default_intents(),
                 shards: ShardSetting::default(),
@@ -1041,6 +1045,7 @@ impl Config {
             qq: ResolvedQq {
                 app_id: app_id.to_owned(),
                 group_member_mentions: self.qq.group_member_mentions,
+                prepend_self_mention_on_group_at: self.qq.prepend_self_mention_on_group_at,
                 secret,
                 source: self.qq.source,
                 intents,

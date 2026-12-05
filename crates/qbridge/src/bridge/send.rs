@@ -18,6 +18,13 @@ use qbridge_qq::{Keyboard, Markdown, Peer, StreamRequest, UserOpenId, limits};
 use serde_json::{Map, Value, json};
 
 pub async fn send(bridge: &Bridge, request: SendMsg, now: i64) -> Result<Value, ActionError> {
+    for segment in &request.message.0 {
+        if let Segment::Reply(id) = segment
+            && bridge.store.is_snapshot(*id).await?
+        {
+            return Err(crate::store::Error::QuoteReferenceUnavailable.into());
+        }
+    }
     if !bridge.group_member_mentions
         && matches!(request.target, Target::Group(_))
         && request
@@ -395,7 +402,7 @@ async fn resolve(
             text: resolve_text(bridge, &text, TextFormat::Plain, openids).await?,
         },
         Body::Forward { nodes } => {
-            let content = forward::render(bridge, &nodes, now).await?;
+            let content = forward::render_for_send(bridge, &peer, &nodes, openids, now).await?;
             ResolvedBody::Markdown {
                 markdown: Markdown::Content { content },
                 keyboard: None,

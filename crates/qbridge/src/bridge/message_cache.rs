@@ -3,7 +3,7 @@
 use super::{Bridge, events};
 use crate::{
     error::{ActionError, NotFoundKind},
-    store::{CachedContent, CachedMessage, Error as StoreError, IdentityKind, MessageNumber},
+    store::{CachedContent, CachedMessage, Error as StoreError, IdentityKind, MessageTransaction},
 };
 use qbridge_ob11::{
     Event, EventKind, Message, Target,
@@ -12,6 +12,8 @@ use qbridge_ob11::{
 use qbridge_qq::{Dispatch, Peer};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
+
+const SELF_AT: &str = "self";
 
 pub(super) type SendOpenIds = HashMap<(IdentityKind, i64), String>;
 
@@ -34,8 +36,10 @@ pub(super) async fn prepare_outbound(
 ) -> Result<(Value, SendOpenIds), ActionError> {
     let mut segments = message.to_value();
     let mut keys = HashSet::new();
-    visit_number_fields(&mut segments, &mut |field, value| {
-        if let Some(id) = field.input_number(value)? {
+    visit_number_fields(&mut segments, false, &mut |field, value| {
+        if let Some(id) = field.input_number(value)?
+            && !(field.is_node_at() && id == bridge.self_id)
+        {
             keys.insert((field.kind(), id));
         }
         Ok::<(), ActionError>(())
@@ -51,9 +55,18 @@ pub(super) async fn prepare_outbound(
         bridge.store.message_openids(keys).await?
     };
     openids.insert(target, peer.openid().to_owned());
-    visit_number_fields(&mut segments, &mut |field, value| {
+    visit_number_fields(&mut segments, false, &mut |field, value| {
         if let Some(id) = field.input_number(value)? {
-            let openid = send_openid(&openids, field.kind(), id)?;
+            if field.is_node_at() && id == bridge.self_id {
+                *value = json!(SELF_AT);
+                return Ok(());
+            }
+            let openid = match send_openid(&openids, field.kind(), id) {
+                Err(ActionError::NotFound(NotFoundKind::UnknownTarget)) if field.is_node_at() => {
+                    return Ok(());
+                }
+                result => result?,
+            };
             *value = json!({"openid": openid, "as_string": value.is_string()});
         }
         Ok::<(), ActionError>(())
@@ -63,6 +76,7 @@ pub(super) async fn prepare_outbound(
 
 #[derive(Clone, Copy)]
 enum NumberField {
+    At { in_node: bool },
     User,
     Group,
     KeyboardUser,
@@ -71,9 +85,13 @@ enum NumberField {
 impl NumberField {
     fn kind(self) -> IdentityKind {
         match self {
-            Self::User | Self::KeyboardUser => IdentityKind::User,
+            Self::At { .. } | Self::User | Self::KeyboardUser => IdentityKind::User,
             Self::Group => IdentityKind::Group,
         }
+    }
+
+    fn is_node_at(self) -> bool {
+        matches!(self, Self::At { in_node: true })
     }
 
     fn input_number(self, value: &Value) -> Result<Option<i64>, ActionError> {
@@ -113,6 +131,7 @@ pub(super) fn keyboard_user_number(value: &Value) -> Result<Option<i64>, ActionE
 
 fn visit_number_fields<E>(
     message: &mut Value,
+    in_node: bool,
     visit: &mut impl FnMut(NumberField, &mut Value) -> Result<(), E>,
 ) -> Result<(), E> {
     let Some(segments) = message.as_array_mut() else {
@@ -120,13 +139,13 @@ fn visit_number_fields<E>(
     };
     for segment in segments {
         let (field, path) = match segment.get("type").and_then(Value::as_str) {
-            Some("at") => (NumberField::User, "/data/qq"),
+            Some("at") => (NumberField::At { in_node }, "/data/qq"),
             Some("avatar") => (NumberField::User, "/data/user_id"),
             Some("group_info") => (NumberField::Group, "/data/group_id"),
             Some("wakeup") => (NumberField::User, "/data/userid"),
             Some("node") => {
                 if let Some(content) = segment.pointer_mut("/data/content") {
-                    visit_number_fields(content, visit)?;
+                    visit_number_fields(content, true, visit)?;
                 }
                 continue;
             }
@@ -165,34 +184,37 @@ fn visit_number_fields<E>(
     Ok(())
 }
 
-pub(super) async fn read(bridge: &Bridge, id: i32, now: i64) -> Result<Event, ActionError> {
-    let cached = bridge
-        .store
-        .message(id, now)
-        .await?
-        .ok_or(ActionError::NotFound(NotFoundKind::MessageNotCached))?;
-    let nickname = if matches!(&cached.content, CachedContent::Outbound(_)) {
-        Some(bridge.state.nickname().await)
-    } else {
-        None
-    };
-    let self_id = bridge.self_id;
+pub(super) struct CachedEvent {
+    pub peer: Peer,
+    pub event: Event,
+    pub mention_openids: Vec<Option<String>>,
+}
+
+pub(super) async fn read(bridge: &Bridge, id: i32, now: i64) -> Result<CachedEvent, ActionError> {
+    let nickname = bridge.state.nickname().await;
+    let bot_id = bridge.state.bot_id().await;
+    let options = events::InboundRenderOptions::new(bridge);
     bridge
         .store
-        .with_message_numbers(false, move |number| {
-            render_cached(cached, id, self_id, nickname, number)
+        .with_message_transaction(false, now, move |messages| {
+            messages
+                .message(id)?
+                .map(|cached| render_cached(cached, id, &options, nickname, bot_id, messages))
+                .transpose()
         })
-        .await
-        .map_err(Into::into)
+        .await?
+        .ok_or(ActionError::NotFound(NotFoundKind::MessageNotCached))
 }
 
 fn render_cached(
     cached: CachedMessage,
     id: i32,
-    self_id: i64,
-    nickname: Option<String>,
-    number: &MessageNumber<'_>,
-) -> Result<Event, StoreError> {
+    options: &events::InboundRenderOptions,
+    nickname: String,
+    bot_id: Option<String>,
+    messages: &MessageTransaction<'_>,
+) -> Result<CachedEvent, StoreError> {
+    let self_id = options.self_id;
     let CachedMessage {
         peer,
         official_id,
@@ -200,7 +222,7 @@ fn render_cached(
         reference,
         content,
     } = cached;
-    let mut segments = match content {
+    let (mut segments, user_id, nickname, qq) = match content {
         CachedContent::Inbound {
             data,
             event_type,
@@ -210,30 +232,54 @@ fn render_cached(
         } => {
             let dispatch = Dispatch::parse(&event_type, data);
             let rendered = events::render_inbound(
-                self_id,
+                options,
                 id,
                 &dispatch,
                 event_id.as_deref(),
                 bot_mention_id.as_deref(),
-                number,
+                messages,
             )?;
             if rendered.peer != peer
                 || rendered.member != member
-                || rendered.official_id != official_id
+                || Some(rendered.official_id.as_str()) != official_id.as_deref()
             {
                 return Err(StoreError::InvalidContent);
             }
-            return Ok(rendered.event);
+            return Ok(CachedEvent {
+                peer,
+                event: rendered.event,
+                mention_openids: rendered.mention_openids,
+            });
         }
-        CachedContent::Outbound(segments) => segments,
+        CachedContent::Outbound(segments) => {
+            let official_id = official_id.ok_or(StoreError::InvalidContent)?;
+            let mut qq = json!({"message_id": official_id, "local_cache": true});
+            if let Some(reference) = reference {
+                qq["ext_info"] = json!({"ref_idx": reference});
+            }
+            (segments, self_id, Some(nickname), qq)
+        }
+        CachedContent::Snapshot(segments) => (segments, 0, None, json!({"local_cache": true})),
     };
 
     if !segments.is_array() {
         return Err(StoreError::InvalidContent);
     }
-    visit_number_fields(&mut segments, &mut |field, value| {
+    let mut mention_openids = Vec::new();
+    visit_number_fields(&mut segments, false, &mut |field, value| {
         if matches!(field, NumberField::KeyboardUser) && value.is_string() {
             return Ok(());
+        }
+        if field.is_node_at() {
+            if value.as_str() == Some(SELF_AT) {
+                *value = json!(self_id.to_string());
+                mention_openids.push(bot_id.clone());
+                return Ok(());
+            }
+            if qbridge_ob11::lenient::int(&*value).is_ok() {
+                mention_openids.push(None);
+                return Ok(());
+            }
         }
         let openid = value
             .get("openid")
@@ -243,7 +289,10 @@ fn render_cached(
             .get("as_string")
             .and_then(Value::as_bool)
             .ok_or(StoreError::InvalidContent)?;
-        let id = number(field.kind(), openid)?;
+        let id = messages.number(field.kind(), openid)?;
+        if matches!(field, NumberField::At { .. }) {
+            mention_openids.push(Some(openid.to_owned()));
+        }
         *value = if as_string {
             Value::String(id.to_string())
         } else {
@@ -252,31 +301,31 @@ fn render_cached(
         Ok::<(), StoreError>(())
     })?;
     let message = Message::from_value(segments, false).map_err(|_| StoreError::InvalidContent)?;
-    let scene = match peer {
+    let scene = match &peer {
         Peer::User(_) => MessageScene::Private {
             sub_type: PrivateSubType::Friend,
         },
         Peer::Group(group) => MessageScene::Group {
-            group_id: number(IdentityKind::Group, group.as_str())?,
+            group_id: messages.number(IdentityKind::Group, group.as_str())?,
             sub_type: GroupSubType::Normal,
             anonymous: None,
         },
     };
     let sender = Sender {
-        user_id: self_id,
+        user_id,
         nickname,
         card: None,
         role: None,
     };
-    let mut event = MessageEvent::new(scene, id, self_id, message, sender);
-    let mut qq = json!({"message_id": official_id, "local_cache": true});
-    if let Some(reference) = reference {
-        qq["ext_info"] = json!({"ref_idx": reference});
-    }
+    let mut event = MessageEvent::new(scene, id, user_id, message, sender);
     event.extra.insert("qq".into(), qq);
-    Ok(Event {
-        time: created,
-        self_id,
-        kind: EventKind::Message(event),
+    Ok(CachedEvent {
+        peer,
+        mention_openids,
+        event: Event {
+            time: created,
+            self_id,
+            kind: EventKind::Message(event),
+        },
     })
 }

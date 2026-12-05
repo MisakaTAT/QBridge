@@ -117,6 +117,7 @@ pub struct HttpPostDto {
 pub struct QqDto {
     pub app_id: String,
     pub group_member_mentions: Option<bool>,
+    pub prepend_self_mention_on_group_at: Option<bool>,
     pub secret: SecretField,
     pub source: QqSource,
     pub intents: Vec<IntentName>,
@@ -200,6 +201,7 @@ impl ConfigDto {
             qq: QqDto {
                 app_id: config.qq.app_id.clone(),
                 group_member_mentions: Some(config.qq.group_member_mentions),
+                prepend_self_mention_on_group_at: Some(config.qq.prepend_self_mention_on_group_at),
                 secret: SecretField::from_secret(Some(&config.qq.secret)),
                 source: config.qq.source,
                 intents: config.qq.intents.clone(),
@@ -372,6 +374,12 @@ impl ConfigDto {
                 group_member_mentions: self.qq.group_member_mentions.unwrap_or_else(|| {
                     existing.is_none_or(|config| config.qq.group_member_mentions)
                 }),
+                prepend_self_mention_on_group_at: self
+                    .qq
+                    .prepend_self_mention_on_group_at
+                    .unwrap_or_else(|| {
+                        existing.is_some_and(|config| config.qq.prepend_self_mention_on_group_at)
+                    }),
                 source: self.qq.source,
                 intents: self.qq.intents,
                 shards,

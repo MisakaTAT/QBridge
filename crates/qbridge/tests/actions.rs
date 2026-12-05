@@ -3,7 +3,7 @@ mod common;
 use common::*;
 use qbridge::{
     bridge::Bridge,
-    error::{ActionError, NotFoundKind, UnsupportedKind},
+    error::{ActionError, NotFoundKind, ReplyContextKind, UnsupportedKind},
     store::{CustomMappings, IdentityKind},
 };
 use qbridge_ob11::Call;
@@ -123,6 +123,116 @@ async fn reads_cached_messages_and_images() {
         Err(ActionError::Storage(_))
     ));
     assert!(service.fake.requests().is_empty());
+}
+
+#[tokio::test]
+async fn reconstructed_messages_are_readable_and_only_forwarded_as_content() {
+    let service = service().await;
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("messages.sqlite");
+    let store = qbridge::store::Store::open(&path, "app").unwrap();
+    let bridge = service.bridge(store.clone());
+    let time = now();
+    let incoming = qbridge_qq::Envelope::parse(
+        None,
+        "GROUP_MESSAGE_CREATE",
+        json!({
+            "id": "IN", "group_openid": "GROUP", "timestamp": time,
+            "author": {"member_openid": "SENDER"}, "content": " answer",
+            "message_scene": {"ext": ["ref_msg_idx=REFIDX_A"]},
+            "msg_elements": [{"msg_idx": "REFIDX_A", "content": "snapshot"}],
+        }),
+    );
+    let pushed = bridge
+        .translate(incoming)
+        .await
+        .unwrap()
+        .to_value(qbridge_ob11::MessageFormat::Array);
+    let snapshot_id = pushed["message"][0]["data"]["id"]
+        .as_str()
+        .unwrap()
+        .parse::<i32>()
+        .unwrap();
+    let group_id = &pushed["group_id"];
+    let snapshot = run(&bridge, "get_msg", json!({"message_id": snapshot_id}))
+        .await
+        .unwrap();
+    assert_eq!(&snapshot["group_id"], group_id);
+    assert_eq!(snapshot["user_id"], 0);
+    assert!(matches!(
+        store
+            .reserve_reply(&group_peer("GROUP"), Some(snapshot_id), time)
+            .await,
+        Err(qbridge::store::Error::ReplyContextUnavailable)
+    ));
+
+    for (action, params, expected) in [
+        (
+            "delete_msg",
+            json!({"message_id": snapshot_id}),
+            ActionError::NotOwned,
+        ),
+        (
+            "delete_group_msg",
+            json!({"message_id": snapshot_id, "group_id": group_id}),
+            ActionError::NotOwned,
+        ),
+        (
+            "send_group_msg",
+            json!({"group_id": group_id, "message": [
+                {"type": "set_group", "data": {"action": "ban", "duration": 60, "user_id": pushed["user_id"]}},
+                {"type": "reply", "data": {"id": snapshot_id}},
+                {"type": "text", "data": {"text": "reply"}},
+            ]}),
+            ActionError::ReplyContext(ReplyContextKind::QuoteReferenceUnavailable),
+        ),
+        (
+            ".handle_quick_operation",
+            json!({"context": snapshot, "operation": {"reply": "reply", "at_sender": false}}),
+            ActionError::ReplyContext(ReplyContextKind::Unavailable),
+        ),
+    ] {
+        assert_eq!(
+            run(&bridge, action, params).await,
+            Err(expected),
+            "{action}"
+        );
+    }
+    assert!(service.fake.requests().is_empty());
+
+    service.fake.respond(200, json!({"id": "OUT"}));
+    let forwarded = run(
+        &bridge,
+        "send_group_forward_msg",
+        json!({
+            "group_id": group_id, "active": true,
+            "messages": [{"type": "node", "data": {"id": snapshot_id}}],
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        service.fake.requests()[0].body["markdown"]["content"],
+        "snapshot"
+    );
+
+    drop(bridge);
+    drop(store);
+    let connection = rusqlite::Connection::open(&path).unwrap();
+    for (message_id, source, official_id) in [
+        (pushed["message_id"].as_i64().unwrap(), 0, Some("IN")),
+        (forwarded["message_id"].as_i64().unwrap(), 1, Some("OUT")),
+        (i64::from(snapshot_id), 2, None),
+    ] {
+        let actual: (i64, Option<String>) = connection
+            .query_row(
+                "SELECT source_type, official_id FROM message WHERE id=?1",
+                [message_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(actual, (source, official_id.map(str::to_owned)));
+    }
 }
 
 #[tokio::test]

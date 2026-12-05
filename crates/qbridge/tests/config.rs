@@ -209,6 +209,28 @@ fn group_member_mentions_defaults_on_and_round_trips() {
 }
 
 #[test]
+fn prepend_self_mention_defaults_off_and_round_trips() {
+    let with_option = |line: &str| SAMPLE.replace("[qq]", &format!("[qq]\n{line}"));
+    for (line, expected) in [
+        ("", false),
+        ("prepend_self_mention_on_group_at = true", true),
+        ("prepend_self_mention_on_group_at = false", false),
+    ] {
+        let config = Config::parse(&with_option(line)).unwrap();
+        assert_eq!(
+            config
+                .resolve()
+                .unwrap()
+                .qq
+                .prepend_self_mention_on_group_at,
+            expected
+        );
+        let saved = config.to_toml_string().unwrap();
+        assert!(saved.contains(&format!("prepend_self_mention_on_group_at = {expected}")));
+    }
+}
+
+#[test]
 fn rejects_unknown_fields() {
     let error = Config::parse(
         r#"
