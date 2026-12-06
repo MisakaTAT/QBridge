@@ -110,7 +110,7 @@ fn parses_default_and_custom_commands_across_scenes() {
     // Supports <@!openid>, <@openid>, and <qqbot-at-user id="..." />
     assert_eq!(
         parse(
-            "<@!BOT_1> /getopenid <@!MEM_1>",
+            "\t\u{3000}<@!BOT_1>\r\n /getopenid <@!MEM_1>",
             CommandScene::Group,
             Some("BOT_1"),
             &options
@@ -120,7 +120,7 @@ fn parses_default_and_custom_commands_across_scenes() {
         }))
     );
     assert_eq!(
-        parse(" /getopenid <@MEM_2> ", CommandScene::Group, None, &options),
+        parse(" /getopenid<@MEM_2> ", CommandScene::Group, None, &options),
         Some(Ok(Command::GetOpenId {
             target: MentionTarget::Member("MEM_2".into()),
         }))
@@ -314,13 +314,18 @@ fn parses_default_and_custom_commands_across_scenes() {
         None
     );
     assert_eq!(
-        parse("/oid", CommandScene::Group, None, &custom),
+        parse("<@BOT_1>/oid", CommandScene::Group, Some("BOT_1"), &custom),
         Some(Ok(Command::GetOpenId {
             target: MentionTarget::Default,
         }))
     );
     assert_eq!(
-        parse("/map <@MEM_3> 999", CommandScene::Group, None, &custom),
+        parse(
+            "<@BOT_1> /map <@MEM_3> 999",
+            CommandScene::Group,
+            Some("BOT_1"),
+            &custom
+        ),
         Some(Ok(Command::RegisterMapping {
             target: MentionTarget::Member("MEM_3".into()),
             target_id: 999,
@@ -349,6 +354,81 @@ async fn disabled_commands_pass_through_to_ob11_events() {
         ))
         .await;
     assert!(event.is_some());
+    assert!(service.fake.take_requests().is_empty());
+}
+
+#[tokio::test]
+async fn unverified_command_prefixes_pass_through_to_ob11_events() {
+    let service = service().await;
+    let bridge = service
+        .bridge(memory_store())
+        .with_identity_commands(enabled_options(), None);
+
+    for (id, content) in [
+        ("P1", "<@OTHER_BOT> hello /getopenid"),
+        ("P2", "<@OTHER_BOT>/getopenid2"),
+        ("P3", "<@all> /registermapping 12345"),
+        ("P4", "<@OTHER_BOT><@OTHER_BOT>/getopenid"),
+        ("P5", "<@OTHER_BOT> <@all> /registermapping 12345"),
+    ] {
+        assert!(
+            bridge
+                .translate(group_envelope(id, "GROUP_1", "MEM_1", content))
+                .await
+                .is_some(),
+            "{content}"
+        );
+    }
+    assert!(
+        bridge
+            .translate(group_envelope_with_mentions(
+                "P6",
+                "GROUP_1",
+                "MEM_1",
+                "<@OTHER_BOT> /getopenid",
+                json!([{"member_openid": "GROUP_BOT", "is_you": true}])
+            ))
+            .await
+            .is_some()
+    );
+    assert!(service.fake.take_requests().is_empty());
+
+    for (id, status, profile) in [
+        ("FORBIDDEN", 403, json!({"code": 403})),
+        ("NO_ID", 200, json!({"username": "Bot"})),
+        ("OTHER_ID", 200, json!({"id": "PROFILE_BOT"})),
+    ] {
+        service.fake.respond(status, profile);
+        assert!(
+            bridge
+                .translate(group_envelope_with_mentions(
+                    id,
+                    "GROUP_1",
+                    "MEM_1",
+                    "<@OTHER_BOT> /getopenid",
+                    json!([{"member_openid": "OTHER_BOT", "bot": true}])
+                ))
+                .await
+                .is_some(),
+            "{id}"
+        );
+        let requests = service.fake.take_requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].path, "/users/@me");
+    }
+
+    for (id, content) in [
+        ("WRONG_CASE", "<@profile_bot>/getopenid"),
+        ("REPEATED", "<@PROFILE_BOT><@PROFILE_BOT>/getopenid"),
+    ] {
+        assert!(
+            bridge
+                .translate(c2c_envelope(id, "USER_PRIVATE", content))
+                .await
+                .is_some(),
+            "{content}"
+        );
+    }
     assert!(service.fake.take_requests().is_empty());
 }
 
@@ -420,7 +500,8 @@ async fn getopenid_replies_with_group_member_self_mentions_and_private_openids()
     assert_eq!(requests.len(), 1);
     assert_eq!(requests[0].body["content"], "成员 OpenID：MEM_TARGET");
 
-    // Mentioned group member via event mentions array when content has plain @Zero
+    // The event can identify the bot with a different OpenID from the profile.
+    bridge.state().set_bot_id("PROFILE_BOT").await;
     service.fake.respond(200, json!({"id": "R2B"}));
     assert!(
         bridge
@@ -428,9 +509,10 @@ async fn getopenid_replies_with_group_member_self_mentions_and_private_openids()
                 "M2B",
                 "GROUP_ABC",
                 "MEM_1",
-                " /getopenid @Zero",
+                " \t<@BOT_ID>\n/getopenid @Zero",
                 json!([
-                    {"id": "BOT_ID", "bot": true},
+                    {"member_openid": "BOT_ID", "is_you": true},
+                    {"id": "OTHER_BOT", "bot": true},
                     {"member_openid": "ZERO_OPENID", "username": "Zero", "bot": false}
                 ])
             ))
@@ -535,11 +617,12 @@ async fn registermapping_binds_group_and_member_persists_and_takes_effect_immedi
     service.fake.respond(200, json!({"id": "R1"}));
     assert!(
         bridge
-            .translate(group_envelope(
+            .translate(group_envelope_with_mentions(
                 "M1",
                 "GROUP_ONE",
                 "ADMIN_1",
-                " /registermapping 12345"
+                "<@GROUP_BOT>/registermapping 12345",
+                json!([{"member_openid": "GROUP_BOT", "is_you": true}])
             ))
             .await
             .is_none()
@@ -616,28 +699,37 @@ async fn registermapping_binds_group_and_member_persists_and_takes_effect_immedi
     assert_eq!(value["group_id"], 12345);
     assert_eq!(value["user_id"], 67890);
 
-    // Private chat /registermapping binds sender's user_openid and unbinds cleanly
+    // Resolve the private-chat prefix from QQ, then reuse the result for the query.
+    service.fake.respond(200, json!({"id": "PROFILE_BOT"}));
     service.fake.respond(200, json!({"id": "R3"}));
     assert!(
         bridge
-            .translate(c2c_envelope("M4", "USER_ONE", "/registermapping 99999"))
+            .translate(c2c_envelope(
+                "M4",
+                "USER_ONE",
+                "<@PROFILE_BOT> /registermapping 99999"
+            ))
             .await
             .is_none()
     );
     let reply = service.fake.take_requests();
-    assert_eq!(reply.len(), 1);
-    assert!(reply[0].body["content"].as_str().unwrap().contains("99999"));
+    assert_eq!(reply.len(), 2);
+    assert_eq!(reply[0].method, "GET");
+    assert_eq!(reply[0].path, "/users/@me");
+    assert_eq!(reply[1].path, "/v2/users/USER_ONE/messages");
+    assert_eq!(reply[1].body["content"], "已将该用户绑定到QQ 号 99999。");
     let persisted = CustomMappings::load(&mapping_path, 10_000).unwrap();
     assert_eq!(persisted.users.get("USER_ONE"), Some(&99999));
 
     service.fake.respond(200, json!({"id": "R3G"}));
     assert!(
         bridge
-            .translate(c2c_envelope("M4G", "USER_ONE", "/getopenid"))
+            .translate(c2c_envelope("M4G", "USER_ONE", "<@!PROFILE_BOT>/getopenid"))
             .await
             .is_none()
     );
     let reply = service.fake.take_requests();
+    assert_eq!(reply.len(), 1);
     assert_eq!(
         reply[0].body["content"],
         "用户 OpenID：USER_ONE\nQQ 号：99999"
@@ -779,12 +871,18 @@ async fn admin_openids_restricts_commands_to_listed_admins() {
         },
         Some(mapping_path.clone()),
     );
+    bridge.state().set_bot_id("PROFILE_BOT").await;
 
     // Non-admin is blocked on both commands
     service.fake.respond(200, json!({"id": "R1"}));
     assert!(
         bridge
-            .translate(group_envelope("M1", "GROUP_1", "STRANGER", " /oid"))
+            .translate(group_envelope(
+                "M1",
+                "GROUP_1",
+                "STRANGER",
+                "<@PROFILE_BOT>/oid"
+            ))
             .await
             .is_none()
     );

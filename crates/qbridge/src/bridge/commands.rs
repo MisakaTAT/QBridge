@@ -3,7 +3,7 @@
 use crate::{
     bridge::{
         Bridge,
-        events::{GroupMention, next_group_mention},
+        events::{GroupMention, is_you, next_group_mention},
     },
     store::{Error as StoreError, IdentityKind, UnregisterOutcome},
 };
@@ -95,7 +95,7 @@ enum MatchedCommand {
     RegisterMapping,
 }
 
-fn tokenize<'a>(content: &'a str, bot_id: Option<&str>) -> Vec<Token<'a>> {
+fn tokenize_args<'a>(content: &'a str, bot_id: Option<&str>) -> Vec<Token<'a>> {
     let mut tokens = Vec::new();
     let mut rest = content;
     while !rest.is_empty() {
@@ -127,26 +127,64 @@ fn push_words<'a>(tokens: &mut Vec<Token<'a>>, slice: &'a str) {
     }
 }
 
-fn match_command<'a>(
-    tokens: &[Token<'a>],
+fn split_command<'a>(
+    content: &'a str,
     options: &IdentityCommandOptions,
-) -> Option<MatchedCommand> {
-    let Some(Token::Text(first)) = tokens.first() else {
+) -> Option<(Option<&'a str>, MatchedCommand, &'a str)> {
+    if !options.any_enabled() {
+        return None;
+    }
+    let content = content.trim_start();
+    let (prefix, content, next_mention) = match next_group_mention(content) {
+        Some((0, GroupMention::User { id, len })) => {
+            let rest = content[len..].trim_start();
+            (Some(id), rest, next_group_mention(rest))
+        }
+        next_mention => (None, content, next_mention),
+    };
+    let end = next_mention.map_or(content.len(), |(index, _)| index);
+    let name = content[..end].split_whitespace().next()?;
+    let matched = if options.get_openid && name == options.get_openid_command {
+        MatchedCommand::GetOpenId
+    } else if options.register_mapping && name == options.register_mapping_command {
+        MatchedCommand::RegisterMapping
+    } else {
         return None;
     };
-    if options.get_openid && *first == options.get_openid_command {
-        return Some(MatchedCommand::GetOpenId);
+    Some((prefix, matched, &content[name.len()..]))
+}
+
+async fn match_message_command<'a>(
+    bridge: &Bridge,
+    content: &'a str,
+    mentions: &[Author],
+) -> Option<(MatchedCommand, &'a str, Option<String>)> {
+    let (prefix, matched, args) = split_command(content, &bridge.identity_commands)?;
+    let mut bot_id = bridge.state.bot_id().await;
+    if let Some(prefix) = prefix {
+        let event_match = {
+            let mut event_bot_ids = mentions
+                .iter()
+                .filter(|mention| is_you(mention))
+                .filter_map(Author::mention_openid);
+            event_bot_ids
+                .next()
+                .map(|first| first == prefix || event_bot_ids.any(|id| id == prefix))
+        };
+        if bot_id.is_none() && event_match.is_none() {
+            bot_id = Some(bridge.sync_bot_profile().await.ok()?.id);
+        }
+        if bot_id.as_deref() != Some(prefix) && event_match != Some(true) {
+            return None;
+        }
     }
-    if options.register_mapping && *first == options.register_mapping_command {
-        return Some(MatchedCommand::RegisterMapping);
-    }
-    None
+    Some((matched, args, bot_id))
 }
 
 fn extract_event_mentions<'a>(mentions: &'a [Author], bot_id: Option<&str>) -> Vec<&'a str> {
     mentions
         .iter()
-        .filter(|mention| mention.bot != Some(true))
+        .filter(|mention| mention.bot != Some(true) && !is_you(mention))
         .filter_map(|mention| mention.mention_openid())
         .filter(|id| bot_id != Some(*id) && MemberOpenId::new(*id).is_ok())
         .collect()
@@ -170,23 +208,40 @@ pub fn parse_with_mentions(
     event_mentions: &[&str],
     options: &IdentityCommandOptions,
 ) -> Option<Result<Command, ParseCommandError>> {
-    if !options.any_enabled() {
+    let (prefix, matched, args) = split_command(content, options)?;
+    if prefix.is_some() && prefix != bot_id {
         return None;
     }
-    let tokens = tokenize(content, bot_id);
-    let matched = match_command(&tokens, options)?;
-    let args = &tokens[1..];
-    Some(match matched {
+    Some(parse_args(
+        matched,
+        args,
+        scene,
+        bot_id,
+        event_mentions,
+        options,
+    ))
+}
+
+fn parse_args(
+    matched: MatchedCommand,
+    args: &str,
+    scene: CommandScene,
+    bot_id: Option<&str>,
+    event_mentions: &[&str],
+    options: &IdentityCommandOptions,
+) -> Result<Command, ParseCommandError> {
+    let args = tokenize_args(args, bot_id);
+    match matched {
         MatchedCommand::GetOpenId => {
-            parse_get_openid(args, scene, event_mentions, &options.get_openid_command)
+            parse_get_openid(&args, scene, event_mentions, &options.get_openid_command)
         }
         MatchedCommand::RegisterMapping => parse_register_mapping(
-            args,
+            &args,
             scene,
             event_mentions,
             &options.register_mapping_command,
         ),
-    })
+    }
 }
 
 fn is_self_keyword(text: &str) -> bool {
@@ -528,16 +583,13 @@ pub(super) async fn prepare_c2c(
     bridge: &Bridge,
     message: &C2cMessage,
 ) -> Result<Option<CommandReply>, String> {
-    if !bridge.identity_commands.any_enabled() {
-        return Ok(None);
-    }
     let Some(user_openid) = message.author.user_openid() else {
         return Ok(None);
     };
-    let tokens = tokenize(&message.content, None);
-    if match_command(&tokens, &bridge.identity_commands).is_none() {
+    let Some((matched, args, _)) = match_message_command(bridge, &message.content, &[]).await
+    else {
         return Ok(None);
-    }
+    };
     let Ok(user) = UserOpenId::new(user_openid) else {
         return Err("identity command has invalid C2C reply peer".into());
     };
@@ -547,24 +599,25 @@ pub(super) async fn prepare_c2c(
     let reply = if !is_admin && !bridge.identity_commands.allow_self_mapping {
         "权限不足。".to_owned()
     } else {
-        match parse(
-            &message.content,
+        match parse_args(
+            matched,
+            args,
             CommandScene::Private,
             None,
+            &[],
             &bridge.identity_commands,
         ) {
-            Some(Ok(Command::GetOpenId { .. })) => {
+            Ok(Command::GetOpenId { .. }) => {
                 let mapped = custom_mapped_id(bridge, IdentityKind::User, user_openid).await;
                 format_openid_reply("用户 OpenID", user_openid, "QQ 号", mapped)
             }
-            Some(Ok(Command::RegisterMapping { target_id, .. })) => {
+            Ok(Command::RegisterMapping { target_id, .. }) => {
                 execute_register(bridge, IdentityKind::User, user_openid, target_id).await
             }
-            Some(Ok(Command::UnregisterMapping { .. })) => {
+            Ok(Command::UnregisterMapping { .. }) => {
                 execute_unregister(bridge, IdentityKind::User, user_openid).await
             }
-            Some(Err(ParseCommandError::Usage(message))) => message,
-            None => return Ok(None),
+            Err(ParseCommandError::Usage(message)) => message,
         }
     };
     Ok(Some(CommandReply {
@@ -579,17 +632,14 @@ pub(super) async fn prepare_group(
     bridge: &Bridge,
     message: &GroupMessage,
 ) -> Result<Option<CommandReply>, String> {
-    if !bridge.identity_commands.any_enabled() {
-        return Ok(None);
-    }
     let Some(sender_openid) = message.author.member_openid() else {
         return Ok(None);
     };
-    let bot_id = bridge.state.bot_id().await;
-    let tokens = tokenize(&message.content, bot_id.as_deref());
-    if match_command(&tokens, &bridge.identity_commands).is_none() {
+    let Some((matched, args, bot_id)) =
+        match_message_command(bridge, &message.content, &message.mentions).await
+    else {
         return Ok(None);
-    }
+    };
     let Ok(group) = GroupOpenId::new(&message.group_openid) else {
         return Err("identity command has invalid group reply peer".into());
     };
@@ -600,14 +650,15 @@ pub(super) async fn prepare_group(
     let reply = if !is_admin && !bridge.identity_commands.allow_self_mapping {
         "权限不足。".to_owned()
     } else {
-        match parse_with_mentions(
-            &message.content,
+        match parse_args(
+            matched,
+            args,
             CommandScene::Group,
             bot_id.as_deref(),
             &event_mentions,
             &bridge.identity_commands,
         ) {
-            Some(Ok(Command::GetOpenId { target })) => {
+            Ok(Command::GetOpenId { target }) => {
                 if !is_admin && !is_self_group_target(&target, sender_openid) {
                     "权限不足，普通用户只能查询自己的 OpenID。".to_owned()
                 } else {
@@ -631,7 +682,7 @@ pub(super) async fn prepare_group(
                     }
                 }
             }
-            Some(Ok(Command::RegisterMapping { target, target_id })) => {
+            Ok(Command::RegisterMapping { target, target_id }) => {
                 if !is_admin && !is_self_group_target(&target, sender_openid) {
                     "权限不足，普通用户只能绑定自己的 QQ 号。".to_owned()
                 } else {
@@ -645,7 +696,7 @@ pub(super) async fn prepare_group(
                     execute_register(bridge, kind, openid, target_id).await
                 }
             }
-            Some(Ok(Command::UnregisterMapping { target })) => {
+            Ok(Command::UnregisterMapping { target }) => {
                 if !is_admin && !is_self_group_target(&target, sender_openid) {
                     "权限不足，普通用户只能解除自己的绑定。".to_owned()
                 } else {
@@ -659,8 +710,7 @@ pub(super) async fn prepare_group(
                     execute_unregister(bridge, kind, openid).await
                 }
             }
-            Some(Err(ParseCommandError::Usage(message))) => message,
-            None => return Ok(None),
+            Err(ParseCommandError::Usage(message)) => message,
         }
     };
     Ok(Some(CommandReply {

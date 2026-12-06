@@ -834,7 +834,7 @@ async fn observe_group_message(bridge: &Bridge, message: &GroupMessage) -> Resul
         .map_err(|error| format!("cannot cache the group profiles: {error}"))
 }
 
-fn is_you(mention: &Author) -> bool {
+pub(super) fn is_you(mention: &Author) -> bool {
     mention.extra.get("is_you").and_then(Value::as_bool) == Some(true)
 }
 
