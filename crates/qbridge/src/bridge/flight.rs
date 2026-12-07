@@ -100,10 +100,18 @@ struct RemoveEntry<K: Eq + Hash, V> {
     id: Arc<()>,
 }
 
+fn lock_entries<K: Eq + Hash, V>(
+    entries: &Entries<K, V>,
+) -> std::sync::MutexGuard<'_, HashMap<K, Entry<K, V>>> {
+    entries
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 impl<K: Eq + Hash, V> Drop for RemoveEntry<K, V> {
     fn drop(&mut self) {
         if let Some(entries) = self.entries.upgrade() {
-            let mut entries = entries.lock().unwrap();
+            let mut entries = lock_entries(&entries);
             if entries
                 .get(&self.key)
                 .is_some_and(|entry| Arc::ptr_eq(entry.id(), &self.id))
@@ -120,7 +128,7 @@ where
     V: Send + Sync + 'static,
 {
     pub(super) fn existing(&self, key: &K) -> Option<Wait<K, V>> {
-        self.0.lock().unwrap().get(key).and_then(Self::wait_for)
+        lock_entries(&self.0).get(key).and_then(Self::wait_for)
     }
 
     fn wait_for(entry: &Entry<K, V>) -> Option<Wait<K, V>> {
@@ -148,7 +156,7 @@ where
             return Err(ActionError::ShuttingDown);
         }
         let (wait, producer) = {
-            let mut entries = self.0.lock().unwrap();
+            let mut entries = lock_entries(&self.0);
             if let Some(wait) = entries.get(&key).and_then(Self::wait_for) {
                 (wait, None)
             } else {
@@ -185,7 +193,7 @@ where
                     if let Some(retain) = &completed._cleanup
                         && let Some(entries) = retain.entries.upgrade()
                     {
-                        entries.lock().unwrap().insert(
+                        lock_entries(&entries).insert(
                             retain.key.clone(),
                             Entry::Ready {
                                 id: retain.id.clone(),
@@ -195,8 +203,9 @@ where
                     }
                     completed
                 });
-                let _ = tx.send(result);
+                // 先移除未保留的 Running 条目再唤醒等待者，避免立即重试的调用方重新命中旧结果。
                 drop(guard);
+                let _ = tx.send(result);
             });
         } else {
             // 探测回退可能携带仍打开的响应，加入下载时先把它释放

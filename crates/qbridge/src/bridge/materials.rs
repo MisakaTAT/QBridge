@@ -257,16 +257,32 @@ impl Materials {
         let mut local_only_count = 0;
         for id in candidates {
             let result = self.delete_remote(&id).await;
-            self.store.delete_material(id.clone()).await?;
+            let remove_local = match &result {
+                Ok(()) => true,
+                // 仅在远端已确认不存在或 4xx（非 429）时清理本地记录；瞬时网络/鉴权/5xx 保留记录供下次重试。
+                Err(QqError::Api { http_status, .. })
+                    if *http_status < 500 && *http_status != 429 =>
+                {
+                    true
+                }
+                Err(_) => false,
+            };
+            if remove_local {
+                self.store.delete_material(id.clone()).await?;
+            }
             match result {
                 Ok(()) => {
                     remote_deleted_count += 1;
                     tracing::debug!(image_id = id, "deleted QQ image material and local row");
                 }
-                Err(error) => {
+                Err(error) if remove_local => {
                     local_only_count += 1;
                     tracing::warn!(image_id = id, code = error.code(), reason = %error.log_detail(),
                         "QQ material deletion failed; removed local row");
+                }
+                Err(error) => {
+                    tracing::warn!(image_id = id, code = error.code(), reason = %error.log_detail(),
+                        "QQ material deletion failed transiently; keeping local row");
                 }
             }
         }

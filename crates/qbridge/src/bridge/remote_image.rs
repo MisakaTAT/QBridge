@@ -306,7 +306,11 @@ impl RemoteImages {
                 prefix,
                 tail,
                 slot,
-            }) => (response, declared, Some((prefix, tail, slot))),
+            }) => {
+                // 探测转完整下载时立即归还 prefix_slots，避免等待内存预算期间占住探测并发槽位。
+                drop(slot);
+                (response, declared, Some((prefix, tail)))
+            }
             None => {
                 let response = self.get(parse_url(url)?, false).await?;
                 let declared = response.content_length();
@@ -325,7 +329,8 @@ impl RemoteImages {
                 limit_bytes: IMAGE_DOWNLOAD_MAX_BYTES,
             });
         }
-        let ceiling = self.budget_bytes.min(IMAGE_DOWNLOAD_MAX_BYTES);
+        let budget_ceiling = (self.budget_bytes / MEMORY_UNIT) * MEMORY_UNIT;
+        let ceiling = budget_ceiling.min(IMAGE_DOWNLOAD_MAX_BYTES);
         let reserved = declared.map_or(ceiling, |len| len as usize);
         if reserved > ceiling {
             return Err(budget_exceeded());
@@ -338,17 +343,16 @@ impl RemoteImages {
                 "waiting for image memory budget"
             );
         }
-        let permit = self
+        let mut permit = self
             .budget
             .clone()
             .acquire_many_owned(permits as u32)
             .await
             .map_err(|_| ActionError::ShuttingDown)?;
-        let mut data = Vec::with_capacity(reserved);
-        if let Some((prefix, tail, slot)) = prefix {
+        let mut data = Vec::with_capacity(reserved.min(PREFIX_BYTES));
+        if let Some((prefix, tail)) = prefix {
             append(&mut data, &prefix, reserved, declared.is_some())?;
             append(&mut data, &tail, reserved, declared.is_some())?;
-            drop(slot);
         }
         while let Some(chunk) = response.chunk().await.map_err(http_error)? {
             append(&mut data, &chunk, reserved, declared.is_some())?;
@@ -358,6 +362,13 @@ impl RemoteImages {
         }
         if data.is_empty() {
             return Err(ActionError::BadParam("image response is empty".into()));
+        }
+        data.shrink_to_fit();
+        let actual_permits = data.len().div_ceil(MEMORY_UNIT).min(permits);
+        if actual_permits < permits
+            && let Some(kept) = permit.split(actual_permits)
+        {
+            permit = kept;
         }
         Ok(Bytes::from_owner(BufferedImage {
             data,
