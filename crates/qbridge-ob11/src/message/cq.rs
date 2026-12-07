@@ -5,32 +5,80 @@
 
 use serde_json::{Map, Value};
 
+fn escape_into(text: &str, escape_comma: bool, output: &mut String) {
+    let bytes = text.as_bytes();
+    let mut last = 0;
+    for (index, &byte) in bytes.iter().enumerate() {
+        let replacement = match byte {
+            b'&' => "&amp;",
+            b'[' => "&#91;",
+            b']' => "&#93;",
+            b',' if escape_comma => "&#44;",
+            _ => continue,
+        };
+        if last < index {
+            output.push_str(&text[last..index]);
+        }
+        output.push_str(replacement);
+        last = index + 1;
+    }
+    if last < text.len() {
+        output.push_str(&text[last..]);
+    }
+}
+
+fn unescape(text: &str, unescape_comma: bool) -> String {
+    if !text.as_bytes().contains(&b'&') {
+        return text.to_owned();
+    }
+    let mut output = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(pos) = rest.find('&') {
+        output.push_str(&rest[..pos]);
+        let after = &rest[pos..];
+        if let Some(tail) = after.strip_prefix("&amp;") {
+            output.push('&');
+            rest = tail;
+        } else if let Some(tail) = after.strip_prefix("&#91;") {
+            output.push('[');
+            rest = tail;
+        } else if let Some(tail) = after.strip_prefix("&#93;") {
+            output.push(']');
+            rest = tail;
+        } else if unescape_comma && let Some(tail) = after.strip_prefix("&#44;") {
+            output.push(',');
+            rest = tail;
+        } else {
+            output.push('&');
+            rest = &after[1..];
+        }
+    }
+    output.push_str(rest);
+    output
+}
+
 /// 转义普通文本。
 pub fn escape_text(text: &str) -> String {
-    text.replace('&', "&amp;")
-        .replace('[', "&#91;")
-        .replace(']', "&#93;")
+    let mut output = String::with_capacity(text.len());
+    escape_into(text, false, &mut output);
+    output
 }
 
 /// 转义 CQ 码参数值。
 pub fn escape_param(value: &str) -> String {
-    escape_text(value).replace(',', "&#44;")
+    let mut output = String::with_capacity(value.len());
+    escape_into(value, true, &mut output);
+    output
 }
 
 /// 反转义普通文本。
 pub fn unescape_text(text: &str) -> String {
-    text.replace("&#91;", "[")
-        .replace("&#93;", "]")
-        .replace("&amp;", "&")
+    unescape(text, false)
 }
 
 /// 反转义 CQ 码参数值。
 pub fn unescape_param(value: &str) -> String {
-    value
-        .replace("&#91;", "[")
-        .replace("&#93;", "]")
-        .replace("&#44;", ",")
-        .replace("&amp;", "&")
+    unescape(value, true)
 }
 
 /// 段类型名只允许字母、数字、`_` 和 `-`。
@@ -104,14 +152,16 @@ fn push_text(parts: &mut Vec<(String, Map<String, Value>)>, raw: &str) {
 pub(crate) fn encode(kind: &str, data: &Map<String, Value>) -> String {
     let mut output = format!("[CQ:{kind}");
     for (key, value) in data {
-        let text = match value {
-            Value::String(text) => text.clone(),
-            other => other.to_string(),
-        };
         output.push(',');
         output.push_str(key);
         output.push('=');
-        output.push_str(&escape_param(&text));
+        match value {
+            Value::String(text) => escape_into(text, true, &mut output),
+            other => {
+                let text = other.to_string();
+                escape_into(&text, true, &mut output);
+            }
+        }
     }
     output.push(']');
     output

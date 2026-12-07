@@ -67,7 +67,7 @@ impl Dispatch {
     pub fn parse(event_type: &str, data: Value) -> Self {
         macro_rules! typed {
             ($variant:ident, $ty:ty) => {
-                match serde_json::from_value::<$ty>(data.clone()) {
+                match <$ty as Deserialize>::deserialize(&data) {
                     Ok(event) => return Self::$variant(event),
                     Err(error) => {
                         tracing::warn!(

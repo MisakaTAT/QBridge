@@ -338,19 +338,31 @@ pub enum MediaSource {
 
 impl Serialize for MediaUpload {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        #[derive(Serialize)]
-        struct Body<'a> {
-            file_type: u8,
-            srv_send_msg: bool,
-            #[serde(flatten)]
-            source: &'a MediaSource,
+        use serde::ser::SerializeMap;
+        match &self.source {
+            MediaSource::Url { url, file_name } => {
+                let len = 3 + usize::from(file_name.is_some());
+                let mut map = serializer.serialize_map(Some(len))?;
+                map.serialize_entry("file_type", &self.file_type)?;
+                map.serialize_entry("srv_send_msg", &false)?;
+                map.serialize_entry("url", url)?;
+                if let Some(file_name) = file_name {
+                    map.serialize_entry("file_name", file_name)?;
+                }
+                map.end()
+            }
+            MediaSource::Data {
+                file_data,
+                file_name,
+            } => {
+                let mut map = serializer.serialize_map(Some(4))?;
+                map.serialize_entry("file_type", &self.file_type)?;
+                map.serialize_entry("srv_send_msg", &false)?;
+                map.serialize_entry("file_data", file_data)?;
+                map.serialize_entry("file_name", file_name)?;
+                map.end()
+            }
         }
-        Body {
-            file_type: self.file_type,
-            srv_send_msg: false,
-            source: &self.source,
-        }
-        .serialize(serializer)
     }
 }
 
