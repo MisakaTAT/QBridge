@@ -349,7 +349,7 @@ impl Store {
             .map_err(database)?;
         connection
             .execute_batch(
-                "PRAGMA locking_mode=EXCLUSIVE; PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;",
+                "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON;",
             )
             .map_err(database)?;
         schema::prepare(&mut connection)?;
@@ -890,16 +890,20 @@ impl Store {
     /// 删除过期消息，返回删除条数。
     pub async fn clean_expired(&self, now: i64) -> Result<usize, Error> {
         self.call(move |connection| {
-            let messages = connection
+            let transaction = connection
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(database)?;
+            let messages = transaction
                 .execute("DELETE FROM message WHERE expires<=?1", params![now])
                 .map_err(database)?;
-            let profiles = connection
+            let profiles = transaction
                 .execute(
                     "DELETE FROM private_profile_cache WHERE expires_at<=?1",
                     params![now],
                 )
                 .map_err(database)?;
-            images::clean_expired(connection, now)?;
+            images::clean_expired(&transaction, now)?;
+            transaction.commit().map_err(database)?;
             Ok((messages, profiles))
         })
         .await
@@ -912,5 +916,43 @@ impl Store {
                 .fetch_add(profiles as u64, Ordering::Relaxed);
             messages
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn configures_wal_with_normal_synchronous_and_shared_read_access() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("qbridge.sqlite");
+        let store = Store::open(&path, "app").unwrap();
+        {
+            let connection = store.connection.lock().unwrap();
+            let journal_mode: String = connection
+                .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+                .unwrap();
+            let locking_mode: String = connection
+                .query_row("PRAGMA locking_mode", [], |row| row.get(0))
+                .unwrap();
+            let synchronous: i64 = connection
+                .query_row("PRAGMA synchronous", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(journal_mode.to_ascii_lowercase(), "wal");
+            assert_eq!(locking_mode.to_ascii_lowercase(), "normal");
+            assert_eq!(synchronous, 1); // NORMAL
+        }
+
+        // 外部只读连接（如 sqlite3 CLI 或只读连接池）在 Store 存活期间应可正常查询。
+        let reader = Connection::open_with_flags(
+            &path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .unwrap();
+        let app_id: String = reader
+            .query_row("SELECT app_id FROM meta WHERE id=1", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(app_id, "app");
     }
 }

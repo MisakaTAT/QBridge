@@ -480,14 +480,34 @@ impl Store {
             set_custom(entries, &openid, custom);
             store.reconcile_mappings(&transaction, &mappings, self_id)?;
             let onebot_id = mapping_id(&transaction, kind, &openid)?.ok_or(Error::UnknownTarget)?;
-            if let Some(path) = mapping_file {
+            let previous_file = if let Some(path) = &mapping_file {
+                let snapshot = match std::fs::read(path) {
+                    Ok(bytes) => Some(bytes),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                    Err(error) => return Err(mapping_file_error(MappingError::Io(error))),
+                };
                 // 手工编辑的其他条目留待重启时统一生效。
-                let mut file = CustomMappings::load(&path, self_id).map_err(mapping_file_error)?;
+                let mut file = CustomMappings::load(path, self_id).map_err(mapping_file_error)?;
                 set_custom(file.entries_mut(kind), &openid, custom);
                 validate_mappings(&file, self_id)?;
-                file.save(&path).map_err(mapping_file_error)?;
+                file.save(path).map_err(mapping_file_error)?;
+                Some((path.clone(), snapshot))
+            } else {
+                None
+            };
+            if let Err(error) = store.commit_mapping_change(transaction) {
+                if let Some((path, snapshot)) = previous_file {
+                    match snapshot {
+                        Some(bytes) => {
+                            let _ = std::fs::write(&path, bytes);
+                        }
+                        None => {
+                            let _ = std::fs::remove_file(&path);
+                        }
+                    }
+                }
+                return Err(error);
             }
-            store.commit_mapping_change(transaction)?;
             Ok(Some(MappingChange {
                 previous_id,
                 previous_custom_id,

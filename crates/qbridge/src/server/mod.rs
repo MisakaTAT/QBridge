@@ -23,7 +23,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::sync::{Semaphore, broadcast, mpsc};
-use tokio_util::sync::CancellationToken;
+use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use tracing::Instrument;
 use url::Url;
 
@@ -115,6 +115,7 @@ pub struct Hub {
     async_tx: mpsc::Sender<Queued>,
     rate_tx: mpsc::Sender<Queued>,
     cancel: CancellationToken,
+    tasks: TaskTracker,
     shutting_down: AtomicBool,
     next_request: AtomicU64,
     post_queue_rejected: AtomicU64,
@@ -163,6 +164,7 @@ impl Hub {
             async_tx,
             rate_tx,
             cancel: CancellationToken::new(),
+            tasks: TaskTracker::new(),
             shutting_down: AtomicBool::new(false),
             next_request: AtomicU64::new(1),
             post_queue_rejected: AtomicU64::new(0),
@@ -417,9 +419,24 @@ impl Hub {
         }
     }
 
+    pub(crate) fn spawn_background(
+        &self,
+        future: impl std::future::Future<Output = ()> + Send + 'static,
+    ) {
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            self.tasks.spawn_on(future, &handle);
+        }
+    }
+
     pub fn shutdown(&self) {
         self.shutting_down.store(true, Ordering::Release);
         self.cancel.cancel();
+        self.tasks.close();
+    }
+
+    pub async fn wait_stopped(&self) {
+        self.shutdown();
+        self.tasks.wait().await;
     }
 }
 
@@ -444,17 +461,28 @@ fn spawn_action_workers(
     let weak = Arc::downgrade(hub);
     let cancel = hub.cancel.clone();
     let semaphore = Arc::new(Semaphore::new(ASYNC_CONCURRENCY));
-    spawn_task(async move {
+    hub.spawn_background(async move {
         loop {
             tokio::select! {
                 _ = cancel.cancelled() => break,
                 item = async_rx.recv() => {
                     let Some(item) = item else { break };
                     let Some(hub) = weak.upgrade() else { break };
-                    let Ok(permit) = semaphore.clone().acquire_owned().await else { break };
-                    tokio::spawn(async move {
+                    let permit = tokio::select! {
+                        _ = cancel.cancelled() => break,
+                        permit = semaphore.clone().acquire_owned() => match permit {
+                            Ok(permit) => permit,
+                            Err(_) => break,
+                        },
+                    };
+                    let task_cancel = cancel.clone();
+                    let worker_hub = hub.clone();
+                    hub.spawn_background(async move {
                         let _permit = permit;
-                        hub.execute(item.action, item.span, item.started).await;
+                        tokio::select! {
+                            _ = task_cancel.cancelled() => {}
+                            _ = worker_hub.execute(item.action, item.span, item.started) => {}
+                        }
                     });
                 }
             }
@@ -462,15 +490,21 @@ fn spawn_action_workers(
     });
     let weak = Arc::downgrade(hub);
     let cancel = hub.cancel.clone();
-    spawn_task(async move {
+    hub.spawn_background(async move {
         loop {
             tokio::select! {
                 _ = cancel.cancelled() => break,
                 item = rate_rx.recv() => {
                     let Some(item) = item else { break };
-                    tokio::time::sleep(rate_limit).await;
+                    tokio::select! {
+                        _ = cancel.cancelled() => break,
+                        _ = tokio::time::sleep(rate_limit) => {}
+                    }
                     let Some(hub) = weak.upgrade() else { break };
-                    hub.execute(item.action, item.span, item.started).await;
+                    tokio::select! {
+                        _ = cancel.cancelled() => break,
+                        _ = hub.execute(item.action, item.span, item.started) => {}
+                    }
                 }
             }
         }
@@ -481,7 +515,7 @@ fn spawn_heartbeat(hub: &Arc<Hub>) {
     let weak = Arc::downgrade(hub);
     let cancel = hub.cancel.clone();
     let interval = Duration::from_millis(hub.heartbeat_ms.max(1));
-    spawn_task(async move {
+    hub.spawn_background(async move {
         let mut ticker = tokio::time::interval(interval);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
@@ -494,12 +528,6 @@ fn spawn_heartbeat(hub: &Arc<Hub>) {
             }
         }
     });
-}
-
-fn spawn_task(future: impl std::future::Future<Output = ()> + Send + 'static) {
-    if let Ok(handle) = tokio::runtime::Handle::try_current() {
-        handle.spawn(future);
-    }
 }
 
 pub(crate) fn action_name(action: &Action) -> &str {
@@ -527,5 +555,70 @@ pub(crate) fn action_name(action: &Action) -> &str {
         Action::SetRestart(_) => "set_restart",
         Action::HandleQuickOperation(_) => ".handle_quick_operation",
         Action::Extension { name, .. } => name,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+    use tokio::sync::Notify;
+
+    struct BlockingHandler {
+        started: Arc<Notify>,
+        dropped: Arc<AtomicBool>,
+    }
+
+    struct DropFlag(Arc<AtomicBool>);
+
+    impl Drop for DropFlag {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
+    #[async_trait]
+    impl Handler for BlockingHandler {
+        fn self_id(&self) -> i64 {
+            10_000
+        }
+
+        async fn call(
+            &self,
+            _call: Call,
+            _context: CallContext,
+        ) -> Result<ActionOutcome, ActionError> {
+            let _flag = DropFlag(self.dropped.clone());
+            self.started.notify_one();
+            std::future::pending::<()>().await;
+            Ok(ActionOutcome::Ok(Value::Null))
+        }
+    }
+
+    #[tokio::test]
+    async fn wait_stopped_cancels_in_flight_async_actions() {
+        let started = Arc::new(Notify::new());
+        let dropped = Arc::new(AtomicBool::new(false));
+        let hub = Hub::new(
+            Arc::new(BlockingHandler {
+                started: started.clone(),
+                dropped: dropped.clone(),
+            }),
+            HubOptions {
+                heartbeat_ms: 0,
+                ..HubOptions::default()
+            },
+        );
+        let call = Call::parse("get_status_async", serde_json::Map::new()).unwrap();
+        let response = hub.dispatch(call).await;
+        assert_eq!(response.status, Status::Async);
+
+        tokio::time::timeout(Duration::from_secs(2), started.notified())
+            .await
+            .expect("async worker should start");
+        tokio::time::timeout(Duration::from_secs(2), hub.wait_stopped())
+            .await
+            .expect("hub shutdown should cancel in-flight async tasks");
+        assert!(dropped.load(Ordering::Acquire));
     }
 }

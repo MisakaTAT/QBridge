@@ -18,7 +18,17 @@ pub(super) fn prepare(connection: &mut Connection) -> Result<(), Error> {
     connection
         .execute_batch(
             "CREATE INDEX IF NOT EXISTS message_reference ON message(reference)
-             WHERE reference IS NOT NULL;",
+              WHERE reference IS NOT NULL;
+             CREATE INDEX IF NOT EXISTS image_url_dimensions_expiry
+              ON image_url_dimensions(expires_at);
+             CREATE INDEX IF NOT EXISTS image_url_md5_expiry
+              ON image_url_md5(expires_at);
+             CREATE INDEX IF NOT EXISTS media_image_url
+              ON media_image_cache(url);
+             CREATE INDEX IF NOT EXISTS private_image_file_info_expiry
+              ON private_image_file_info(expires_at);
+             CREATE INDEX IF NOT EXISTS group_image_file_info_expiry
+              ON group_image_file_info(expires_at);",
         )
         .map_err(database)
 }
@@ -251,6 +261,52 @@ mod tests {
             )
             .unwrap();
         assert!(!unique);
+    }
+
+    #[test]
+    fn adds_image_cache_indexes_and_uses_them_in_query_plans() {
+        let mut connection = Connection::open_in_memory().unwrap();
+        initialize(&mut connection).unwrap();
+        prepare(&mut connection).unwrap();
+        prepare(&mut connection).unwrap();
+
+        let queries = [
+            (
+                "DELETE FROM image_url_dimensions WHERE expires_at<=100",
+                "image_url_dimensions_expiry",
+            ),
+            (
+                "DELETE FROM image_url_md5 WHERE expires_at<=100",
+                "image_url_md5_expiry",
+            ),
+            (
+                "DELETE FROM private_image_file_info WHERE expires_at<=100",
+                "private_image_file_info_expiry",
+            ),
+            (
+                "DELETE FROM group_image_file_info WHERE expires_at<=100",
+                "group_image_file_info_expiry",
+            ),
+            (
+                "UPDATE media_image_cache SET expires_at=200 WHERE url='qqbot-media://x' AND expires_at<200",
+                "media_image_url",
+            ),
+        ];
+
+        for (sql, expected_index) in queries {
+            let mut statement = connection
+                .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+                .unwrap();
+            let details: Vec<String> = statement
+                .query_map([], |row| row.get(3))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            assert!(
+                details.iter().any(|detail| detail.contains(expected_index)),
+                "query `{sql}` did not use index `{expected_index}`: {details:?}"
+            );
+        }
     }
 
     #[test]

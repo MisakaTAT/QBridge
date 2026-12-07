@@ -25,55 +25,60 @@ pub fn spawn(
 ) {
     let weak = Arc::downgrade(hub);
     let cancel = hub.cancellation();
-    if let Ok(handle) = tokio::runtime::Handle::try_current() {
-        handle.spawn(async move {
-            loop {
-                let delivery = tokio::select! {
-                    _ = cancel.cancelled() => break,
-                    delivery = receiver.recv() => {
-                        let Some(delivery) = delivery else { break };
-                        delivery
-                    }
-                };
-                let Some(hub) = weak.upgrade() else { break };
+    hub.spawn_background(async move {
+        loop {
+            let delivery = tokio::select! {
+                _ = cancel.cancelled() => break,
+                delivery = receiver.recv() => {
+                    let Some(delivery) = delivery else { break };
+                    delivery
+                }
+            };
+            let Some(hub) = weak.upgrade() else { break };
 
-                for attempt in 0..MAX_ATTEMPTS {
-                    if attempt > 0 {
-                        let delay = Duration::from_secs(1 << (attempt - 1));
-                        tokio::select! {
-                            _ = cancel.cancelled() => return,
-                            _ = tokio::time::sleep(delay) => {}
-                        }
+            for attempt in 0..MAX_ATTEMPTS {
+                if attempt > 0 {
+                    let delay = Duration::from_secs(1 << (attempt - 1));
+                    tokio::select! {
+                        _ = cancel.cancelled() => return,
+                        _ = tokio::time::sleep(delay) => {}
                     }
-                    match deliver(&hub, &config, &delivery).await {
-                        Ok(value) => {
-                            if let Some(operation) = value {
-                                hub.quick_operation(&delivery.value, &operation).await;
+                }
+                let result = tokio::select! {
+                    _ = cancel.cancelled() => return,
+                    result = deliver(&hub, &config, &delivery) => result,
+                };
+                match result {
+                    Ok(value) => {
+                        if let Some(operation) = value {
+                            tokio::select! {
+                                _ = cancel.cancelled() => return,
+                                () = hub.quick_operation(&delivery.value, &operation) => {}
                             }
-                            break;
                         }
-                        Err(reason) if attempt + 1 == MAX_ATTEMPTS => {
-                            hub.post_retry_exhausted.fetch_add(1, Ordering::Relaxed);
-                            tracing::warn!(
-                                target = index,
-                                attempts = MAX_ATTEMPTS,
-                                reason,
-                                "HTTP POST delivery failed and was dropped"
-                            );
-                        }
-                        Err(reason) => {
-                            tracing::debug!(
-                                target = index,
-                                attempt = attempt + 1,
-                                reason,
-                                "HTTP POST delivery attempt failed"
-                            );
-                        }
+                        break;
+                    }
+                    Err(reason) if attempt + 1 == MAX_ATTEMPTS => {
+                        hub.post_retry_exhausted.fetch_add(1, Ordering::Relaxed);
+                        tracing::warn!(
+                            target = index,
+                            attempts = MAX_ATTEMPTS,
+                            reason,
+                            "HTTP POST delivery failed and was dropped"
+                        );
+                    }
+                    Err(reason) => {
+                        tracing::debug!(
+                            target = index,
+                            attempt = attempt + 1,
+                            reason,
+                            "HTTP POST delivery attempt failed"
+                        );
                     }
                 }
             }
-        });
-    }
+        }
+    });
 }
 
 async fn deliver(

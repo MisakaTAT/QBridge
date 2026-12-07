@@ -715,26 +715,26 @@ async fn run_once(
     tokio::time::sleep(Duration::from_millis(100)).await;
     cancel.cancel();
     hub.shutdown();
+    let mut managed_tasks = Vec::with_capacity(http_tasks.len() + reverse_tasks.len() + 3);
+    managed_tasks.extend(http_tasks);
+    managed_tasks.extend(reverse_tasks);
+    managed_tasks.push(source_task);
+    managed_tasks.push(cleanup_task);
+    managed_tasks.push(material_task);
     let shutdown = async {
         bridge.stop_image_tasks().await;
-        let _ = material_task.await;
-        for task in http_tasks {
-            let _ = task.await;
-        }
-        for task in reverse_tasks {
-            task.abort();
-            let _ = task.await;
-        }
-        source_task.abort();
-        let _ = source_task.await;
-        cleanup_task.abort();
-        let _ = cleanup_task.await;
+        hub.wait_stopped().await;
+        drain_tasks(&mut managed_tasks).await;
     };
     if tokio::time::timeout(Duration::from_secs(10), shutdown)
         .await
         .is_err()
     {
-        tracing::warn!("timed out waiting for tasks to stop");
+        tracing::warn!("timed out waiting for tasks to stop; aborting remaining tasks");
+        for task in &managed_tasks {
+            task.abort();
+        }
+        let _ = tokio::time::timeout(Duration::from_secs(1), drain_tasks(&mut managed_tasks)).await;
     }
     drop(hub);
     drop(bridge);
@@ -782,6 +782,13 @@ async fn create_source(
                 .await?;
             Ok(Source::Webhook(stream))
         }
+    }
+}
+
+async fn drain_tasks(tasks: &mut Vec<tokio::task::JoinHandle<()>>) {
+    while let Some(task) = tasks.last_mut() {
+        let _ = task.await;
+        tasks.pop();
     }
 }
 
