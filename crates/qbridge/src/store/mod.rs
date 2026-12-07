@@ -97,6 +97,23 @@ fn reply_limits(peer: &Peer) -> (i64, i64) {
     }
 }
 
+fn reply_fifo_sql(peer: &Peer) -> &'static str {
+    match peer {
+        Peer::User(_) => {
+            "SELECT id, official_id, next_seq FROM message \
+             WHERE type='private' AND user_openid=?1 AND source_type=0 \
+             AND expires>?2 AND created>?3 AND created<=?2+30 AND next_seq<=?4 \
+             ORDER BY created ASC, id ASC LIMIT 1"
+        }
+        Peer::Group(_) => {
+            "SELECT id, official_id, next_seq FROM message \
+             WHERE type='group' AND group_openid=?1 AND source_type=0 \
+             AND expires>?2 AND created>?3 AND created<=?2+30 AND next_seq<=?4 \
+             ORDER BY created ASC, id ASC LIMIT 1"
+        }
+    }
+}
+
 fn message_scope(peer: &Peer) -> (&'static str, &'static str) {
     match peer {
         Peer::User(_) => ("private", "user_openid"),
@@ -691,6 +708,7 @@ impl Store {
         now: i64,
     ) -> Result<ReplyContext, Error> {
         let (kind, column) = message_scope(peer);
+        let fifo_sql = reply_fifo_sql(peer);
         let openid = peer.openid().to_owned();
         let passive_cutoff = now.saturating_sub(passive_window(peer));
         let (limit, preferred_limit) = reply_limits(peer);
@@ -702,15 +720,12 @@ impl Store {
                 Some(id) => {
                     let selected: Option<(i32, String, i64)> = transaction
                         .query_row(
-                            &format!("SELECT id, official_id, next_seq FROM message \
+                            &format!(
+                                "SELECT id, official_id, next_seq FROM message \
                              WHERE id=?1 AND type='{kind}' AND {column}=?2 AND source_type=0 \
-                             AND expires>?3 AND created>?4 AND created<=?3+30"),
-                            params![
-                                id,
-                                openid,
-                                now,
-                                passive_cutoff
-                            ],
+                             AND expires>?3 AND created>?4 AND created<=?3+30"
+                            ),
+                            params![id, openid, now, passive_cutoff],
                             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
                         )
                         .optional()
@@ -723,39 +738,30 @@ impl Store {
                     (id, official_id, sequence)
                 }
                 None => {
-                    let selected: Option<(i32, String, i64)> = transaction
-                        .query_row(
-                            &format!("SELECT id, official_id, next_seq FROM message \
-                             WHERE type='{kind}' AND {column}=?1 AND source_type=0 \
-                             AND expires>?2 AND created>?3 AND created<=?2+30 \
-                             AND next_seq<=?4 \
-                             ORDER BY CASE WHEN next_seq<=?5 THEN 0 ELSE 1 END, created ASC, id ASC \
-                             LIMIT 1"),
-                            params![
-                                openid,
-                                now,
-                                passive_cutoff,
-                                limit,
-                                preferred_limit
-                            ],
-                            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-                        )
+                    let mut fifo = transaction.prepare_cached(fifo_sql).map_err(database)?;
+                    let mut select = |max_sequence| {
+                        fifo.query_row(params![openid, now, passive_cutoff, max_sequence], |row| {
+                            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                        })
                         .optional()
-                        .map_err(database)?;
+                        .map_err(database)
+                    };
+                    let mut selected = select(preferred_limit)?;
+                    if selected.is_none() && preferred_limit < limit {
+                        selected = select(limit)?;
+                    }
                     if let Some(row) = selected {
                         row
                     } else {
                         let has_any_in_window: Option<i64> = transaction
                             .query_row(
-                                &format!("SELECT 1 FROM message \
+                                &format!(
+                                    "SELECT 1 FROM message \
                                  WHERE type='{kind}' AND {column}=?1 AND source_type=0 \
                                  AND expires>?2 AND created>?3 AND created<=?2+30 \
-                                 LIMIT 1"),
-                                params![
-                                    openid,
-                                    now,
-                                    passive_cutoff
-                                ],
+                                 LIMIT 1"
+                                ),
+                                params![openid, now, passive_cutoff],
                                 |row| row.get(0),
                             )
                             .optional()
@@ -922,6 +928,34 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reply_fifo_uses_index_order_without_a_temporary_sort() {
+        let store = Store::open(Path::new(":memory:"), "app").unwrap();
+        let connection = store.connection.lock().unwrap();
+        for (kind, peer) in [
+            ("private", Peer::User(UserOpenId::new("peer").unwrap())),
+            ("group", Peer::Group(GroupOpenId::new("peer").unwrap())),
+        ] {
+            let mut query = connection
+                .prepare(&format!("EXPLAIN QUERY PLAN {}", reply_fifo_sql(&peer)))
+                .unwrap();
+            let plan: Vec<String> = query
+                .query_map(params!["peer", 100, 0, 50], |row| row.get(3))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            assert!(
+                plan.iter()
+                    .any(|step| step.contains(&format!("message_{kind}_reply"))),
+                "{plan:?}"
+            );
+            assert!(
+                plan.iter().all(|step| !step.contains("TEMP B-TREE")),
+                "{plan:?}"
+            );
+        }
+    }
 
     #[test]
     fn configures_wal_with_normal_synchronous_and_shared_read_access() {
