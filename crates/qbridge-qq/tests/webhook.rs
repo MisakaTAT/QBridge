@@ -6,7 +6,7 @@ use reqwest::{
     header::{HeaderMap, HeaderValue},
 };
 use serde_json::{Value, json};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const SECRET: &str = "DG5g3B4j9X2KOErG";
 
@@ -53,6 +53,15 @@ fn headers(secret: &str, timestamp: &str, body: &[u8]) -> HeaderMap {
         HeaderValue::from_str(timestamp).unwrap(),
     );
     headers
+}
+
+fn signed_headers(body: &Value) -> HeaderMap {
+    let timestamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        .to_string();
+    headers(SECRET, &timestamp, body.to_string().as_bytes())
 }
 
 async fn send(client: &Client, url: &str, body: &Value, headers: HeaderMap) -> reqwest::Response {
@@ -115,7 +124,7 @@ async fn rejects_events_without_a_valid_signature() {
     let rejected = send(&client, &url, &body, wrong).await;
     assert_eq!(rejected.status(), 401);
 
-    let mut tampered = headers(SECRET, "1725442341", body.to_string().as_bytes());
+    let mut tampered = signed_headers(&body);
     tampered.insert(
         "X-Signature-Ed25519",
         HeaderValue::from_static(
@@ -126,38 +135,57 @@ async fn rejects_events_without_a_valid_signature() {
 }
 
 #[tokio::test]
+async fn rejects_stale_signed_events_and_verifies_before_parsing() {
+    let (_stream, url) = start(4).await;
+    let client = Client::new();
+    let body = friend_add("stale");
+    assert_eq!(
+        send(
+            &client,
+            &url,
+            &body,
+            headers(SECRET, "1", body.to_string().as_bytes())
+        )
+        .await
+        .status(),
+        401
+    );
+    let response = client
+        .post(&url)
+        .header("X-Signature-Ed25519", "invalid")
+        .body("{")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 401);
+}
+
+#[tokio::test]
 async fn streams_signed_events() {
     let (mut stream, url) = start(4).await;
     let client = Client::new();
     let body = friend_add("E1");
-    let response = send(
-        &client,
-        &url,
-        &body,
-        headers(SECRET, "1725442341", body.to_string().as_bytes()),
-    )
-    .await;
+    let response = send(&client, &url, &body, signed_headers(&body)).await;
     assert_eq!(response.status(), 200);
     let event = next(&mut stream).await.unwrap();
     assert_eq!(event.id.as_deref(), Some("E1"));
     assert!(matches!(event.dispatch, Dispatch::FriendAdd(_)));
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn acknowledges_duplicate_event_ids_only_once() {
     let (mut stream, url) = start(4).await;
     let client = Client::new();
     let body = friend_add("E1");
-    let request_headers = headers(SECRET, "1725442341", body.to_string().as_bytes());
-    assert_eq!(
-        send(&client, &url, &body, request_headers.clone())
-            .await
-            .status(),
-        200
-    );
-    assert_eq!(
-        send(&client, &url, &body, request_headers).await.status(),
-        200
+    let request_headers = signed_headers(&body);
+    let responses = futures_util::future::join_all(
+        (0..8).map(|_| send(&client, &url, &body, request_headers.clone())),
+    )
+    .await;
+    assert!(
+        responses
+            .into_iter()
+            .all(|response| response.status() == 200)
     );
     assert!(next(&mut stream).await.is_some());
     assert!(
@@ -173,17 +201,19 @@ async fn asks_the_platform_to_retry_when_the_queue_is_full() {
     let client = Client::new();
     for (id, expected) in [("E1", 200), ("E2", 503)] {
         let body = friend_add(id);
-        let response = send(
-            &client,
-            &url,
-            &body,
-            headers(SECRET, "1725442341", body.to_string().as_bytes()),
-        )
-        .await;
+        let response = send(&client, &url, &body, signed_headers(&body)).await;
         assert_eq!(response.status(), expected);
     }
     let event = next(&mut stream).await.unwrap();
     assert_eq!(event.id.as_deref(), Some("E1"));
+    let body = friend_add("E2");
+    assert_eq!(
+        send(&client, &url, &body, signed_headers(&body))
+            .await
+            .status(),
+        200
+    );
+    assert_eq!(next(&mut stream).await.unwrap().id.as_deref(), Some("E2"));
 }
 
 #[tokio::test]
@@ -191,13 +221,7 @@ async fn acknowledges_unknown_event_types_without_dispatch() {
     let (mut stream, url) = start(4).await;
     let client = Client::new();
     let body = json!({"id": "E9", "op": 0, "t": "SOMETHING_NEW", "d": {}});
-    let response = send(
-        &client,
-        &url,
-        &body,
-        headers(SECRET, "1725442341", body.to_string().as_bytes()),
-    )
-    .await;
+    let response = send(&client, &url, &body, signed_headers(&body)).await;
     assert_eq!(response.status(), 200);
     let event = next(&mut stream).await.unwrap();
     assert!(matches!(event.dispatch, Dispatch::Unknown { ref t, .. } if t == "SOMETHING_NEW"));

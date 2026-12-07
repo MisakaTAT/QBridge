@@ -44,7 +44,8 @@ async fn free_address() -> SocketAddr {
     listener.local_addr().unwrap()
 }
 
-fn signature(secret: &str, timestamp: &str, body: &[u8]) -> HeaderMap {
+fn signature(secret: &str, body: &[u8]) -> HeaderMap {
+    let timestamp = now().to_string();
     let mut seed = secret.as_bytes().to_vec();
     while seed.len() < 32 {
         seed.extend_from_slice(secret.as_bytes());
@@ -63,7 +64,7 @@ fn signature(secret: &str, timestamp: &str, body: &[u8]) -> HeaderMap {
     headers.insert("X-Signature-Ed25519", HeaderValue::from_str(&hex).unwrap());
     headers.insert(
         "X-Signature-Timestamp",
-        HeaderValue::from_static("1725442341"),
+        HeaderValue::from_str(&timestamp).unwrap(),
     );
     headers
 }
@@ -296,7 +297,7 @@ rate_limit_ms = 10
     let body = payload.to_string();
     let response = http
         .post(format!("http://{webhook_address}/qq/webhook"))
-        .headers(signature(SECRET, "1725442341", body.as_bytes()))
+        .headers(signature(SECRET, body.as_bytes()))
         .body(body)
         .send()
         .await
@@ -369,7 +370,7 @@ rate_limit_ms = 10
     .to_string();
     let response = http
         .post(format!("http://{webhook_address}/qq/webhook"))
-        .headers(signature(SECRET, "1725442341", add.as_bytes()))
+        .headers(signature(SECRET, add.as_bytes()))
         .body(add)
         .send()
         .await
@@ -427,7 +428,7 @@ rate_limit_ms = 10
     .to_string();
     let response = http
         .post(format!("http://{webhook_address}/qq/webhook"))
-        .headers(signature(SECRET, "1725442341", remove.as_bytes()))
+        .headers(signature(SECRET, remove.as_bytes()))
         .body(remove)
         .send()
         .await
@@ -452,7 +453,7 @@ rate_limit_ms = 10
     let body = group_at.to_string();
     let response = http
         .post(format!("http://{webhook_address}/qq/webhook"))
-        .headers(signature(SECRET, "1725442341", body.as_bytes()))
+        .headers(signature(SECRET, body.as_bytes()))
         .body(body)
         .send()
         .await
@@ -530,7 +531,7 @@ rate_limit_ms = 10
     loop {
         let response = http
             .post(format!("http://{webhook_address}/qq/webhook"))
-            .headers(signature(SECRET, "1725442341", second.as_bytes()))
+            .headers(signature(SECRET, second.as_bytes()))
             .body(second.clone())
             .send()
             .await;
@@ -724,7 +725,7 @@ rate_limit_ms = 10
         .to_string();
         let response = http
             .post(format!("http://{webhook_address}/qq/webhook"))
-            .headers(signature(SECRET, "1725442341", payload.as_bytes()))
+            .headers(signature(SECRET, payload.as_bytes()))
             .body(payload)
             .send()
             .await
@@ -795,7 +796,7 @@ rate_limit_ms = 10
     .to_string();
     let response = http
         .post(format!("http://{webhook_address}/qq/webhook"))
-        .headers(signature(SECRET, "1725442341", normal.as_bytes()))
+        .headers(signature(SECRET, normal.as_bytes()))
         .body(normal)
         .send()
         .await

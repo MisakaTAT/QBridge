@@ -14,9 +14,10 @@ use axum::{
 };
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use futures_util::Stream;
+use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
-    collections::HashMap,
+    collections::{HashSet, VecDeque},
     net::SocketAddr,
     pin::Pin,
     sync::{
@@ -24,13 +25,17 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
     task::{Context, Poll},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::{sync::mpsc, task::JoinHandle};
 use tokio_util::sync::CancellationToken;
 
 const BODY_LIMIT: usize = 1024 * 1024;
-const DEDUP_TTL: Duration = Duration::from_secs(60);
+const VALIDATION_BODY_LIMIT: usize = 4 * 1024;
+const SIGNATURE_MAX_AGE: u64 = 5 * 60;
+const SIGNATURE_MAX_FUTURE: u64 = 30;
+const DEDUP_TTL: Duration = Duration::from_secs(SIGNATURE_MAX_AGE + SIGNATURE_MAX_FUTURE);
+const DEDUP_CAPACITY: usize = 65_536;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WebhookConfig {
@@ -79,7 +84,7 @@ impl Webhook {
             signing: self.signing.clone(),
             verifying: self.verifying,
             events,
-            seen: Arc::new(Mutex::new(HashMap::new())),
+            seen: Default::default(),
         };
         let app = Router::new()
             .route(&config.path, post(handle))
@@ -164,10 +169,72 @@ struct WebhookState {
     signing: Arc<SigningKey>,
     verifying: VerifyingKey,
     events: mpsc::Sender<Envelope>,
-    seen: Arc<Mutex<HashMap<String, Instant>>>,
+    seen: Arc<Mutex<RecentEvents>>,
+}
+
+#[derive(Default)]
+struct RecentEvents {
+    ids: HashSet<Arc<str>>,
+    order: VecDeque<(Instant, Arc<str>)>,
+}
+
+impl RecentEvents {
+    fn expire(&mut self, now: Instant) {
+        while self
+            .order
+            .front()
+            .is_some_and(|(time, _)| now.duration_since(*time) >= DEDUP_TTL)
+        {
+            self.remove_oldest();
+        }
+    }
+
+    fn record(&mut self, id: String, now: Instant) {
+        if self.order.len() >= DEDUP_CAPACITY {
+            self.remove_oldest();
+        }
+        let id: Arc<str> = id.into();
+        self.ids.insert(id.clone());
+        self.order.push_back((now, id));
+    }
+
+    fn remove_oldest(&mut self) {
+        if let Some((_, id)) = self.order.pop_front() {
+            self.ids.remove(&id);
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct CallbackValidation {
+    op: u64,
+    d: Option<ValidationFields>,
+}
+
+#[derive(Deserialize)]
+struct ValidationFields {
+    plain_token: Option<String>,
+    event_ts: Option<String>,
 }
 
 async fn handle(State(state): State<WebhookState>, headers: HeaderMap, body: Bytes) -> Response {
+    if !headers.contains_key("X-Signature-Ed25519") {
+        if body.len() <= VALIDATION_BODY_LIMIT
+            && let Ok(validation) = serde_json::from_slice::<CallbackValidation>(&body)
+            && validation.op == 13
+        {
+            let data = validation.d.as_ref();
+            return validation_response(
+                &state.signing,
+                data.and_then(|data| data.plain_token.as_deref()),
+                data.and_then(|data| data.event_ts.as_deref()),
+            );
+        }
+        return invalid_signature("missing signature");
+    }
+    if let Err(reason) = verify_signature(&state.verifying, &headers, &body) {
+        return invalid_signature(&reason);
+    }
     let payload: Value = match serde_json::from_slice(&body) {
         Ok(payload) => payload,
         Err(error) => {
@@ -179,16 +246,13 @@ async fn handle(State(state): State<WebhookState>, headers: HeaderMap, body: Byt
                 .into_response();
         }
     };
-    if payload.get("op").and_then(Value::as_u64) == Some(13) {
-        return validation_response(&state.signing, &payload);
-    }
-    if let Err(reason) = verify_signature(&state.verifying, &headers, &body) {
-        tracing::warn!(reason, "QQ webhook signature verification failed");
-        return (
-            StatusCode::UNAUTHORIZED,
-            Json(json!({"error": "invalid signature"})),
-        )
-            .into_response();
+    if payload.get("op").and_then(Value::as_u64) == Some(13) && body.len() <= VALIDATION_BODY_LIMIT
+    {
+        return validation_response(
+            &state.signing,
+            payload["d"]["plain_token"].as_str(),
+            payload["d"]["event_ts"].as_str(),
+        );
     }
     if payload.get("op").and_then(Value::as_u64) == Some(0) {
         let event_id = payload
@@ -196,15 +260,6 @@ async fn handle(State(state): State<WebhookState>, headers: HeaderMap, body: Byt
             .and_then(Value::as_str)
             .filter(|id| !id.is_empty())
             .map(str::to_owned);
-        if let Some(event_id) = &event_id {
-            let mut seen = lock(&state.seen);
-            let now = Instant::now();
-            seen.retain(|_, at| now.duration_since(*at) < DEDUP_TTL);
-            if seen.contains_key(event_id) {
-                tracing::debug!("QQ webhook duplicate event acknowledged");
-                return Json(json!({"op": 12})).into_response();
-            }
-        }
         let event_type = payload.get("t").and_then(Value::as_str);
         tracing::debug!(
             source = "webhook",
@@ -217,27 +272,37 @@ async fn handle(State(state): State<WebhookState>, headers: HeaderMap, body: Byt
             tracing::warn!("QQ webhook event omitted its type; acknowledging without dispatch");
             return Json(json!({"op": 12})).into_response();
         };
-        match state.events.try_send(envelope) {
-            Ok(()) => {
-                if let Some(event_id) = event_id {
-                    lock(&state.seen).insert(event_id, Instant::now());
-                }
+        let sent = if let Some(event_id) = event_id {
+            let mut seen = lock(&state.seen);
+            let now = Instant::now();
+            seen.expire(now);
+            if seen.ids.contains(event_id.as_str()) {
+                drop(seen);
+                tracing::debug!("QQ webhook duplicate event acknowledged");
+                return Json(json!({"op": 12})).into_response();
             }
-            Err(error) => {
-                let reason = match error {
-                    mpsc::error::TrySendError::Full(_) => "event queue full",
-                    mpsc::error::TrySendError::Closed(_) => "event queue closed",
-                };
-                tracing::warn!(
-                    reason,
-                    "QQ webhook event delivery failed; asking the platform to retry"
-                );
-                return (
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    Json(json!({"error": reason})),
-                )
-                    .into_response();
+            let sent = state.events.try_send(envelope);
+            if sent.is_ok() {
+                seen.record(event_id, now);
             }
+            sent
+        } else {
+            state.events.try_send(envelope)
+        };
+        if let Err(error) = sent {
+            let reason = match error {
+                mpsc::error::TrySendError::Full(_) => "event queue full",
+                mpsc::error::TrySendError::Closed(_) => "event queue closed",
+            };
+            tracing::warn!(
+                reason,
+                "QQ webhook event delivery failed; asking the platform to retry"
+            );
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({"error": reason})),
+            )
+                .into_response();
         }
     }
     Json(json!({"op": 12})).into_response()
@@ -249,15 +314,28 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-fn validation_response(signing: &SigningKey, payload: &Value) -> Response {
-    let Some(plain_token) = payload["d"]["plain_token"].as_str() else {
+fn invalid_signature(reason: &str) -> Response {
+    tracing::warn!(reason, "QQ webhook signature verification failed");
+    (
+        StatusCode::UNAUTHORIZED,
+        Json(json!({"error": "invalid signature"})),
+    )
+        .into_response()
+}
+
+fn validation_response(
+    signing: &SigningKey,
+    plain_token: Option<&str>,
+    event_ts: Option<&str>,
+) -> Response {
+    let Some(plain_token) = plain_token else {
         return (
             StatusCode::BAD_REQUEST,
             Json(json!({"error": "missing plain_token"})),
         )
             .into_response();
     };
-    let Some(event_ts) = payload["d"]["event_ts"].as_str() else {
+    let Some(event_ts) = event_ts else {
         return (
             StatusCode::BAD_REQUEST,
             Json(json!({"error": "missing event_ts"})),
@@ -288,6 +366,18 @@ fn verify_signature(
         .ok_or("missing timestamp")?
         .to_str()
         .map_err(|error| format!("invalid timestamp header: {error}"))?;
+    let seconds: u64 = timestamp
+        .parse()
+        .map_err(|_| "invalid signature timestamp")?;
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| "system clock is before the Unix epoch")?
+        .as_secs();
+    if seconds < now.saturating_sub(SIGNATURE_MAX_AGE)
+        || seconds > now.saturating_add(SIGNATURE_MAX_FUTURE)
+    {
+        return Err("signature timestamp is outside the allowed window".into());
+    }
     let signature = hex_decode(signature).ok_or("invalid signature encoding")?;
     let signature: [u8; 64] = signature.try_into().map_err(|bytes: Vec<u8>| {
         format!(
