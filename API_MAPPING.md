@@ -110,7 +110,7 @@ OneBot v11 的 38 个标准动作名中，QBridge 没有实现的会返回 `UNSU
 | `avatar` | 内容展开 | 按 `user_id` 展开为 QQ 头像直链 |
 | `group_info` | 内容展开 | `field=group_name/group_brief/member_count/json`，群聊可用 |
 | `member` | 动作标记 | 群成员事件回复标记；发送前移除，不进入正文 |
-| `set_group` | 动作码 | `action=ban/kick/add_request/blacklist_add/blacklist_del/strategy_execute/strategy_delete`，执行后从正文移除 |
+| `set_group` | 动作码 | `action=ban/kick/add_request/blacklist_add/blacklist_del/strategy_execute/strategy_delete`。先完成动作校验和消息准备，再按顺序执行动作并从正文移除这些段。后续 QQ 调用失败时，已生效的动作会保留 |
 | `reply` | 支持 | 入站消息用 `msg_idx`，机器人消息用发送响应的 `ext_info.ref_idx` |
 | `markdown` | 支持 | 正文或 `custom_template_id` + `params` |
 | `keyboard` | 支持 | 模板 `id` 或自定义 `content`；必须有 Markdown；最多 5 行、每行 5 键；自定义按钮 `permission.specify_user_ids` 中的本地数字 ID 自动转换为 OpenID |

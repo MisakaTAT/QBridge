@@ -1,6 +1,6 @@
 //! C2C 流式消息状态机与缓存更新。
 
-use super::{record, update_record};
+use super::{GroupAction, Resolved, ResolvedBody, record, update_record};
 use crate::{
     bridge::{Bridge, StreamProgress, plan::StreamState},
     error::{ActionError, UnsupportedKind},
@@ -10,13 +10,14 @@ use serde_json::{Value, json};
 
 pub(super) async fn deliver(
     bridge: &Bridge,
-    peer: &Peer,
-    state: StreamState,
-    text: String,
-    active: bool,
-    reply_inbound: Option<i32>,
+    resolved: Resolved,
+    group_actions: Vec<GroupAction>,
     now: i64,
 ) -> Result<i32, ActionError> {
+    let ResolvedBody::Stream { state, text } = resolved.body else {
+        unreachable!("stream delivery requires a stream body");
+    };
+    let peer = &resolved.peer;
     let Peer::User(user) = peer else {
         return Err(ActionError::Unsupported(
             UnsupportedKind::MessageCombination,
@@ -26,12 +27,15 @@ pub(super) async fn deliver(
     let _stream_guard = user_lock.lock().await;
     let (stream_msg_id, index, msg_id, msg_seq, content_raw, local_id) = match state {
         StreamState::Start => {
-            if active {
+            if resolved.active {
                 return Err(ActionError::BadParam(
                     "stream start requires a passive msg_id".into(),
                 ));
             }
-            let context = bridge.store.reserve_reply(peer, reply_inbound, now).await?;
+            let context = bridge
+                .store
+                .reserve_reply(peer, resolved.reply_inbound, now)
+                .await?;
             (
                 None,
                 0,
@@ -71,6 +75,9 @@ pub(super) async fn deliver(
         msg_id,
         msg_seq,
     };
+    for action in group_actions {
+        action.execute(bridge).await?;
+    }
     let sent = bridge.qq.send_stream(user, &request).await?;
     let resolved_stream_id = if !sent.id.is_empty() {
         sent.id.clone()

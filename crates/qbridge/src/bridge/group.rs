@@ -200,10 +200,20 @@ fn parse_join_flag(flag: &str) -> Option<(i64, i64, String)> {
 pub async fn ban(bridge: &Bridge, request: SetGroupBan, now: i64) -> Result<Value, ActionError> {
     let group = group_openid(bridge, request.group_id).await?;
     let member = member_openid(bridge, request.user_id).await?;
-    let operation = if request.duration == 0 {
-        MuteOp::delete(member)
+    let operation = mute_operation(member, request.duration, now)?;
+    bridge.qq.set_member_mute(&group, &[operation]).await?;
+    Ok(Value::Null)
+}
+
+pub(super) fn mute_operation(
+    member: MemberOpenId,
+    duration: u64,
+    now: i64,
+) -> Result<MuteOp, ActionError> {
+    if duration == 0 {
+        Ok(MuteOp::delete(member))
     } else {
-        let duration = i64::try_from(request.duration)
+        let duration = i64::try_from(duration)
             .map_err(|error| ActionError::BadParam(format!("invalid ban duration: {error}")))?;
         let expires_at = now
             .checked_add(duration)
@@ -211,10 +221,8 @@ pub async fn ban(bridge: &Bridge, request: SetGroupBan, now: i64) -> Result<Valu
         let expires = DateTime::from_timestamp(expires_at, 0)
             .ok_or_else(|| ActionError::BadParam("invalid ban duration".into()))?
             .to_rfc3339_opts(SecondsFormat::Secs, true);
-        MuteOp::add(member, expires)
-    };
-    bridge.qq.set_member_mute(&group, &[operation]).await?;
-    Ok(Value::Null)
+        Ok(MuteOp::add(member, expires))
+    }
 }
 
 pub(super) async fn group_openid(

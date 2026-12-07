@@ -18,6 +18,7 @@ use crate::{
     error::{ActionError, NotFoundKind, UnsupportedKind},
     store::IdentityKind,
 };
+use group_code::GroupAction;
 use qbridge_ob11::{AtTarget, Message, Segment, Target, action::SendMsg};
 use qbridge_qq::{Keyboard, Markdown, Peer, UserOpenId};
 use serde_json::{Value, json};
@@ -46,22 +47,27 @@ pub async fn send(bridge: &Bridge, request: SendMsg, now: i64) -> Result<Value, 
         ));
     }
     let peer = resolve_peer(bridge, request.target).await?;
-    let (group_actions, message) = extract_actions(request.message);
-    if message.0.is_empty() {
-        for data in &group_actions {
-            group_code::run(bridge, request.target, data, now).await?;
+    let (action_data, message) = extract_actions(request.message);
+    let mut group_actions = Vec::with_capacity(action_data.len());
+    for data in &action_data {
+        group_actions.push(group_code::prepare(bridge, request.target, data, now).await?);
+    }
+    let outgoing = if message.0.is_empty() {
+        None
+    } else {
+        let plan = plan::plan(request.target, &message, &request.extra)?;
+        let (segments, openids) =
+            message_cache::prepare_outbound(bridge, request.target, &peer, &message).await?;
+        let resolved = resolve(bridge, peer, plan, &openids, now).await?;
+        Some((resolved, segments))
+    };
+    let Some((resolved, segments)) = outgoing else {
+        for action in group_actions {
+            action.execute(bridge).await?;
         }
         return Ok(json!({"message_id": 0}));
-    }
-    // 先校验剩余消息体再执行 set_group 副作用，避免后续消息段非法时已触发踢人/禁言。
-    let plan = plan::plan(request.target, &message, &request.extra)?;
-    let (segments, openids) =
-        message_cache::prepare_outbound(bridge, request.target, &peer, &message).await?;
-    for data in &group_actions {
-        group_code::run(bridge, request.target, data, now).await?;
-    }
-    let resolved = resolve(bridge, peer, plan, &openids, now).await?;
-    let message_id = deliver(bridge, resolved, segments, now, started).await?;
+    };
+    let message_id = deliver(bridge, resolved, segments, group_actions, now, started).await?;
     Ok(json!({ "message_id": message_id }))
 }
 
@@ -335,21 +341,13 @@ async fn deliver(
     bridge: &Bridge,
     resolved: Resolved,
     mut cached_segments: Value,
+    group_actions: Vec<GroupAction>,
     now: i64,
     started: std::time::Instant,
 ) -> Result<i32, ActionError> {
     let current_now = || now.saturating_add(started.elapsed().as_secs() as i64);
-    if let ResolvedBody::Stream { state, text } = resolved.body {
-        return stream::deliver(
-            bridge,
-            &resolved.peer,
-            state,
-            text,
-            resolved.active,
-            resolved.reply_inbound,
-            current_now(),
-        )
-        .await;
+    if matches!(resolved.body, ResolvedBody::Stream { .. }) {
+        return stream::deliver(bridge, resolved, group_actions, current_now()).await;
     }
     let cache_message = !matches!(&resolved.body, ResolvedBody::InputNotify { .. });
     let mut used_materials = Vec::new();
@@ -429,20 +427,27 @@ async fn deliver(
     if resolved.wakeup {
         base_outgoing = base_outgoing.wakeup();
     }
+    let passive = if resolved.active {
+        None
+    } else {
+        reserve_passive_context(
+            bridge,
+            &resolved.peer,
+            resolved.reply_inbound,
+            current_now(),
+        )
+        .await?
+    };
+    for action in group_actions {
+        action.execute(bridge).await?;
+    }
     let sent = if resolved.active {
         let mut outgoing = base_outgoing;
         if let Some(reference) = &resolved.reference {
             outgoing = outgoing.referencing(reference.clone());
         }
         bridge.qq.send_message(&resolved.peer, &outgoing).await?
-    } else if let Some(mut context) = reserve_passive_context(
-        bridge,
-        &resolved.peer,
-        resolved.reply_inbound,
-        current_now(),
-    )
-    .await?
-    {
+    } else if let Some(mut context) = passive {
         let mut attempts = 0usize;
         loop {
             attempts += 1;

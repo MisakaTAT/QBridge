@@ -5,14 +5,59 @@ use crate::{
     error::ActionError,
 };
 use qbridge_ob11::Target;
+use qbridge_qq::{GroupOpenId, MemberOpenId, MuteOp};
 use serde_json::{Map, Value};
 
-pub(super) async fn run(
+pub(super) enum GroupAction {
+    Ban(GroupOpenId, MuteOp),
+    Kick(GroupOpenId, Vec<MemberOpenId>, bool),
+    Blacklist(GroupOpenId, &'static str, Vec<MemberOpenId>),
+    AddRequest(GroupOpenId, MemberOpenId, String, bool, String),
+    ExecuteStrategy(String),
+    DeleteStrategy(String),
+}
+
+impl GroupAction {
+    pub(super) async fn execute(self, bridge: &Bridge) -> Result<(), ActionError> {
+        match self {
+            Self::Ban(group, operation) => bridge.qq.set_member_mute(&group, &[operation]).await?,
+            Self::Kick(group, members, add_blacklist) => {
+                bridge
+                    .qq
+                    .remove_group_members(&group, &members, add_blacklist)
+                    .await?;
+            }
+            Self::Blacklist(group, operation, members) => {
+                bridge
+                    .qq
+                    .update_group_blacklist(&group, operation, &members)
+                    .await?;
+            }
+            Self::AddRequest(group, member, id, approve, reason) => {
+                bridge
+                    .qq
+                    .approve_join_request(
+                        &group,
+                        &member,
+                        &id,
+                        approve,
+                        (!approve).then_some(reason.as_str()),
+                    )
+                    .await?;
+            }
+            Self::ExecuteStrategy(id) => bridge.qq.join_strategy_execute(&id).await?,
+            Self::DeleteStrategy(id) => bridge.qq.join_strategy_delete(&id).await?,
+        }
+        Ok(())
+    }
+}
+
+pub(super) async fn prepare(
     bridge: &Bridge,
     target: Target,
     data: &Map<String, Value>,
     now: i64,
-) -> Result<(), ActionError> {
+) -> Result<GroupAction, ActionError> {
     let action = data
         .get("action")
         .and_then(Value::as_str)
@@ -29,49 +74,34 @@ pub(super) async fn run(
                     ActionError::BadParam(format!("set_group duration: {error}"))
                 })?,
             };
-            group::ban(
-                bridge,
-                qbridge_ob11::action::SetGroupBan {
-                    group_id,
-                    user_id: integer_param(data, "user_id")?,
-                    duration,
-                },
-                now,
-            )
-            .await
-            .map(|_| ())
+            let group = group::group_openid(bridge, group_id).await?;
+            let member = group::member_openid(bridge, integer_param(data, "user_id")?).await?;
+            Ok(GroupAction::Ban(
+                group,
+                group::mute_operation(member, duration, now)?,
+            ))
         }
-        "kick" => {
-            let ids = parse_user_ids(data)?;
-            let add_blacklist = bool_param(data, "add_blacklist")?;
-            let group_openid = group::group_openid(bridge, group_id).await?;
-            let mut members = Vec::with_capacity(ids.len());
-            for id in ids {
-                members.push(group::member_openid(bridge, id).await?);
-            }
-            bridge
-                .qq
-                .remove_group_members(&group_openid, &members, add_blacklist)
-                .await?;
-            Ok(())
-        }
-        "blacklist_add" | "blacklist_del" => {
+        "kick" | "blacklist_add" | "blacklist_del" => {
             let ids = parse_user_ids(data)?;
             let group_openid = group::group_openid(bridge, group_id).await?;
             let mut members = Vec::with_capacity(ids.len());
             for id in ids {
                 members.push(group::member_openid(bridge, id).await?);
             }
-            let op = if action == "blacklist_add" {
-                "add"
+            if action == "kick" {
+                Ok(GroupAction::Kick(
+                    group_openid,
+                    members,
+                    bool_param(data, "add_blacklist")?,
+                ))
             } else {
-                "del"
-            };
-            Ok(bridge
-                .qq
-                .update_group_blacklist(&group_openid, op, &members)
-                .await
-                .map(|_| ())?)
+                let operation = if action == "blacklist_add" {
+                    "add"
+                } else {
+                    "del"
+                };
+                Ok(GroupAction::Blacklist(group_openid, operation, members))
+            }
         }
         "add_request" => {
             let user_id = integer_param(data, "user_id")?;
@@ -82,21 +112,16 @@ pub(super) async fn run(
                 .ok_or_else(|| {
                     ActionError::BadParam("set_group add_request requires flag".into())
                 })?;
-            group::add_request(
-                bridge,
-                qbridge_ob11::action::SetGroupAddRequest {
-                    flag: group::join_flag(group_id, user_id, request_id),
-                    sub_type: "add".into(),
-                    approve: bool_param(data, "approve")?,
-                    reason: data
-                        .get("reason")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default()
-                        .to_owned(),
-                },
-            )
-            .await
-            .map(|_| ())
+            Ok(GroupAction::AddRequest(
+                group::group_openid(bridge, group_id).await?,
+                group::member_openid(bridge, user_id).await?,
+                request_id.to_owned(),
+                bool_param(data, "approve")?,
+                data.get("reason")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned(),
+            ))
         }
         "strategy_execute" | "strategy_delete" => {
             let strategy_id = data
@@ -105,9 +130,9 @@ pub(super) async fn run(
                 .filter(|id| !id.is_empty())
                 .ok_or_else(|| ActionError::BadParam("strategy_id is required".into()))?;
             if action == "strategy_execute" {
-                Ok(bridge.qq.join_strategy_execute(strategy_id).await?)
+                Ok(GroupAction::ExecuteStrategy(strategy_id.to_owned()))
             } else {
-                Ok(bridge.qq.join_strategy_delete(strategy_id).await?)
+                Ok(GroupAction::DeleteStrategy(strategy_id.to_owned()))
             }
         }
         "whole_ban" => Err(ActionError::Unsupported(

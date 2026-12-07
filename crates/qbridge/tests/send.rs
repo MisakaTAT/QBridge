@@ -558,6 +558,32 @@ async fn invalid_combinations_fail_before_network_access() {
 }
 
 #[tokio::test]
+async fn invalid_group_action_or_reference_prevents_group_side_effects() {
+    let service = service().await;
+    let store = memory_store();
+    let group = store.identity(IdentityKind::Group, "GROUP").await.unwrap();
+    let user = store.identity(IdentityKind::User, "MEMBER").await.unwrap();
+    let bridge = service.bridge(store);
+    let kick = format!("[CQ:set_group,action=kick,user_id={user}]");
+    let missing_file = tempfile::tempdir().unwrap().path().join("missing.mp4");
+    let missing_url = url::Url::from_file_path(missing_file).unwrap();
+    for suffix in [
+        "[CQ:set_group,action=ban,user_id=bad]".to_owned(),
+        "[CQ:node,id=999]".to_owned(),
+        format!("[CQ:video,file={missing_url}]"),
+    ] {
+        let result = run(
+            &bridge,
+            "send_group_msg",
+            json!({"group_id": group, "message": format!("{kick}{suffix}")}),
+        )
+        .await;
+        assert!(result.is_err());
+        assert!(service.fake.take_requests().is_empty());
+    }
+}
+
+#[tokio::test]
 async fn missing_qq_message_id_is_reported_as_an_unknown_outcome() {
     let service = service().await;
     let store = memory_store();
