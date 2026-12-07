@@ -88,7 +88,7 @@ pub(super) async fn translate_group_robot(
             Some(sub_type),
             Some(group_id),
             Some(operator),
-            operator,
+            bridge.self_id,
             event_type,
             event_id,
             serde_json::to_value(&event).unwrap_or(Value::Null),

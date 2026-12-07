@@ -603,7 +603,10 @@ async fn translates_group_and_friend_notices() {
     assert_eq!(value["qq"]["event_type"], "GROUP_ADD_ROBOT");
     assert_eq!(value["qq"]["event_id"], "E1");
     let group = store.identity(IdentityKind::Group, "GROUP").await.unwrap();
+    let member = store.identity(IdentityKind::User, "MEMBER").await.unwrap();
     assert_eq!(value["group_id"], group);
+    assert_eq!(value["user_id"], value["self_id"]);
+    assert_eq!(value["operator_id"], member);
 
     let friend_event = Envelope::from_json(&json!({
         "t": "FRIEND_ADD",

@@ -108,10 +108,12 @@ pub(crate) fn parse(input: &str) -> Vec<(String, Map<String, Value>)> {
         let Some(end) = candidate.find(']') else {
             break;
         };
-        let mut fields = candidate[..end].split(',');
+        let inner = &candidate[..end];
+        let mut fields = inner.split(',');
         let kind = fields.next().unwrap_or_default();
         let mut data = Map::new();
-        let valid = valid_kind(kind)
+        let valid = !inner.contains('[')
+            && valid_kind(kind)
             && fields.all(|field| match field.split_once('=') {
                 Some((key, value)) if valid_key(key) => {
                     data.insert(key.to_owned(), Value::String(unescape_param(value)));
@@ -122,10 +124,11 @@ pub(crate) fn parse(input: &str) -> Vec<(String, Map<String, Value>)> {
         if valid {
             push_text(&mut parts, &rest[..start]);
             parts.push((kind.to_owned(), data));
+            rest = &candidate[end + 1..];
         } else {
-            push_text(&mut parts, &rest[..start + 4 + end + 1]);
+            push_text(&mut parts, &rest[..start + 4]);
+            rest = candidate;
         }
-        rest = &candidate[end + 1..];
     }
     push_text(&mut parts, rest);
     parts

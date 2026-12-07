@@ -57,11 +57,17 @@ pub(crate) async fn prepare(
             }
             .await
         }
-        _ => Ok(None),
+        _ => Ok(super::commands::CommandOutcome::NotMatched),
     };
     match command {
-        Ok(Some(reply)) => ControlFlow::Break(reply),
-        Ok(None) => ControlFlow::Continue(translate_event(bridge, envelope).await),
+        Ok(super::commands::CommandOutcome::Reply(reply)) => ControlFlow::Break(reply),
+        Ok(super::commands::CommandOutcome::Duplicate) => {
+            tracing::debug!("duplicate identity command event ignored");
+            ControlFlow::Continue(None)
+        }
+        Ok(super::commands::CommandOutcome::NotMatched) => {
+            ControlFlow::Continue(translate_event(bridge, envelope).await)
+        }
         Err(reason) => {
             tracing::warn!(reason, "QQ event was skipped");
             ControlFlow::Continue(None)

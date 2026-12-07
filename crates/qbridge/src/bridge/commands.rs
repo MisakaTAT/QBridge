@@ -578,21 +578,31 @@ impl Bridge {
     }
 }
 
+pub(super) enum CommandOutcome {
+    NotMatched,
+    Duplicate,
+    Reply(CommandReply),
+}
+
 /// 若私聊消息命中已启用的内置指令，先应用本地变更，再返回待发送的被动回复。
 pub(super) async fn prepare_c2c(
     bridge: &Bridge,
     message: &C2cMessage,
-) -> Result<Option<CommandReply>, String> {
+) -> Result<CommandOutcome, String> {
     let Some(user_openid) = message.author.user_openid() else {
-        return Ok(None);
+        return Ok(CommandOutcome::NotMatched);
     };
     let Some((matched, args, _)) = match_message_command(bridge, &message.content, &[]).await
     else {
-        return Ok(None);
+        return Ok(CommandOutcome::NotMatched);
     };
     let Ok(user) = UserOpenId::new(user_openid) else {
         return Err("identity command has invalid C2C reply peer".into());
     };
+    let peer = Peer::User(user);
+    if !bridge.handled_commands.record(&peer, &message.id) {
+        return Ok(CommandOutcome::Duplicate);
+    }
     let is_admin = bridge
         .identity_commands
         .is_authorized(user_openid, message.author.union_openid.as_deref());
@@ -620,8 +630,8 @@ pub(super) async fn prepare_c2c(
             Err(ParseCommandError::Usage(message)) => message,
         }
     };
-    Ok(Some(CommandReply {
-        peer: Peer::User(user),
+    Ok(CommandOutcome::Reply(CommandReply {
+        peer,
         msg_id: message.id.clone(),
         content: reply,
     }))
@@ -631,18 +641,22 @@ pub(super) async fn prepare_c2c(
 pub(super) async fn prepare_group(
     bridge: &Bridge,
     message: &GroupMessage,
-) -> Result<Option<CommandReply>, String> {
+) -> Result<CommandOutcome, String> {
     let Some(sender_openid) = message.author.member_openid() else {
-        return Ok(None);
+        return Ok(CommandOutcome::NotMatched);
     };
     let Some((matched, args, bot_id)) =
         match_message_command(bridge, &message.content, &message.mentions).await
     else {
-        return Ok(None);
+        return Ok(CommandOutcome::NotMatched);
     };
     let Ok(group) = GroupOpenId::new(&message.group_openid) else {
         return Err("identity command has invalid group reply peer".into());
     };
+    let peer = Peer::Group(group);
+    if !bridge.handled_commands.record(&peer, &message.id) {
+        return Ok(CommandOutcome::Duplicate);
+    }
     let event_mentions = extract_event_mentions(&message.mentions, bot_id.as_deref());
     let is_admin = bridge
         .identity_commands
@@ -713,8 +727,8 @@ pub(super) async fn prepare_group(
             Err(ParseCommandError::Usage(message)) => message,
         }
     };
-    Ok(Some(CommandReply {
-        peer: Peer::Group(group),
+    Ok(CommandOutcome::Reply(CommandReply {
+        peer,
         msg_id: message.id.clone(),
         content: reply,
     }))

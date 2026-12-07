@@ -25,6 +25,7 @@ use serde_json::{Value, json};
 const MAX_PASSIVE_FALLBACK_ATTEMPTS: usize = 3;
 
 pub async fn send(bridge: &Bridge, request: SendMsg, now: i64) -> Result<Value, ActionError> {
+    let started = std::time::Instant::now();
     for segment in &request.message.0 {
         if let Segment::Reply(id) = segment
             && bridge.store.is_snapshot(*id).await?
@@ -45,29 +46,32 @@ pub async fn send(bridge: &Bridge, request: SendMsg, now: i64) -> Result<Value, 
         ));
     }
     let peer = resolve_peer(bridge, request.target).await?;
-    let message = prepare_actions(bridge, request.target, request.message, now).await?;
+    let (group_actions, message) = extract_actions(request.message);
     if message.0.is_empty() {
+        for data in &group_actions {
+            group_code::run(bridge, request.target, data, now).await?;
+        }
         return Ok(json!({"message_id": 0}));
     }
+    // 先校验剩余消息体再执行 set_group 副作用，避免后续消息段非法时已触发踢人/禁言。
     let plan = plan::plan(request.target, &message, &request.extra)?;
     let (segments, openids) =
         message_cache::prepare_outbound(bridge, request.target, &peer, &message).await?;
+    for data in &group_actions {
+        group_code::run(bridge, request.target, data, now).await?;
+    }
     let resolved = resolve(bridge, peer, plan, &openids, now).await?;
-    let message_id = deliver(bridge, resolved, segments, now).await?;
+    let message_id = deliver(bridge, resolved, segments, now, started).await?;
     Ok(json!({ "message_id": message_id }))
 }
 
-async fn prepare_actions(
-    bridge: &Bridge,
-    target: Target,
-    message: Message,
-    now: i64,
-) -> Result<Message, ActionError> {
+fn extract_actions(message: Message) -> (Vec<serde_json::Map<String, Value>>, Message) {
+    let mut actions = Vec::new();
     let mut kept = Vec::new();
     for mut segment in message.0 {
         match &mut segment {
             Segment::Other { kind, data } if kind == "set_group" => {
-                group_code::run(bridge, target, data, now).await?;
+                actions.push(std::mem::take(data));
             }
             Segment::Other { kind, .. } if kind == "member" => {}
             Segment::Node(node) => {
@@ -77,7 +81,7 @@ async fn prepare_actions(
             _ => kept.push(segment),
         }
     }
-    Ok(Message(kept))
+    (actions, Message(kept))
 }
 
 struct Resolved {
@@ -332,7 +336,9 @@ async fn deliver(
     resolved: Resolved,
     mut cached_segments: Value,
     now: i64,
+    started: std::time::Instant,
 ) -> Result<i32, ActionError> {
+    let current_now = || now.saturating_add(started.elapsed().as_secs() as i64);
     if let ResolvedBody::Stream { state, text } = resolved.body {
         return stream::deliver(
             bridge,
@@ -341,7 +347,7 @@ async fn deliver(
             text,
             resolved.active,
             resolved.reply_inbound,
-            now,
+            current_now(),
         )
         .await;
     }
@@ -429,8 +435,13 @@ async fn deliver(
             outgoing = outgoing.referencing(reference.clone());
         }
         bridge.qq.send_message(&resolved.peer, &outgoing).await?
-    } else if let Some(mut context) =
-        reserve_passive_context(bridge, &resolved.peer, resolved.reply_inbound, now).await?
+    } else if let Some(mut context) = reserve_passive_context(
+        bridge,
+        &resolved.peer,
+        resolved.reply_inbound,
+        current_now(),
+    )
+    .await?
     {
         let mut attempts = 0usize;
         loop {
@@ -451,7 +462,8 @@ async fn deliver(
                     let code = error.code();
                     if attempts < MAX_PASSIVE_FALLBACK_ATTEMPTS
                         && let Some(next_context) =
-                            reserve_passive_context(bridge, &resolved.peer, None, now).await?
+                            reserve_passive_context(bridge, &resolved.peer, None, current_now())
+                                .await?
                     {
                         tracing::warn!(
                             code = ?code,
@@ -486,7 +498,14 @@ async fn deliver(
     if sent.id.is_empty() {
         return Err(ActionError::SendOutcomeUnknown);
     }
-    record(bridge, &resolved.peer, &sent, &cached_segments, now).await
+    record(
+        bridge,
+        &resolved.peer,
+        &sent,
+        &cached_segments,
+        current_now(),
+    )
+    .await
 }
 
 async fn reserve_passive_context(

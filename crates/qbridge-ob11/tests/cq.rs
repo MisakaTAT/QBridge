@@ -19,3 +19,26 @@ fn ampersand_is_unescaped_last() {
     assert_eq!(unescape_text("&amp;#91;"), "&#91;");
     assert_eq!(unescape_param("&amp;#44;"), "&#44;");
 }
+
+#[test]
+fn malformed_cq_prefix_does_not_swallow_following_valid_cq_code() {
+    use qbridge_ob11::message::{AtTarget, Message, Segment};
+
+    let parsed = Message::from_cq("[CQ:not a tag [CQ:at,qq=123]").unwrap();
+    assert_eq!(
+        parsed.0,
+        vec![
+            Segment::Text("[CQ:not a tag ".into()),
+            Segment::At(AtTarget::User(123)),
+        ]
+    );
+
+    let unescaped_bracket = Message::from_cq("[CQ:text,foo=bar[CQ:at,qq=123]").unwrap();
+    assert_eq!(
+        unescaped_bracket.0,
+        vec![
+            Segment::Text("[CQ:text,foo=bar".into()),
+            Segment::At(AtTarget::User(123)),
+        ]
+    );
+}

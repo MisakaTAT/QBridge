@@ -130,6 +130,7 @@ pub struct Bridge {
     pub(crate) state: BotState,
     pub(crate) cache: CachePolicy,
     pub(crate) streams: StreamManager,
+    pub(crate) handled_commands: CommandDeduper,
     pub(crate) identity_commands: IdentityCommandOptions,
     pub(crate) mapping_file: Option<PathBuf>,
 }
@@ -149,6 +150,43 @@ pub(crate) struct StreamProgress {
     pub text: String,
     pub local_id: i32,
     pub updated_at: i64,
+}
+
+const MAX_HANDLED_COMMANDS: usize = 4_096;
+
+#[derive(Default)]
+pub(crate) struct CommandDeduper {
+    inner: std::sync::Mutex<HandledCommands>,
+}
+
+#[derive(Default)]
+struct HandledCommands {
+    seen: std::collections::HashSet<(qbridge_qq::Peer, String)>,
+    order: std::collections::VecDeque<(qbridge_qq::Peer, String)>,
+}
+
+impl CommandDeduper {
+    /// 记录已处理的内置指令 `(peer, msg_id)`；若已处理过则返回 `false`。
+    pub(crate) fn record(&self, peer: &qbridge_qq::Peer, msg_id: &str) -> bool {
+        if msg_id.is_empty() {
+            return true;
+        }
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let key = (peer.clone(), msg_id.to_owned());
+        if !inner.seen.insert(key.clone()) {
+            return false;
+        }
+        inner.order.push_back(key);
+        while inner.order.len() > MAX_HANDLED_COMMANDS {
+            if let Some(oldest) = inner.order.pop_front() {
+                inner.seen.remove(&oldest);
+            }
+        }
+        true
+    }
 }
 
 #[derive(Default)]
@@ -231,6 +269,7 @@ impl Bridge {
             state: BotState::new(online),
             cache,
             streams: StreamManager::default(),
+            handled_commands: CommandDeduper::default(),
             identity_commands: IdentityCommandOptions::default(),
             mapping_file: None,
         }
@@ -389,4 +428,27 @@ pub(crate) fn unix_now() -> i64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs() as i64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use qbridge_qq::{GroupOpenId, Peer, UserOpenId};
+
+    #[test]
+    fn command_deduper_ignores_duplicates_per_peer_and_evicts_oldest() {
+        let deduper = CommandDeduper::default();
+        let group = Peer::Group(GroupOpenId::new("GROUP_OPENID").unwrap());
+        let user = Peer::User(UserOpenId::new("USER_OPENID").unwrap());
+
+        assert!(deduper.record(&group, "msg-1"));
+        assert!(!deduper.record(&group, "msg-1"));
+        assert!(deduper.record(&user, "msg-1"));
+        assert!(deduper.record(&group, ""));
+
+        for i in 0..MAX_HANDLED_COMMANDS {
+            assert!(deduper.record(&group, &format!("evict-{i}")));
+        }
+        assert!(deduper.record(&group, "msg-1"));
+    }
 }
