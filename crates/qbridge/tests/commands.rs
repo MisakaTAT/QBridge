@@ -952,18 +952,22 @@ async fn allow_self_mapping_lets_non_admins_manage_only_themselves() {
     );
 
     // Non-admin is denied for group and other members.
-    for cmd in [
+    for (i, cmd) in [
         " /map 22222",
         " /map <@OTHER_MEMBER> 33333",
         " /map unbind",
         " /map unbind <@OTHER_MEMBER>",
         " /oid",
         " /oid <@OTHER_MEMBER>",
-    ] {
+    ]
+    .into_iter()
+    .enumerate()
+    {
         service.fake.respond(200, json!({"id": "R_DENY"}));
+        let msg_id = format!("M_DENY_{i}");
         assert!(
             bridge
-                .translate(group_envelope("M_DENY", "GROUP_1", "STRANGER", cmd))
+                .translate(group_envelope(&msg_id, "GROUP_1", "STRANGER", cmd))
                 .await
                 .is_none()
         );
@@ -1146,14 +1150,18 @@ async fn empty_admin_openids_denies_all_unless_allow_self_mapping_enabled() {
         },
         Some(mapping_path.clone()),
     );
-    for cmd in [
+    for (i, cmd) in [
         " /registermapping 11111",
         " /registermapping <@OTHER> 33333",
-    ] {
+    ]
+    .into_iter()
+    .enumerate()
+    {
         service.fake.respond(200, json!({"id": "R_NO"}));
+        let msg_id = format!("M_NO_{i}");
         assert!(
             self_bridge
-                .translate(group_envelope("M_NO", "GROUP_1", "USER_A", cmd))
+                .translate(group_envelope(&msg_id, "GROUP_1", "USER_A", cmd))
                 .await
                 .is_none()
         );
@@ -1188,4 +1196,36 @@ async fn empty_admin_openids_denies_all_unless_allow_self_mapping_enabled() {
     );
 
     let _ = std::fs::remove_dir_all(mapping_path.parent().unwrap());
+}
+
+#[tokio::test]
+async fn duplicate_command_msg_id_is_ignored() {
+    let service = service().await;
+    let store = memory_store();
+    let bridge = service.bridge(store).with_identity_commands(
+        IdentityCommandOptions {
+            get_openid: true,
+            admin_openids: vec!["ADMIN".into()],
+            ..IdentityCommandOptions::default()
+        },
+        None,
+    );
+
+    service.fake.respond(200, json!({"id": "R1"}));
+    assert!(
+        bridge
+            .translate(group_envelope("M_DUP", "GROUP_1", "ADMIN", " /getopenid"))
+            .await
+            .is_none()
+    );
+    assert_eq!(service.fake.take_requests().len(), 1);
+
+    // 同一 (peer, msg_id) 重放时应直接忽略，不再发送第二次被动回复。
+    assert!(
+        bridge
+            .translate(group_envelope("M_DUP", "GROUP_1", "ADMIN", " /getopenid"))
+            .await
+            .is_none()
+    );
+    assert!(service.fake.take_requests().is_empty());
 }
