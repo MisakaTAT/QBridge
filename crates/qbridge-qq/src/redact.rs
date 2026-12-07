@@ -10,7 +10,13 @@ pub fn value(value: &Value) -> LogBody<'_> {
     LogBody(value, false)
 }
 
+pub fn map(map: &serde_json::Map<String, Value>) -> LogMap<'_> {
+    LogMap(map)
+}
+
 pub struct LogBody<'a>(&'a Value, bool);
+
+pub struct LogMap<'a>(&'a serde_json::Map<String, Value>);
 
 impl fmt::Display for LogBody<'_> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -19,19 +25,30 @@ impl fmt::Display for LogBody<'_> {
     }
 }
 
+impl fmt::Display for LogMap<'_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let json = serde_json::to_string(self).map_err(|_| fmt::Error)?;
+        formatter.write_str(&json)
+    }
+}
+
+impl Serialize for LogMap<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(Some(self.0.len()))?;
+        for (key, value) in self.0 {
+            let base64 = ["file_data", "fileData", "base64"]
+                .iter()
+                .any(|field| key.eq_ignore_ascii_case(field));
+            map.serialize_entry(key, &LogBody(value, base64))?;
+        }
+        map.end()
+    }
+}
+
 impl Serialize for LogBody<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         match self.0 {
-            Value::Object(object) => {
-                let mut map = serializer.serialize_map(Some(object.len()))?;
-                for (key, value) in object {
-                    let base64 = ["file_data", "fileData", "base64"]
-                        .iter()
-                        .any(|field| key.eq_ignore_ascii_case(field));
-                    map.serialize_entry(key, &LogBody(value, base64))?;
-                }
-                map.end()
-            }
+            Value::Object(object) => LogMap(object).serialize(serializer),
             Value::Array(array) => {
                 serializer.collect_seq(array.iter().map(|value| LogBody(value, self.1)))
             }
@@ -58,20 +75,30 @@ fn shorten_text(value: &str) -> Cow<'_, str> {
     let mut output = String::new();
     let mut offset = 0;
     let mut copied = 0;
-    for token in value.split_inclusive(|character: char| {
-        character.is_whitespace() || matches!(character, '"' | '\'' | '`' | '(' | '[' | '<')
-    }) {
-        if let Some(prefix_len) = base64_prefix_len(token) {
-            let payload = &token[prefix_len..];
+    while offset < value.len() {
+        let rest = &value[offset..];
+        if let Some(prefix_len) = base64_prefix_len(rest) {
+            let payload = &rest[prefix_len..];
             let len = payload.bytes().take_while(|&byte| is_base64(byte)).count();
             if len > BASE64_PREVIEW {
                 let start = offset + prefix_len;
                 output.push_str(&value[copied..start]);
                 output.push_str(&preview(&payload[..len]));
                 copied = start + len;
+                offset = copied;
+                continue;
             }
+            offset += prefix_len + len;
+            continue;
         }
-        offset += token.len();
+        let Some(next) = rest.find(|character: char| {
+            character.is_whitespace()
+                || matches!(character, '"' | '\'' | '`' | '(' | '[' | '<' | '=' | ',')
+        }) else {
+            break;
+        };
+        let ch = rest[next..].chars().next().unwrap();
+        offset += next + ch.len_utf8();
     }
     if copied == 0 {
         return Cow::Borrowed(value);
@@ -82,17 +109,20 @@ fn shorten_text(value: &str) -> Cow<'_, str> {
 
 fn base64_prefix_len(token: &str) -> Option<usize> {
     const SCHEME: &str = "base64://";
+    const DATA_HEADER_MAX: usize = 128;
     if token.get(..SCHEME.len())?.eq_ignore_ascii_case(SCHEME) {
         return Some(SCHEME.len());
     }
     if !token.get(..5)?.eq_ignore_ascii_case("data:") {
         return None;
     }
-    let (prefix, _) = token.split_once(',')?;
+    let limit = token.len().min(DATA_HEADER_MAX);
+    let comma = token.as_bytes()[..limit]
+        .iter()
+        .position(|&byte| byte == b',')?;
+    let prefix = &token[..comma];
     let (_, encoding) = prefix.rsplit_once(';')?;
-    encoding
-        .eq_ignore_ascii_case("base64")
-        .then_some(prefix.len() + 1)
+    encoding.eq_ignore_ascii_case("base64").then_some(comma + 1)
 }
 
 fn is_base64(byte: u8) -> bool {

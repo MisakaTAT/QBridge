@@ -785,6 +785,14 @@ async fn run_once(
                                 {
                                     continue;
                                 }
+                                tracing::debug!(
+                                    source = "gateway",
+                                    shard_id = shard.id,
+                                    event_type,
+                                    seq,
+                                    payload = %crate::redact::value(&payload),
+                                    "QQ raw event received"
+                                );
                                 let data = payload.get("d").cloned().unwrap_or(Value::Null);
                                 if event_type == "READY" {
                                     let session_id = data

@@ -102,6 +102,12 @@ async fn http_action(
     body: Bytes,
 ) -> HttpResponse {
     if let Err(status) = authorize(&hub, &headers, &query) {
+        tracing::warn!(
+            method = %method,
+            action,
+            status = status.as_u16(),
+            "OB11 HTTP request unauthorized"
+        );
         return status.into_response();
     }
     let mut params = Map::new();
@@ -125,8 +131,23 @@ async fn http_action(
             if content_type == "application/json" {
                 match serde_json::from_slice::<Value>(&body) {
                     Ok(Value::Object(body)) => params.extend(body),
-                    Ok(_) => return StatusCode::BAD_REQUEST.into_response(),
+                    Ok(_) => {
+                        tracing::warn!(
+                            method = %method,
+                            action,
+                            status = StatusCode::BAD_REQUEST.as_u16(),
+                            "OB11 HTTP request body must be a JSON object"
+                        );
+                        return StatusCode::BAD_REQUEST.into_response();
+                    }
                     Err(error) => {
+                        tracing::warn!(
+                            method = %method,
+                            action,
+                            status = StatusCode::BAD_REQUEST.as_u16(),
+                            reason = %qbridge_qq::redact::text(&error.to_string()),
+                            "OB11 HTTP request body is not valid JSON"
+                        );
                         return (
                             StatusCode::BAD_REQUEST,
                             Json(failure(ActionError::BadParam(error.to_string()))),
@@ -141,16 +162,52 @@ async fn http_action(
                 }
                 params.extend(form);
             } else {
+                tracing::warn!(
+                    method = %method,
+                    action,
+                    content_type,
+                    status = StatusCode::NOT_ACCEPTABLE.as_u16(),
+                    "OB11 HTTP request content type not acceptable"
+                );
                 return StatusCode::NOT_ACCEPTABLE.into_response();
             }
         }
-        _ => return StatusCode::METHOD_NOT_ALLOWED.into_response(),
+        _ => {
+            tracing::warn!(
+                method = %method,
+                action,
+                status = StatusCode::METHOD_NOT_ALLOWED.as_u16(),
+                "OB11 HTTP request method not allowed"
+            );
+            return StatusCode::METHOD_NOT_ALLOWED.into_response();
+        }
     }
     let echo = params.remove("echo");
+    tracing::debug!(
+        transport = "http",
+        method = %method,
+        action,
+        echo = echo
+            .as_ref()
+            .map(qbridge_qq::redact::value)
+            .map(tracing::field::display),
+        params = %qbridge_qq::redact::map(&params),
+        "OB11 inbound request"
+    );
     let call = match Call::parse(&action, params) {
         Ok(call) => call,
         Err(error) => {
-            let response = failure(ActionError::from(error)).with_echo(echo);
+            let error = ActionError::from(error);
+            tracing::warn!(
+                transport = "http",
+                method = %method,
+                action,
+                retcode = error.retcode(),
+                reason = error.reason(),
+                detail = %error.log_detail(),
+                "OB11 inbound request rejected"
+            );
+            let response = failure(error).with_echo(echo);
             return Json(response).into_response();
         }
     };
@@ -197,9 +254,19 @@ async fn upgrade(
     ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
 ) -> HttpResponse {
     if let Err(status) = authorize(&hub, &headers, &query) {
+        tracing::warn!(
+            role = role.header(),
+            status = status.as_u16(),
+            "OB11 forward WebSocket unauthorized"
+        );
         return status.into_response();
     }
     let Ok(ws) = ws else {
+        tracing::warn!(
+            role = role.header(),
+            status = StatusCode::BAD_REQUEST.as_u16(),
+            "OB11 forward WebSocket upgrade rejected"
+        );
         return StatusCode::BAD_REQUEST.into_response();
     };
     let cancel = hub.cancellation();

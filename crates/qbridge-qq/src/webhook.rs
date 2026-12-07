@@ -205,6 +205,14 @@ async fn handle(State(state): State<WebhookState>, headers: HeaderMap, body: Byt
                 return Json(json!({"op": 12})).into_response();
             }
         }
+        let event_type = payload.get("t").and_then(Value::as_str);
+        tracing::debug!(
+            source = "webhook",
+            event_id = event_id.as_deref(),
+            event_type,
+            payload = %redact::value(&payload),
+            "QQ raw event received"
+        );
         let Some(envelope) = Envelope::from_json(&payload) else {
             tracing::warn!("QQ webhook event omitted its type; acknowledging without dispatch");
             return Json(json!({"op": 12})).into_response();

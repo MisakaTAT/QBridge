@@ -227,6 +227,12 @@ impl Hub {
     /// 序列化一次，字符串广播给 WS，JSON 同时进入每个 POST 队列。
     pub fn publish(&self, event: Event) {
         let value = event.to_value(self.format);
+        let post_type = value.get("post_type").and_then(Value::as_str);
+        tracing::debug!(
+            post_type,
+            event = %qbridge_qq::redact::value(&value),
+            "OB11 event published"
+        );
         let text = match serde_json::to_string(&value) {
             Ok(text) => Arc::<str>::from(text),
             Err(error) => {
@@ -297,10 +303,11 @@ impl Hub {
 
     /// 执行一个动作。异步与限速模式只负责入队。
     pub async fn dispatch(self: &Arc<Self>, call: Call) -> Response {
+        let name = action_name(&call.action);
         if self.is_shutting_down() {
+            tracing::warn!(action = name, "OB11 action rejected while shutting down");
             return failure(ActionError::ShuttingDown);
         }
-        let name = action_name(&call.action);
         let request_id = self.next_request.fetch_add(1, Ordering::Relaxed);
         let span = tracing::info_span!(
             "ob11_action",
@@ -322,15 +329,31 @@ impl Hub {
                 } else {
                     &self.rate_tx
                 };
+                let span_for_log = span.clone();
                 let queued = Queued {
                     action: call.action,
                     span,
                     started: Instant::now(),
                 };
                 match queue.try_send(queued) {
-                    Ok(()) => Response::accepted(),
-                    Err(mpsc::error::TrySendError::Full(_)) => failure(ActionError::QueueFull),
-                    Err(mpsc::error::TrySendError::Closed(_)) => failure(ActionError::ShuttingDown),
+                    Ok(()) => {
+                        span_for_log.in_scope(|| {
+                            tracing::debug!(mode = ?call.mode, "OB11 action queued");
+                        });
+                        Response::accepted()
+                    }
+                    Err(mpsc::error::TrySendError::Full(_)) => {
+                        span_for_log.in_scope(|| {
+                            tracing::warn!(mode = ?call.mode, "OB11 action queue full");
+                        });
+                        failure(ActionError::QueueFull)
+                    }
+                    Err(mpsc::error::TrySendError::Closed(_)) => {
+                        span_for_log.in_scope(|| {
+                            tracing::warn!(mode = ?call.mode, "OB11 action rejected while shutting down");
+                        });
+                        failure(ActionError::ShuttingDown)
+                    }
                 }
             }
         }

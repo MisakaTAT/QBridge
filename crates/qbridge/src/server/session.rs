@@ -5,7 +5,7 @@
 use super::{Hub, ws::Ws};
 use crate::error::ActionError;
 use qbridge_ob11::{
-    Call, Event, EventKind, ParseError, Response,
+    Call, Event, EventKind, Response,
     event::{LifecycleType, MetaEvent},
 };
 use serde_json::Value;
@@ -120,7 +120,10 @@ fn handle_request(hub: &Arc<Hub>, text: &str, tasks: &mut JoinSet<Response>) -> 
     let payload: Value = match serde_json::from_str(text) {
         Ok(payload) => payload,
         Err(error) => {
-            tracing::warn!(reason = %error, "OB11 WebSocket request is not valid JSON");
+            tracing::warn!(
+                reason = %qbridge_qq::redact::text(&error.to_string()),
+                "OB11 WebSocket request is not valid JSON"
+            );
             return None;
         }
     };
@@ -141,18 +144,34 @@ fn handle_request(hub: &Arc<Hub>, text: &str, tasks: &mut JoinSet<Response>) -> 
         }
     };
     let echo = object.remove("echo");
+    tracing::debug!(
+        transport = "ws",
+        action,
+        echo = echo
+            .as_ref()
+            .map(qbridge_qq::redact::value)
+            .map(tracing::field::display),
+        params = %qbridge_qq::redact::map(&params),
+        "OB11 inbound request"
+    );
     let call = match Call::parse(&action, params) {
         Ok(call) => call,
-        Err(error) => return Some(with_echo(parse_failure(error), echo)),
+        Err(error) => {
+            let error = ActionError::from(error);
+            tracing::warn!(
+                transport = "ws",
+                action,
+                retcode = error.retcode(),
+                reason = error.reason(),
+                detail = %error.log_detail(),
+                "OB11 inbound request rejected"
+            );
+            return Some(with_echo(failure(error), echo));
+        }
     };
     let hub = hub.clone();
     tasks.spawn(async move { with_echo(hub.dispatch(call).await, echo) });
     None
-}
-
-fn parse_failure(error: ParseError) -> Response {
-    let error = ActionError::from(error);
-    failure(error)
 }
 
 fn failure(error: ActionError) -> Response {

@@ -63,4 +63,28 @@ fn preserves_error_details_and_truncates_embedded_base64() {
             "QUJD".repeat(32)
         )
     );
+
+    let cq = format!("[CQ:image,file=base64://{encoded}==]");
+    assert_eq!(
+        redact::text(&cq),
+        format!(
+            "[CQ:image,file=base64://{}… [Base64: 402 characters]]",
+            "QUJD".repeat(32)
+        )
+    );
+
+    let map = json!({
+        "group_id": 123,
+        "message": cq,
+    });
+    let logged: Value =
+        serde_json::from_str(&redact::map(map.as_object().unwrap()).to_string()).unwrap();
+    assert_eq!(logged["group_id"], 123);
+    assert_eq!(
+        logged["message"],
+        format!(
+            "[CQ:image,file=base64://{}… [Base64: 402 characters]]",
+            "QUJD".repeat(32)
+        )
+    );
 }
