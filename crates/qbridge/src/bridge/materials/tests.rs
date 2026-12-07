@@ -168,6 +168,41 @@ async fn shares_full_library_cleanup_batches_and_retries_only_network_deletes() 
     server.abort();
 }
 
+#[tokio::test]
+async fn keeps_material_records_when_remote_deletion_is_unconfirmed() {
+    let app = Router::new().route(
+        "/v2/media-images/{id}/delete",
+        delete(|Path(id): Path<String>| async move {
+            let (status, code) = match id.as_str() {
+                "deleted" => return StatusCode::NO_CONTENT.into_response(),
+                "missing" => (StatusCode::NOT_FOUND, 40035008),
+                "forbidden" => (StatusCode::FORBIDDEN, 11253),
+                "timeout" => (StatusCode::REQUEST_TIMEOUT, 123),
+                "limited" => (StatusCode::TOO_MANY_REQUESTS, 123),
+                "business" => (StatusCode::OK, 123),
+                _ => (StatusCode::INTERNAL_SERVER_ERROR, 123),
+            };
+            (status, Json(json!({"code": code}))).into_response()
+        }),
+    );
+    let (materials, server) = setup(app).await;
+    let remaining = ["business", "failed", "forbidden", "limited", "timeout"];
+    materials
+        .store
+        .sync_materials(
+            remaining
+                .into_iter()
+                .chain(["deleted", "missing"])
+                .map(|id| (id.to_owned(), material(id, 1)))
+                .collect(),
+        )
+        .await
+        .unwrap();
+    materials.delete_oldest().await.unwrap();
+    assert_eq!(materials.store.oldest_materials().await.unwrap(), remaining);
+    server.abort();
+}
+
 fn material(id: &str, expires_at: i64) -> MaterialImage {
     MaterialImage {
         image_id: id.into(),

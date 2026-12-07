@@ -259,13 +259,7 @@ impl Materials {
             let result = self.delete_remote(&id).await;
             let remove_local = match &result {
                 Ok(()) => true,
-                // 仅在远端已确认不存在或 4xx（非 429）时清理本地记录；瞬时网络/鉴权/5xx 保留记录供下次重试。
-                Err(QqError::Api { http_status, .. })
-                    if *http_status < 500 && *http_status != 429 =>
-                {
-                    true
-                }
-                Err(_) => false,
+                Err(error) => error.is_media_image_missing(),
             };
             if remove_local {
                 self.store.delete_material(id.clone()).await?;
@@ -282,7 +276,7 @@ impl Materials {
                 }
                 Err(error) => {
                     tracing::warn!(image_id = id, code = error.code(), reason = %error.log_detail(),
-                        "QQ material deletion failed transiently; keeping local row");
+                        "QQ material deletion unconfirmed; keeping local row");
                 }
             }
         }

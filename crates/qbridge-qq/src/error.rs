@@ -495,6 +495,11 @@ impl Error {
         self.http_status() == Some(http_status::TOO_MANY_REQUESTS)
     }
 
+    pub fn is_media_image_missing(&self) -> bool {
+        matches!(self.code(), Some(40035008))
+            || (self.http_status() == Some(http_status::NOT_FOUND) && self.code().is_none())
+    }
+
     /// 是否属于 QQ 平台权限不足错误码（如 `11253`、`11254`）。
     pub fn is_permission_denied(&self) -> bool {
         self.code()
