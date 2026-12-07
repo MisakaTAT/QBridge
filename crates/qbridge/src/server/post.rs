@@ -1,6 +1,6 @@
 //! HTTP POST 上报：每个目标一个有界队列，失败最多重试 3 次。
 
-use super::{Hub, PostTargetConfig};
+use super::{Hub, OUTBOX_POLL, PostTargetConfig};
 use hmac::{Hmac, Mac};
 use serde_json::Value;
 use sha1::Sha1;
@@ -25,17 +25,50 @@ pub fn spawn(
 ) {
     let weak = Arc::downgrade(hub);
     let cancel = hub.cancellation();
+    let outbox = hub.outbox().cloned();
+    let destination = outbox
+        .as_ref()
+        .map(|outbox| outbox.destinations[index].clone());
+    let mut changed = outbox.as_ref().map(|outbox| outbox.changed.subscribe());
     hub.spawn_background(async move {
         loop {
-            let delivery = tokio::select! {
-                _ = cancel.cancelled() => break,
-                delivery = receiver.recv() => {
-                    let Some(delivery) = delivery else { break };
-                    delivery
+            if cancel.is_cancelled() { break; }
+            let pending = if let (Some(outbox), Some(destination)) = (&outbox, &destination) {
+                match outbox.next(destination.clone()).await {
+                    Ok(pending) => pending,
+                    Err(error) => {
+                        tracing::warn!(target = index, reason = %error, "could not read POST message outbox");
+                        None
+                    }
                 }
+            } else { None };
+            let (delivery, id) = if let Some((id, payload)) = pending {
+                let value = match serde_json::from_str(&payload) {
+                    Ok(value) => value,
+                    Err(error) => {
+                        tracing::error!(message_id = id, reason = %error, "invalid POST message outbox record");
+                        Value::Null
+                    }
+                };
+                (Delivery { text: payload.into(), value: Arc::new(value) }, Some(id))
+            } else {
+                let delivery = tokio::select! {
+                    _ = cancel.cancelled() => break,
+                    delivery = receiver.recv() => {
+                        let Some(delivery) = delivery else { break };
+                        delivery
+                    }
+                    () = async {
+                        let changed = changed.as_mut().expect("outbox watch receiver");
+                        let _ = changed.changed().await;
+                    }, if changed.is_some() => continue,
+                    _ = tokio::time::sleep(OUTBOX_POLL), if outbox.is_some() => continue,
+                };
+                (delivery, None)
             };
             let Some(hub) = weak.upgrade() else { break };
 
+            let mut operation = None;
             for attempt in 0..MAX_ATTEMPTS {
                 if attempt > 0 {
                     let delay = Duration::from_secs(1 << (attempt - 1));
@@ -50,12 +83,7 @@ pub fn spawn(
                 };
                 match result {
                     Ok(value) => {
-                        if let Some(operation) = value {
-                            tokio::select! {
-                                _ = cancel.cancelled() => return,
-                                () = hub.quick_operation(&delivery.value, &operation) => {}
-                            }
-                        }
+                        operation = value;
                         break;
                     }
                     Err(reason) if attempt + 1 == MAX_ATTEMPTS => {
@@ -75,6 +103,21 @@ pub fn spawn(
                             "HTTP POST delivery attempt failed"
                         );
                     }
+                }
+            }
+            if let (Some(outbox), Some(destination), Some(id)) = (&outbox, &destination, id)
+                && let Err(error) = outbox.complete(destination.clone(), id).await
+            {
+                tracing::warn!(target = index, message_id = id, reason = %error, "could not complete POST message delivery");
+                tokio::select! {
+                    _ = cancel.cancelled() => break,
+                    _ = tokio::time::sleep(OUTBOX_POLL) => continue,
+                }
+            }
+            if let Some(operation) = operation {
+                tokio::select! {
+                    _ = cancel.cancelled() => return,
+                    () = hub.quick_operation(&delivery.value, &operation) => {}
                 }
             }
         }

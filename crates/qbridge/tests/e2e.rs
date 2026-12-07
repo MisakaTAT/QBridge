@@ -192,6 +192,170 @@ url = "http://{post_address}/"
 }
 
 #[tokio::test]
+async fn pending_post_survives_restart_and_replies_to_the_original_peer() {
+    use qbridge::store::CustomMappings;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio::sync::mpsc;
+
+    let (deliveries, mut received) = mpsc::unbounded_channel();
+    let accept = Arc::new(AtomicBool::new(false));
+    let posts = Router::new().fallback(any({
+        let accept = accept.clone();
+        move |body: Bytes| {
+            let accept = accept.clone();
+            let deliveries = deliveries.clone();
+            async move {
+                let event: Value = serde_json::from_slice(&body).unwrap();
+                let message = event["post_type"] == "message";
+                deliveries.send(event).unwrap();
+                if message {
+                    if !accept.load(Ordering::Acquire) {
+                        std::future::pending::<()>().await;
+                    }
+                    axum::Json(json!({"reply": "pong"}))
+                } else {
+                    axum::Json(json!({}))
+                }
+            }
+        }
+    }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let post_address = listener.local_addr().unwrap();
+    let post_task = tokio::spawn(async move { axum::serve(listener, posts).await.unwrap() });
+
+    let qq = service().await;
+    qq.fake.respond_to(
+        "/v2/media-images",
+        200,
+        json!({"images": [], "next_cursor": "", "total": 0}),
+    );
+    qq.fake
+        .respond_to("/v2/users/ORIGINAL/messages", 200, json!({"id": "OUT"}));
+    let endpoints = Endpoints {
+        api_base: Some(qq.base.clone()),
+        token_url: Some(format!("{}/token", qq.base)),
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let config_path = dir.path().join("qbridge.toml");
+    let mappings_path = dir.path().join("mappings.toml");
+    let mut mappings = CustomMappings::default();
+    mappings.users.insert("ORIGINAL".into(), 42);
+    mappings.save(&mappings_path).unwrap();
+    let webhook = free_address().await;
+    let storage = dir.path().join("qbridge.sqlite");
+    std::fs::write(
+        &config_path,
+        format!(
+            r#"
+self_id = 10000
+heartbeat_ms = 0
+[qq]
+app_id = "1234"
+secret = "{SECRET}"
+source = "webhook"
+[qq.webhook]
+bind = "{webhook}"
+path = "/qq/webhook"
+[storage]
+path = '{}'
+[identity]
+mapping_file = '{}'
+[[http_post]]
+url = 'http://{post_address}/'
+timeout_ms = 10000
+"#,
+            storage.display(),
+            mappings_path.display()
+        ),
+    )
+    .unwrap();
+
+    async fn receive_kind(
+        received: &mut mpsc::UnboundedReceiver<Value>,
+        key: &str,
+        value: &str,
+    ) -> Value {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let event = received.recv().await.unwrap();
+                if event[key] == value {
+                    return event;
+                }
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("missing event with {key}={value}"))
+    }
+
+    let first_stop = CancellationToken::new();
+    let mut first = tokio::spawn(app::run_until(
+        config_path.clone(),
+        endpoints.clone(),
+        first_stop.clone(),
+    ));
+    tokio::select! {
+        outcome = &mut first => panic!("application stopped before enabling: {outcome:?}"),
+        _ = receive_kind(&mut received, "sub_type", "enable") => {},
+    }
+    let body = json!({
+        "id": "PENDING-POST",
+        "op": 0,
+        "t": "C2C_MESSAGE_CREATE",
+        "d": {
+            "id": "PENDING-INBOUND", "content": "ping", "timestamp": now(),
+            "author": {"user_openid": "ORIGINAL"}
+        }
+    })
+    .to_string();
+    let response = Client::new()
+        .post(format!("http://{webhook}/qq/webhook"))
+        .headers(signature(SECRET, body.as_bytes()))
+        .body(body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let before = receive_kind(&mut received, "post_type", "message").await;
+    assert_eq!(before["user_id"], 42);
+    first_stop.cancel();
+    tokio::time::timeout(Duration::from_secs(5), first)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+
+    mappings.users.insert("ORIGINAL".into(), 43);
+    mappings.users.insert("REUSED".into(), 42);
+    mappings.save(&mappings_path).unwrap();
+    accept.store(true, Ordering::Release);
+    let second_stop = CancellationToken::new();
+    let second = tokio::spawn(app::run_until(config_path, endpoints, second_stop.clone()));
+    let after = receive_kind(&mut received, "post_type", "message").await;
+    assert_eq!(before, after);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(request) = qq
+                .fake
+                .requests()
+                .into_iter()
+                .find(|request| request.path.ends_with("/messages"))
+            {
+                assert_eq!(request.path, "/v2/users/ORIGINAL/messages");
+                assert_eq!(request.body["content"], "pong");
+                assert_eq!(request.body["msg_id"], "PENDING-INBOUND");
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    second_stop.cancel();
+    second.await.unwrap().unwrap();
+    post_task.abort();
+}
+
+#[tokio::test]
 async fn end_to_end_webhook_receive_reply_quote_recall_and_group_member_events() {
     let (post_receiver, post_address, post_task) = start_post_receiver().await;
     let qq = service().await;

@@ -184,7 +184,7 @@ OneBot v11 的 38 个标准动作名中，QBridge 没有实现的会返回 `UNSU
 - 官方 `GROUP_MEMBER_ADD`/`GROUP_MEMBER_REMOVE` 事件体只有 `timestamp`、`group_openid`、`member_openid`（退出事件另有 `user_openid`），**不包含操作者**。因此 `operator_id` 为 `null`，无法仅凭事件判断是群主/管理员操作还是成员主动退出；只有部分平台版本额外携带 `op_member_openid` 时才能映射操作者和 `kick`。
 - 入站缓存（`source_type=0`）原样保存 QQ 事件体 `d`。机器人消息（`source_type=1`）和引用快照还原消息（`source_type=2`）通过 `onebot_content` 保存 OneBot 消息段。被动回复池只使用入站消息。按 ID 引用的合并转发节点和 `get_msg` 共用回读逻辑。
 - 事件转换失败只跳过该事件并记录 WARN，不中断事件源。
-- Gateway 启动时优先调用 `/gateway/bot` 获取地址、推荐分片数与并发限额（不可用时回退 `/gateway`），可通过 `qq.shards` 配置 `"auto"`、总分片数 `N` 或单分片 `[id, count]`。各分片独立保存 Resume 检查点；在桥接层处理完事件并尝试提交给下游队列后，才保存用于进程重启的 Resume 序号。同一进程内重连使用最近接收的序号，已排队事件继续处理。若进程在消息写入缓存后、分发前退出，Resume 重放仍可能被消息去重拦截。
+- Gateway 启动时优先调用 `/gateway/bot` 获取地址、推荐分片数与并发限额（不可用时回退 `/gateway`），可通过 `qq.shards` 配置 `"auto"`、总分片数 `N` 或单分片 `[id, count]`。各分片独立保存连续处理完成的 Resume 检查点。同一进程内重连使用最近接收的序号，已排队事件继续处理。普通消息与待投递记录在同一 SQLite 事务写入，重启后即使 Resume 重放触发消息去重，也会继续处理待投递记录。
 - Webhook 普通事件先验签，再解析 JSON。签名使用 Unix 秒时间戳，允许最多 5 分钟的历史时间和 30 秒的时钟超前。事件成功入队后按 ID 短期去重，队列满时返回 503 请求 QQ 重试。进程退出会丢失仍在内存中的事件。
 
 ## 7. 传输
@@ -222,9 +222,11 @@ WebSocket 请求格式：
 
 同一条连接最多同时执行 64 个请求；广播事件落后时断开该连接并记录原因。
 
-HTTP POST 上报 JSON；请求头包含 `X-Self-ID`；配置了 `secret` 时还包含 `X-Signature: sha1=<hex>`。只有收到 2xx 响应时才执行响应体中的快速操作，且以该事件的 JSON 作为上下文。超时重试可能导致重复投递。队列满、重试耗尽或进程退出都可能丢失事件。
+HTTP POST 上报 JSON。请求头包含 `X-Self-ID`，配置了 `secret` 时还包含 `X-Signature: sha1=<hex>`。收到 2xx 后才执行响应体中的快速操作。消息回复和群成员操作使用原始入站消息的 OpenID。超时重试或进程在记录投递结果前退出时，可能重复投递。
 
-通过 OB11 调用 `get_status` 时，`event_delivery.http_post` 汇总当前进程所有 POST 目标的状态。 `queued` 是等待发送的条数，`queue_rejected` 是入队被拒的累计次数，`retry_exhausted` 是所有尝试失败的累计次数。
+已入库的普通消息按 HTTP POST 目标分别记录投递进度。收到 2xx、尝试耗尽或消息缓存过期时结束投递。WebSocket 以消息进入至少一个订阅者的广播队列为完成边界。未入库和其他仍在内存队列中的事件可能随进程退出丢失。
+
+通过 OB11 调用 `get_status` 时，`event_delivery.http_post` 汇总当前进程所有 POST 目标的状态。`queued` 是在内存队列中等待发送的条数，`queue_rejected` 是内存队列入队被拒的累计次数，`retry_exhausted` 是所有尝试失败的累计次数。
 
 ## 8. 错误码
 

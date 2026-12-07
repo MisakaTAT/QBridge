@@ -779,6 +779,14 @@ async fn run_once(
                                     .get("t")
                                     .and_then(Value::as_str)
                                     .unwrap_or_default();
+                                if event_type == "RESUMED" && session.is_some() && !ready {
+                                    ready = true;
+                                    tracing::info!(
+                                        shard_id = shard.id,
+                                        shard_count = shard.count,
+                                        "QQ Gateway session resumed"
+                                    );
+                                }
                                 if event_type != "READY"
                                     && let (Some(seq), Some(prev)) = (seq, last_seq)
                                     && seq <= prev
@@ -818,13 +826,6 @@ async fn run_once(
                                         shard_id = shard.id,
                                         shard_count = shard.count,
                                         "QQ Gateway ready"
-                                    );
-                                } else if event_type == "RESUMED" {
-                                    ready = true;
-                                    tracing::info!(
-                                        shard_id = shard.id,
-                                        shard_count = shard.count,
-                                        "QQ Gateway session resumed"
                                     );
                                 }
                                 if let Some(seq) = seq {

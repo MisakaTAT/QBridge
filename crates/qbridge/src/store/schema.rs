@@ -28,7 +28,17 @@ pub(super) fn prepare(connection: &mut Connection) -> Result<(), Error> {
              CREATE INDEX IF NOT EXISTS private_image_file_info_expiry
               ON private_image_file_info(expires_at);
              CREATE INDEX IF NOT EXISTS group_image_file_info_expiry
-              ON group_image_file_info(expires_at);",
+              ON group_image_file_info(expires_at);
+             CREATE TABLE IF NOT EXISTS message_delivery (
+                message_id INTEGER PRIMARY KEY REFERENCES message(id) ON DELETE CASCADE,
+                payload TEXT NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS message_destination (
+                destination TEXT NOT NULL,
+                message_id INTEGER NOT NULL REFERENCES message_delivery(message_id) ON DELETE CASCADE,
+                PRIMARY KEY(destination, message_id)
+             ) WITHOUT ROWID;
+             CREATE INDEX IF NOT EXISTS message_destination_message ON message_destination(message_id);",
         )
         .map_err(database)
 }

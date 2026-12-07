@@ -510,11 +510,18 @@ async fn reconnects_and_resumes_after_normal_close() {
         ..Script::default()
     });
     let store = Arc::new(Store::default());
-    let mut harness = Harness::new(fake.clone(), store.clone(), Harness::default_config());
+    let mut config = Harness::default_config();
+    config.ready_timeout = Duration::from_millis(250);
+    let mut harness = Harness::new(fake.clone(), store.clone(), config);
     let _ = next(&mut harness.stream).await.unwrap();
     let event = next(&mut harness.stream).await.unwrap();
     assert!(
         matches!(event.dispatch, Dispatch::GroupAtMessage(ref message) if message.content == "after reconnect")
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(600), harness.stream.next())
+            .await
+            .is_err()
     );
     let ops = received_ops(&fake);
     assert_eq!(ops, vec![2, 6]);

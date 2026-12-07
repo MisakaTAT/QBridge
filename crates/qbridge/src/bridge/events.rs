@@ -28,7 +28,15 @@ use serde_json::{Map, Value};
 use std::ops::ControlFlow;
 
 pub async fn translate(bridge: &Bridge, envelope: Envelope) -> Option<Event> {
-    match prepare(bridge, envelope).await {
+    translate_with_outbox(bridge, envelope, None).await
+}
+
+pub(crate) async fn translate_with_outbox(
+    bridge: &Bridge,
+    envelope: Envelope,
+    outbox: Option<&crate::store::Outbox>,
+) -> Option<Event> {
+    match prepare(bridge, envelope, outbox).await {
         ControlFlow::Continue(event) => event,
         ControlFlow::Break(reply) => {
             reply.send(bridge).await;
@@ -41,6 +49,7 @@ pub async fn translate(bridge: &Bridge, envelope: Envelope) -> Option<Event> {
 pub(crate) async fn prepare(
     bridge: &Bridge,
     envelope: Envelope,
+    outbox: Option<&crate::store::Outbox>,
 ) -> ControlFlow<super::commands::CommandReply, Option<Event>> {
     let command = match &envelope.dispatch {
         Dispatch::C2cMessage(message) => {
@@ -66,7 +75,7 @@ pub(crate) async fn prepare(
             ControlFlow::Continue(None)
         }
         Ok(super::commands::CommandOutcome::NotMatched) => {
-            ControlFlow::Continue(translate_event(bridge, envelope).await)
+            ControlFlow::Continue(translate_event(bridge, envelope, outbox).await)
         }
         Err(reason) => {
             tracing::warn!(reason, "QQ event was skipped");
@@ -75,7 +84,11 @@ pub(crate) async fn prepare(
     }
 }
 
-async fn translate_event(bridge: &Bridge, envelope: Envelope) -> Option<Event> {
+async fn translate_event(
+    bridge: &Bridge,
+    envelope: Envelope,
+    outbox: Option<&crate::store::Outbox>,
+) -> Option<Event> {
     let Envelope {
         id: event_id,
         dispatch,
@@ -85,7 +98,7 @@ async fn translate_event(bridge: &Bridge, envelope: Envelope) -> Option<Event> {
         message @ (Dispatch::C2cMessage(_)
         | Dispatch::GroupAtMessage(_)
         | Dispatch::GroupMessage(_)) => {
-            translate_message(bridge, event_id, message, raw_message).await
+            translate_message(bridge, event_id, message, raw_message, outbox).await
         }
         Dispatch::FriendAdd(event) => {
             translate_friend(
@@ -226,6 +239,7 @@ async fn translate_message(
     event_id: Option<String>,
     dispatch: Dispatch,
     raw: Option<Value>,
+    outbox: Option<&crate::store::Outbox>,
 ) -> Result<Option<Event>, String> {
     let raw = raw.ok_or("QQ message omitted its raw event body")?;
     let bot_mention_id = match &dispatch {
@@ -233,6 +247,7 @@ async fn translate_message(
         _ => None,
     };
     let options = InboundRenderOptions::new(bridge);
+    let outbox = outbox.cloned();
     let event = bridge
         .store
         .with_message_transaction(true, unix_now(), move |messages| {
@@ -278,6 +293,9 @@ async fn translate_message(
                 return Ok(None);
             };
             message.message_id = id;
+            if let Some(outbox) = &outbox {
+                messages.enqueue_delivery(outbox, id, &event)?;
+            }
             Ok(Some(event))
         })
         .await

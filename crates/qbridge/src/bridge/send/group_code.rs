@@ -1,7 +1,7 @@
 //! `[CQ:set_group,...]` 扩展动作码执行逻辑。
 
 use crate::{
-    bridge::{Bridge, group},
+    bridge::{Bridge, QuickMessage, group},
     error::ActionError,
 };
 use qbridge_ob11::Target;
@@ -57,6 +57,7 @@ pub(super) async fn prepare(
     target: Target,
     data: &Map<String, Value>,
     now: i64,
+    binding: Option<&QuickMessage>,
 ) -> Result<GroupAction, ActionError> {
     let action = data
         .get("action")
@@ -74,8 +75,8 @@ pub(super) async fn prepare(
                     ActionError::BadParam(format!("set_group duration: {error}"))
                 })?,
             };
-            let group = group::group_openid(bridge, group_id).await?;
-            let member = group::member_openid(bridge, integer_param(data, "user_id")?).await?;
+            let group = bound_group(bridge, group_id, binding).await?;
+            let member = bound_member(bridge, integer_param(data, "user_id")?, binding).await?;
             Ok(GroupAction::Ban(
                 group,
                 group::mute_operation(member, duration, now)?,
@@ -83,10 +84,10 @@ pub(super) async fn prepare(
         }
         "kick" | "blacklist_add" | "blacklist_del" => {
             let ids = parse_user_ids(data)?;
-            let group_openid = group::group_openid(bridge, group_id).await?;
+            let group_openid = bound_group(bridge, group_id, binding).await?;
             let mut members = Vec::with_capacity(ids.len());
             for id in ids {
-                members.push(group::member_openid(bridge, id).await?);
+                members.push(bound_member(bridge, id, binding).await?);
             }
             if action == "kick" {
                 Ok(GroupAction::Kick(
@@ -113,8 +114,8 @@ pub(super) async fn prepare(
                     ActionError::BadParam("set_group add_request requires flag".into())
                 })?;
             Ok(GroupAction::AddRequest(
-                group::group_openid(bridge, group_id).await?,
-                group::member_openid(bridge, user_id).await?,
+                bound_group(bridge, group_id, binding).await?,
+                bound_member(bridge, user_id, binding).await?,
                 request_id.to_owned(),
                 bool_param(data, "approve")?,
                 data.get("reason")
@@ -142,6 +143,36 @@ pub(super) async fn prepare(
             "unknown set_group action {action}"
         ))),
     }
+}
+
+async fn bound_group(
+    bridge: &Bridge,
+    id: i64,
+    binding: Option<&QuickMessage>,
+) -> Result<GroupOpenId, ActionError> {
+    if let Some(binding) = binding
+        && binding.group_id == Some(id)
+    {
+        return binding.group_sender().map(|(group, _)| group.clone());
+    }
+    group::group_openid(bridge, id).await
+}
+
+async fn bound_member(
+    bridge: &Bridge,
+    id: i64,
+    binding: Option<&QuickMessage>,
+) -> Result<MemberOpenId, ActionError> {
+    if let Some(binding) = binding
+        && binding.user_id == id
+    {
+        return match &binding.peer {
+            qbridge_qq::Peer::Group(_) => binding.group_sender().map(|(_, member)| member.clone()),
+            qbridge_qq::Peer::User(user) => MemberOpenId::new(user.as_str())
+                .map_err(|_| crate::store::Error::ReplyContextUnavailable.into()),
+        };
+    }
+    group::member_openid(bridge, id).await
 }
 
 fn integer_param(data: &Map<String, Value>, key: &str) -> Result<i64, ActionError> {

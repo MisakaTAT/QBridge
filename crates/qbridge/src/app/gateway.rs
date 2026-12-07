@@ -72,8 +72,8 @@ pub(super) async fn pump(
                 .envelope
                 .take()
                 .expect("next_ready returns a waiting event");
-            match events::prepare(&bridge, envelope).await {
-                ControlFlow::Continue(Some(event)) => hub.publish(event),
+            match events::prepare(&bridge, envelope, hub.outbox()).await {
+                ControlFlow::Continue(Some(event)) => hub.publish_inbound(event),
                 ControlFlow::Continue(None) => {}
                 ControlFlow::Break(reply) => {
                     let bridge = bridge.clone();

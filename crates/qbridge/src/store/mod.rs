@@ -8,12 +8,14 @@ use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, 
 mod gateway;
 pub(crate) mod images;
 mod mapping;
+mod outbox;
 pub(crate) mod profile;
 mod schema;
 pub use mapping::{
     CustomMappings, IdentityIdMode, IdentityKind, IdentityOptions, MappingChange, MappingError,
     UnregisterOutcome,
 };
+pub(crate) use outbox::{Outbox, WEBSOCKET};
 use serde::Serialize;
 use serde_json::Value;
 use std::{

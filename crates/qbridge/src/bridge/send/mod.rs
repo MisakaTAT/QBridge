@@ -8,7 +8,7 @@ pub(super) use upload::{file_info, parse_file_uri};
 
 use crate::{
     bridge::{
-        Bridge, forward, group, markdown, markdown_image,
+        Bridge, QuickMessage, forward, group, markdown, markdown_image,
         message_cache::{self, SendOpenIds},
         plan::{
             self, Body, MediaKind, MediaPlan, MediaSource, Plan, StreamState, TextFormat, TextPart,
@@ -26,6 +26,15 @@ use serde_json::{Value, json};
 const MAX_PASSIVE_FALLBACK_ATTEMPTS: usize = 3;
 
 pub async fn send(bridge: &Bridge, request: SendMsg, now: i64) -> Result<Value, ActionError> {
+    send_bound(bridge, request, now, None).await
+}
+
+pub(super) async fn send_bound(
+    bridge: &Bridge,
+    request: SendMsg,
+    now: i64,
+    binding: Option<&QuickMessage>,
+) -> Result<Value, ActionError> {
     let started = std::time::Instant::now();
     for segment in &request.message.0 {
         if let Segment::Reply(id) = segment
@@ -46,18 +55,22 @@ pub async fn send(bridge: &Bridge, request: SendMsg, now: i64) -> Result<Value, 
             UnsupportedKind::GroupMemberMentionsDisabled,
         ));
     }
-    let peer = resolve_peer(bridge, request.target).await?;
+    let peer = match binding {
+        Some(binding) => binding.peer.clone(),
+        None => resolve_peer(bridge, request.target).await?,
+    };
     let (action_data, message) = extract_actions(request.message);
     let mut group_actions = Vec::with_capacity(action_data.len());
     for data in &action_data {
-        group_actions.push(group_code::prepare(bridge, request.target, data, now).await?);
+        group_actions.push(group_code::prepare(bridge, request.target, data, now, binding).await?);
     }
     let outgoing = if message.0.is_empty() {
         None
     } else {
         let plan = plan::plan(request.target, &message, &request.extra)?;
         let (segments, openids) =
-            message_cache::prepare_outbound(bridge, request.target, &peer, &message).await?;
+            message_cache::prepare_outbound(bridge, request.target, &peer, &message, binding)
+                .await?;
         let resolved = resolve(bridge, peer, plan, &openids, now).await?;
         Some((resolved, segments))
     };

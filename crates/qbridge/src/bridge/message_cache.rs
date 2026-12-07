@@ -1,6 +1,6 @@
 //! 消息持久化使用 OpenID，回读时统一生成 OneBot 事件。
 
-use super::{Bridge, events};
+use super::{Bridge, QuickMessage, events};
 use crate::{
     error::{ActionError, NotFoundKind},
     store::{CachedContent, CachedMessage, Error as StoreError, IdentityKind, MessageTransaction},
@@ -33,6 +33,7 @@ pub(super) async fn prepare_outbound(
     target: Target,
     peer: &Peer,
     message: &Message,
+    binding: Option<&QuickMessage>,
 ) -> Result<(Value, SendOpenIds), ActionError> {
     let mut segments = message.to_value();
     let mut keys = HashSet::new();
@@ -49,12 +50,23 @@ pub(super) async fn prepare_outbound(
         Target::Group(id) => (IdentityKind::Group, id),
     };
     keys.remove(&target);
+    let sender = binding.and_then(|binding| {
+        let key = (IdentityKind::User, binding.user_id);
+        binding
+            .member
+            .as_ref()
+            .filter(|_| keys.remove(&key))
+            .map(|member| (key, member))
+    });
     let mut openids = if keys.is_empty() {
         SendOpenIds::new()
     } else {
         bridge.store.message_openids(keys).await?
     };
     openids.insert(target, peer.openid().to_owned());
+    if let Some((key, member)) = sender {
+        openids.insert(key, member.as_str().to_owned());
+    }
     visit_number_fields(&mut segments, false, &mut |field, value| {
         if let Some(id) = field.input_number(value)? {
             if field.is_node_at() && id == bridge.self_id {

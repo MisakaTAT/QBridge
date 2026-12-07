@@ -554,6 +554,14 @@ impl Handler for AppHandler {
         self.bridge.self_id()
     }
 
+    async fn post_message_operation(
+        &self,
+        context: &serde_json::Map<String, Value>,
+        operation: &serde_json::Map<String, Value>,
+    ) -> Option<Result<(), ActionError>> {
+        Some(self.bridge.post_message_operation(context, operation).await)
+    }
+
     async fn call(&self, call: Call, context: CallContext) -> Result<ActionOutcome, ActionError> {
         match call.action {
             Action::SetRestart(request) => {
@@ -644,7 +652,7 @@ async fn run_once(
         bridge: bridge.clone(),
         restart: restart_tx,
     });
-    let hub = Hub::new(
+    let hub = Hub::with_store(
         handler,
         HubOptions {
             message_format: config.message_format,
@@ -661,6 +669,12 @@ async fn run_once(
                 .map(|target| target.target())
                 .collect(),
         },
+        store.clone(),
+        config.forward_ws_bind.is_some()
+            || config
+                .reverse_ws
+                .iter()
+                .any(|target| target.role.accepts_events()),
     );
     let cancel = CancellationToken::new();
     let mut listener_configs = Vec::new();
@@ -720,8 +734,14 @@ async fn run_once(
                 }
                 Source::Webhook(mut stream) => {
                     while let Some(envelope) = stream.next().await {
-                        if let Some(event) = pump_bridge.translate(envelope).await {
-                            pump_hub.publish(event);
+                        if let Some(event) = crate::bridge::events::translate_with_outbox(
+                            &pump_bridge,
+                            envelope,
+                            pump_hub.outbox(),
+                        )
+                        .await
+                        {
+                            pump_hub.publish_inbound(event);
                         }
                     }
                 }

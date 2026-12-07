@@ -25,7 +25,7 @@ use crate::{
     store::{SENT_CACHE_TTL, Store},
 };
 use qbridge_ob11::{Action, Call, Event, action::QuickOperation, quick_operation};
-use qbridge_qq::{Client, Envelope, UserOpenId};
+use qbridge_qq::{Client, Envelope, GroupOpenId, MemberOpenId, Peer, UserOpenId};
 use serde_json::{Map, Value, json};
 use std::{
     collections::HashMap,
@@ -417,8 +417,99 @@ impl Bridge {
         Ok(Value::Null)
     }
 
+    pub(crate) async fn post_message_operation(
+        &self,
+        context: &Map<String, Value>,
+        operation: &Map<String, Value>,
+    ) -> Result<(), ActionError> {
+        let calls = quick_operation::expand(self.self_id, context, operation)?
+            .into_iter()
+            .map(|(name, params)| Call::parse(name, params))
+            .collect::<Result<Vec<_>, _>>()?;
+        if calls.is_empty() {
+            return Ok(());
+        }
+        let unavailable = crate::store::Error::ReplyContextUnavailable;
+        let id = context
+            .get("message_id")
+            .and_then(Value::as_i64)
+            .and_then(|id| i32::try_from(id).ok())
+            .ok_or(unavailable)?;
+        let now = unix_now();
+        let message = self
+            .store
+            .message(id, now)
+            .await?
+            .ok_or(crate::store::Error::ReplyContextUnavailable)?;
+        let crate::store::CachedContent::Inbound { member, .. } = message.content else {
+            return Err(crate::store::Error::ReplyContextUnavailable.into());
+        };
+        let binding = QuickMessage {
+            peer: message.peer,
+            member,
+            group_id: context.get("group_id").and_then(Value::as_i64),
+            user_id: context
+                .get("user_id")
+                .and_then(Value::as_i64)
+                .ok_or(crate::store::Error::ReplyContextUnavailable)?,
+        };
+        let mut first_error = None;
+        for call in calls {
+            let result = match call.action {
+                Action::SendMsg(request) => {
+                    send::send_bound(self, request, now, Some(&binding)).await
+                }
+                Action::SetGroupKick(request) => {
+                    async {
+                        let (group, member) = binding.group_sender()?;
+                        self.qq
+                            .remove_group_members(
+                                group,
+                                std::slice::from_ref(member),
+                                request.reject_add_request || request.add_blacklist,
+                            )
+                            .await?;
+                        Ok(Value::Null)
+                    }
+                    .await
+                }
+                Action::SetGroupBan(request) => {
+                    async {
+                        let (group, member) = binding.group_sender()?;
+                        let operation =
+                            group::mute_operation(member.clone(), request.duration, now)?;
+                        self.qq.set_member_mute(group, &[operation]).await?;
+                        Ok(Value::Null)
+                    }
+                    .await
+                }
+                action => self.execute_action(action).await,
+            };
+            if let Err(error) = result {
+                first_error.get_or_insert(error);
+            }
+        }
+        first_error.map_or(Ok(()), Err)
+    }
+
     pub async fn translate(&self, envelope: Envelope) -> Option<Event> {
         events::translate(self, envelope).await
+    }
+}
+
+struct QuickMessage {
+    peer: Peer,
+    member: Option<MemberOpenId>,
+    group_id: Option<i64>,
+    user_id: i64,
+}
+
+impl QuickMessage {
+    fn group_sender(&self) -> Result<(&GroupOpenId, &MemberOpenId), ActionError> {
+        match (&self.peer, &self.member) {
+            (Peer::Group(group), Some(member)) => Ok((group, member)),
+            _ => Err(crate::store::Error::ReplyContextUnavailable.into()),
+        }
     }
 }
 

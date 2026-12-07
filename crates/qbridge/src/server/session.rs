@@ -31,7 +31,7 @@ impl Role {
         }
     }
 
-    fn accepts_events(self) -> bool {
+    pub(crate) fn accepts_events(self) -> bool {
         matches!(self, Self::Universal | Self::Event)
     }
 
