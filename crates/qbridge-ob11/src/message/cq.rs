@@ -105,15 +105,19 @@ pub(crate) fn parse(input: &str) -> Vec<(String, Map<String, Value>)> {
     let mut rest = input;
     while let Some(start) = rest.find("[CQ:") {
         let candidate = &rest[start + 4..];
-        let Some(end) = candidate.find(']') else {
+        let Some(end) = candidate.find(['[', ']']) else {
             break;
         };
+        if candidate.as_bytes()[end] == b'[' {
+            push_text(&mut parts, &rest[..start + 4 + end]);
+            rest = &candidate[end..];
+            continue;
+        }
         let inner = &candidate[..end];
         let mut fields = inner.split(',');
         let kind = fields.next().unwrap_or_default();
         let mut data = Map::new();
-        let valid = !inner.contains('[')
-            && valid_kind(kind)
+        let valid = valid_kind(kind)
             && fields.all(|field| match field.split_once('=') {
                 Some((key, value)) if valid_key(key) => {
                     data.insert(key.to_owned(), Value::String(unescape_param(value)));
@@ -126,8 +130,8 @@ pub(crate) fn parse(input: &str) -> Vec<(String, Map<String, Value>)> {
             parts.push((kind.to_owned(), data));
             rest = &candidate[end + 1..];
         } else {
-            push_text(&mut parts, &rest[..start + 4]);
-            rest = candidate;
+            push_text(&mut parts, &rest[..start + 4 + end + 1]);
+            rest = &candidate[end + 1..];
         }
     }
     push_text(&mut parts, rest);
