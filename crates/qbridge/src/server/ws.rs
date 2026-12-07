@@ -2,8 +2,12 @@
 
 use axum::extract::ws::Message as AxumMessage;
 use futures_util::{SinkExt, StreamExt};
-use tokio::net::TcpStream;
+use std::time::Duration;
+use tokio::{net::TcpStream, time::timeout};
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, tungstenite::Message};
+
+const WS_WRITE_TIMEOUT: Duration = Duration::from_secs(15);
+const WS_CLOSE_TIMEOUT: Duration = Duration::from_secs(3);
 
 pub enum Ws {
     Forward(Box<axum::extract::ws::WebSocket>),
@@ -13,14 +17,30 @@ pub enum Ws {
 impl Ws {
     pub async fn send_text(&mut self, text: &str) -> bool {
         let result = match self {
-            Self::Forward(socket) => socket
-                .send(AxumMessage::Text(text.to_owned().into()))
+            Self::Forward(socket) => {
+                match timeout(
+                    WS_WRITE_TIMEOUT,
+                    socket.send(AxumMessage::Text(text.to_owned().into())),
+                )
                 .await
-                .map_err(|error| error.to_string()),
-            Self::Reverse(socket) => socket
-                .send(Message::Text(text.to_owned().into()))
+                {
+                    Ok(Ok(())) => Ok(()),
+                    Ok(Err(error)) => Err(error.to_string()),
+                    Err(_) => Err("write timed out".into()),
+                }
+            }
+            Self::Reverse(socket) => {
+                match timeout(
+                    WS_WRITE_TIMEOUT,
+                    socket.send(Message::Text(text.to_owned().into())),
+                )
                 .await
-                .map_err(|error| qbridge_qq::diagnostics::websocket(&error)),
+                {
+                    Ok(Ok(())) => Ok(()),
+                    Ok(Err(error)) => Err(qbridge_qq::diagnostics::websocket(&error)),
+                    Err(_) => Err("write timed out".into()),
+                }
+            }
         };
         if let Err(reason) = result {
             tracing::warn!(reason, "OB11 WebSocket write failed");
@@ -37,11 +57,19 @@ impl Ws {
                     Ok(AxumMessage::Binary(bytes)) => bytes,
                     Ok(AxumMessage::Close(_)) => return None,
                     Ok(AxumMessage::Ping(payload)) => {
-                        if let Err(error) = socket.send(AxumMessage::Pong(payload)).await {
-                            tracing::warn!(reason = %error, "OB11 forward WebSocket pong failed");
-                            return None;
+                        match timeout(WS_WRITE_TIMEOUT, socket.send(AxumMessage::Pong(payload)))
+                            .await
+                        {
+                            Ok(Ok(())) => continue,
+                            Ok(Err(error)) => {
+                                tracing::warn!(reason = %error, "OB11 forward WebSocket pong failed");
+                                return None;
+                            }
+                            Err(_) => {
+                                tracing::warn!("OB11 forward WebSocket pong timed out");
+                                return None;
+                            }
                         }
-                        continue;
                     }
                     Ok(AxumMessage::Pong(_)) => continue,
                     Err(error) => {
@@ -54,11 +82,17 @@ impl Ws {
                     Ok(Message::Binary(bytes)) => bytes,
                     Ok(Message::Close(_)) => return None,
                     Ok(Message::Ping(payload)) => {
-                        if let Err(error) = socket.send(Message::Pong(payload)).await {
-                            tracing::warn!(reason = %qbridge_qq::diagnostics::websocket(&error), "OB11 reverse WebSocket pong failed");
-                            return None;
+                        match timeout(WS_WRITE_TIMEOUT, socket.send(Message::Pong(payload))).await {
+                            Ok(Ok(())) => continue,
+                            Ok(Err(error)) => {
+                                tracing::warn!(reason = %qbridge_qq::diagnostics::websocket(&error), "OB11 reverse WebSocket pong failed");
+                                return None;
+                            }
+                            Err(_) => {
+                                tracing::warn!("OB11 reverse WebSocket pong timed out");
+                                return None;
+                            }
                         }
-                        continue;
                     }
                     Ok(_) => continue,
                     Err(error) => {
@@ -79,10 +113,10 @@ impl Ws {
     pub async fn close(&mut self) {
         match self {
             Self::Forward(socket) => {
-                let _ = socket.close().await;
+                let _ = timeout(WS_CLOSE_TIMEOUT, socket.close()).await;
             }
             Self::Reverse(socket) => {
-                let _ = SinkExt::close(&mut **socket).await;
+                let _ = timeout(WS_CLOSE_TIMEOUT, SinkExt::close(&mut **socket)).await;
             }
         }
     }

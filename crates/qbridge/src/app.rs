@@ -140,12 +140,34 @@ async fn run_inner(
                     }
                     if let Err(error) = web_manager
                         .ensure(
-                            Some(web_cfg),
+                            Some(web_cfg.clone()),
                             false,
                             RuntimeState::Setup { last_error: None },
                         )
                         .await
                     {
+                        if web_manager.is_active() {
+                            let message =
+                                format!("无法切换 Web 面板监听地址 {}：{error}", web_cfg.bind);
+                            tracing::warn!(reason = %error, bind = %web_cfg.bind, "failed to rebind Web UI; keeping previous listener in recovery mode");
+                            last_error = Some(message.clone());
+                            web_manager
+                                .set_runtime(RuntimeState::Setup {
+                                    last_error: Some(message),
+                                })
+                                .await;
+                            match wait_for_setup_reload(&mut reload_rx, stop.as_ref()).await {
+                                Outcome::Stop => break Ok(()),
+                                Outcome::Restart(delay) => {
+                                    if sleep_or_stop(Duration::from_millis(delay), stop.as_ref())
+                                        .await
+                                    {
+                                        break Ok(());
+                                    }
+                                    continue;
+                                }
+                            }
+                        }
                         break Err(error);
                     }
                 } else {
@@ -272,6 +294,7 @@ fn load_resolved(config_path: &Path) -> Result<ResolvedConfig, ConfigLoadError> 
 
 struct ActiveWeb {
     bind: SocketAddr,
+    actual_bind: SocketAddr,
     state: WebState,
     cancel: CancellationToken,
     task: tokio::task::JoinHandle<()>,
@@ -340,15 +363,52 @@ impl WebManager {
             return Ok(());
         }
 
-        let (prev_token, prev_must_change) = match &self.active {
-            Some(active) => (
-                Some(active.state.token().await),
-                Some(active.state.must_change_password()),
-            ),
+        let prev = match &self.active {
+            Some(active) => Some((
+                active.bind,
+                active.actual_bind,
+                active.state.clone(),
+                active.state.token().await,
+                active.state.must_change_password(),
+            )),
+            None => None,
+        };
+
+        // 先尝试绑定新监听地址再停掉旧监听，避免端口冲突或非法地址把正在工作的 Web 面板一起停掉。
+        // 若同端口不同 IP（例如 127.0.0.1:8080 ↔ 0.0.0.0:8080）触发 AddrInUse，先停旧监听再重试；
+        // 仍失败时尽力恢复旧监听，确保 Web 恢复模式可用。
+        let listener = match TcpListener::bind(web_cfg.bind).await {
+            Ok(listener) => {
+                self.stop().await;
+                listener
+            }
+            Err(error)
+                if error.kind() == std::io::ErrorKind::AddrInUse
+                    && prev.as_ref().is_some_and(|(_, actual_bind, _, _, _)| {
+                        actual_bind.port() == web_cfg.bind.port()
+                    }) =>
+            {
+                self.stop().await;
+                match TcpListener::bind(web_cfg.bind).await {
+                    Ok(listener) => listener,
+                    Err(retry_err) => {
+                        if let Some((prev_bind, prev_actual, prev_state, _, _)) = prev
+                            && let Ok(restored) = TcpListener::bind(prev_actual).await
+                        {
+                            self.spawn_active(prev_bind, prev_actual, prev_state, restored);
+                        }
+                        return Err(retry_err.into());
+                    }
+                }
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let actual_bind = listener.local_addr()?;
+
+        let (prev_token, prev_must_change) = match prev {
+            Some((_, _, _, token, must_change)) => (Some(token), Some(must_change)),
             None => (None, None),
         };
-        self.stop().await;
-
         let token = if init_mode {
             prev_token
                 .or(configured_token)
@@ -360,9 +420,6 @@ impl WebManager {
         };
         let must_change_password = prev_must_change.unwrap_or(init_mode);
         let persist_session_token = init_mode || auto_generated;
-
-        let listener = TcpListener::bind(web_cfg.bind).await?;
-        let actual_bind = listener.local_addr()?;
         print_web_banner(
             actual_bind,
             init_mode,
@@ -381,6 +438,17 @@ impl WebManager {
         if let Some(logging) = &self.logging {
             state = state.with_logging(logging.clone());
         }
+        self.spawn_active(web_cfg.bind, actual_bind, state, listener);
+        Ok(())
+    }
+
+    fn spawn_active(
+        &mut self,
+        bind: SocketAddr,
+        actual_bind: SocketAddr,
+        state: WebState,
+        listener: TcpListener,
+    ) {
         let cancel = CancellationToken::new();
         let task = tokio::spawn({
             let state = state.clone();
@@ -392,12 +460,16 @@ impl WebManager {
             }
         });
         self.active = Some(ActiveWeb {
-            bind: web_cfg.bind,
+            bind,
+            actual_bind,
             state,
             cancel,
             task,
         });
-        Ok(())
+    }
+
+    fn is_active(&self) -> bool {
+        self.active.is_some()
     }
 
     async fn set_runtime(&self, runtime: RuntimeState) {

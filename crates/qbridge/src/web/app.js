@@ -235,7 +235,7 @@
       <div class="post-item grid sm:grid-cols-12 gap-2 items-center pt-3 border-t border-stone-100" data-i="${i}">
         <input type="text" data-k="url" value="${esc(p.url)}" placeholder="http://127.0.0.1:5701/"
           class="sm:col-span-5 h-9 px-3 rounded-lg border border-stone-300 font-mono text-xs" />
-        <input type="password" data-k="secret" placeholder="${esc(ph)}" autocomplete="new-password"
+        <input type="password" data-k="secret" value="${esc(p.newSecret || "")}" placeholder="${esc(ph)}" autocomplete="new-password"
           class="sm:col-span-4 h-9 px-3 rounded-lg border border-stone-300 text-xs" />
         <input type="number" min="1" data-k="timeout" value="${esc(p.timeout_ms || 5000)}" title="超时 ms"
           class="sm:col-span-2 h-9 px-2.5 rounded-lg border border-stone-300 font-mono text-xs" />
@@ -469,6 +469,7 @@
   });
 
   $("btn-save").addEventListener("click", async () => {
+    const prevBind = configResp && configResp.config && configResp.config.web ? configResp.config.web.bind : "";
     const dto = collectSettings();
     if (!dto.web.enabled && !confirm("关闭 Web 面板后将无法访问此页面，确定继续？")) return;
     const btn = $("btn-save");
@@ -478,6 +479,10 @@
       setDirty(false);
       if (!res.web_enabled) {
         toast("已保存，Web 面板即将关闭");
+        return;
+      }
+      if (res.web_bind && prevBind && res.web_bind !== prevBind) {
+        toast(`配置已保存，Web 面板地址已变更为 ${res.web_bind}，请通过新地址访问`);
         return;
       }
       toast("配置已保存，正在重载");

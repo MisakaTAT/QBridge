@@ -362,7 +362,7 @@ async fn change_password(
         )
             .into_response();
     }
-    let guard = state.config_write.clone().lock_owned().await;
+    let _guard = state.config_write.lock().await;
     let current = state.token.read().await.clone();
     if state.must_change_password() && constant_time_eq(new_password.as_bytes(), current.as_bytes())
     {
@@ -373,12 +373,11 @@ async fn change_password(
             .into_response();
     }
 
-    // 若配置文件已存在，同步持久化新密码到 [web].token。
+    // 若配置文件已存在，同步持久化新密码到 [web].token；锁保持到内存密码更新完成，避免并发交错。
     let path = state.config_path.clone();
     let web_bind = state.web_bind;
     let password_for_save = new_password.clone();
     let persisted = match tokio::task::spawn_blocking(move || {
-        let _guard = guard;
         let Some(mut config) = load_existing_config(&path).map_err(|error| error.to_string())?
         else {
             return Ok::<bool, String>(false);
@@ -528,7 +527,7 @@ async fn save_config(
     if let Some(response) = password_change_gate(&state) {
         return response;
     }
-    let guard = state.config_write.clone().lock_owned().await;
+    let _guard = state.config_write.lock().await;
     let current_token = state.token.read().await.clone();
     let (config, resolved) = match build_and_validate_config(&state, dto, &current_token).await {
         Ok(result) => result,
@@ -537,11 +536,7 @@ async fn save_config(
         }
     };
     let path = state.config_path.clone();
-    let saved = tokio::task::spawn_blocking(move || {
-        let _guard = guard;
-        config.save(&path)
-    })
-    .await;
+    let saved = tokio::task::spawn_blocking(move || config.save(&path)).await;
     match saved {
         Ok(Ok(())) => {}
         Ok(Err(error)) => {
@@ -855,6 +850,7 @@ async fn add_mapping(
                 .into_response(),
         },
         RuntimeState::Setup { .. } => {
+            let _guard = state.config_write.lock().await;
             let result = tokio::task::spawn_blocking(move || {
                 let mut mappings = CustomMappings::load(&mapping_file, self_id)?;
                 mappings.entries_mut(kind).insert(openid, request.id);
@@ -937,6 +933,7 @@ async fn delete_mapping(
                 .into_response(),
         },
         RuntimeState::Setup { .. } => {
+            let _guard = state.config_write.lock().await;
             let result = tokio::task::spawn_blocking(move || {
                 let mut mappings = CustomMappings::load(&mapping_file, self_id)?;
                 kind.validate_openid(&openid)?;
