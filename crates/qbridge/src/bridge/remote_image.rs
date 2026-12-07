@@ -117,8 +117,10 @@ pub(super) fn host_for_log(url: &str) -> String {
 }
 
 fn client_builder(proxy: Option<reqwest::Proxy>) -> reqwest::ClientBuilder {
+    // 图片本身已是压缩格式；关闭 gzip 以保留 Content-Length，方便按实际大小预占内存预算。
     let builder = Client::builder()
         .no_proxy()
+        .no_gzip()
         .timeout(REQUEST_TIMEOUT)
         .redirect(redirect::Policy::none());
     match proxy {
