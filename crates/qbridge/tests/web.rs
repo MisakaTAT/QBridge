@@ -188,6 +188,22 @@ async fn serves_offline_tailwind_and_enforces_initial_password_change() {
     let html = index.text().await.unwrap();
     assert!(html.contains("/assets/app.css"));
     assert!(html.contains("/assets/app.js"));
+    for asset in ["/assets/app.css", "/assets/app.js"] {
+        let url = html
+            .split('"')
+            .find(|part| part.starts_with(&format!("{asset}?v=")))
+            .expect("asset URL includes a content fingerprint");
+        let contents = client
+            .get(server.url(url))
+            .send()
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        use sha1::{Digest, Sha1};
+        assert_eq!(url, format!("{asset}?v={:x}", Sha1::digest(contents)));
+    }
 
     let css = client
         .get(server.url("/assets/app.css"))

@@ -24,7 +24,7 @@ use std::{
     net::SocketAddr,
     path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, LazyLock,
         atomic::{AtomicBool, Ordering},
     },
     time::{SystemTime, UNIX_EPOCH},
@@ -39,6 +39,19 @@ const INDEX_HTML: &str = include_str!("index.html");
 const APP_CSS: &str = include_str!("app.css");
 const APP_JS: &str = include_str!("app.js");
 const MIN_PASSWORD_LEN: usize = 6;
+static CSS_VERSION: LazyLock<String> = LazyLock::new(|| format!("{:x}", Sha1::digest(APP_CSS)));
+static JS_VERSION: LazyLock<String> = LazyLock::new(|| format!("{:x}", Sha1::digest(APP_JS)));
+static VERSIONED_INDEX: LazyLock<String> = LazyLock::new(|| {
+    INDEX_HTML
+        .replace(
+            "/assets/app.css",
+            &format!("/assets/app.css?v={}", *CSS_VERSION),
+        )
+        .replace(
+            "/assets/app.js",
+            &format!("/assets/app.js?v={}", *JS_VERSION),
+        )
+});
 
 /// 生成随机初始密码（Unix 读取 `/dev/urandom`，其他平台使用高熵哈希回退）。
 pub fn generate_token() -> String {
@@ -258,28 +271,47 @@ fn password_change_gate(state: &WebState) -> Option<Response> {
 }
 
 async fn index() -> Response {
-    ([(header::CACHE_CONTROL, "no-store")], Html(INDEX_HTML)).into_response()
+    (
+        [(header::CACHE_CONTROL, "no-store")],
+        Html(VERSIONED_INDEX.as_str()),
+    )
+        .into_response()
 }
 
-async fn app_css_asset() -> Response {
+#[derive(Deserialize)]
+struct AssetQuery {
+    v: Option<String>,
+}
+
+impl AssetQuery {
+    fn cache_control(&self, version: &str) -> &'static str {
+        if self.v.as_deref() == Some(version) {
+            "public, max-age=31536000, immutable"
+        } else {
+            "no-cache"
+        }
+    }
+}
+
+async fn app_css_asset(Query(query): Query<AssetQuery>) -> Response {
     (
         [
             (header::CONTENT_TYPE, "text/css; charset=utf-8"),
-            (header::CACHE_CONTROL, "public, max-age=86400"),
+            (header::CACHE_CONTROL, query.cache_control(&CSS_VERSION)),
         ],
         APP_CSS,
     )
         .into_response()
 }
 
-async fn app_js_asset() -> Response {
+async fn app_js_asset(Query(query): Query<AssetQuery>) -> Response {
     (
         [
             (
                 header::CONTENT_TYPE,
                 "application/javascript; charset=utf-8",
             ),
-            (header::CACHE_CONTROL, "public, max-age=86400"),
+            (header::CACHE_CONTROL, query.cache_control(&JS_VERSION)),
         ],
         APP_JS,
     )
