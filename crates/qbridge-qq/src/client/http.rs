@@ -102,7 +102,7 @@ impl Client {
             parse_response_body(&bytes, status)
         };
         if status == reqwest::StatusCode::UNAUTHORIZED {
-            self.invalidate_token().await;
+            self.invalidate_token(&token).await;
             let (code, message, trace_id) = error_body(parsed, header_trace_id);
             return Err(Error::auth(format_auth_detail(
                 status.as_u16(),
@@ -123,7 +123,7 @@ impl Client {
                     trace_id,
                 });
             }
-            self.invalidate_token().await;
+            self.invalidate_token(&token).await;
             return Err(Error::auth(format_auth_detail(
                 status.as_u16(),
                 code,
@@ -149,7 +149,7 @@ impl Client {
             && code != 0
         {
             if token_invalid(code) {
-                self.invalidate_token().await;
+                self.invalidate_token(&token).await;
             }
             return Err(Error::Api {
                 http_status: status.as_u16(),

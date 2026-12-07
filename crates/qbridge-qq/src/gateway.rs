@@ -224,7 +224,12 @@ struct DiscoveredGateway {
 }
 
 async fn discover_gateway(client: &Client) -> Result<DiscoveredGateway, Failure> {
-    match client.gateway_bot().await {
+    let had_cached_token = client.has_cached_token().await;
+    let bot_result = match client.gateway_bot().await {
+        Err(Error::Auth(_)) if had_cached_token => client.gateway_bot().await,
+        other => other,
+    };
+    match bot_result {
         Ok(bot) => {
             let url = validate_gateway_url(&bot.url).map_err(Failure::Fatal)?;
             let max_concurrency = bot
@@ -242,10 +247,12 @@ async fn discover_gateway(client: &Client) -> Result<DiscoveredGateway, Failure>
         Err(Error::Api {
             http_status: 404, ..
         }) => {
-            let raw_url = client
-                .gateway_url()
-                .await
-                .map_err(|error| client_failure(error, "GET /gateway"))?;
+            let had_cached_token = client.has_cached_token().await;
+            let raw_url = match client.gateway_url().await {
+                Err(Error::Auth(_)) if had_cached_token => client.gateway_url().await,
+                other => other,
+            }
+            .map_err(|error| client_failure(error, "GET /gateway"))?;
             let url = validate_gateway_url(&raw_url).map_err(Failure::Fatal)?;
             Ok(DiscoveredGateway {
                 url,
@@ -300,10 +307,16 @@ impl IdentifyLimiter {
     }
 
     async fn acquire(&self, cancel: &CancellationToken) -> bool {
+        if cancel.is_cancelled() {
+            return false;
+        }
         if self.delay.is_zero() {
-            return !cancel.is_cancelled();
+            return true;
         }
         let mut window = self.window.lock().await;
+        if cancel.is_cancelled() {
+            return false;
+        }
         let now = Instant::now();
         if window.used == 0 || now >= window.until {
             window.used = 1;
@@ -643,7 +656,7 @@ async fn run_once(
     let mut heartbeat: Option<JoinHandle<()>> = None;
     let mut hello = false;
     let mut ready = false;
-    let mut last_seq = sequence.load(Ordering::Acquire);
+    let mut last_seq = session.as_ref().map(|s| s.seq);
     let deadline = tokio::time::sleep(config.ready_timeout);
     tokio::pin!(deadline);
 
@@ -725,6 +738,10 @@ async fn run_once(
                                 {
                                     break Err(reconnect(writer_stopped((&mut writer).await), ready));
                                 }
+                                // 排队等待 IdentifyLimiter 耗时不计入鉴权后的 READY 超时窗口。
+                                deadline
+                                    .as_mut()
+                                    .reset(Instant::now() + config.ready_timeout);
                                 heartbeat = Some(spawn_heartbeat(
                                     interval,
                                     control_tx.clone(),
@@ -758,15 +775,16 @@ async fn run_once(
                             }
                             Some(0) => {
                                 let seq = payload.get("s").and_then(Value::as_u64);
-                                if let Some(seq) = seq
-                                    && seq <= last_seq
-                                {
-                                    continue;
-                                }
                                 let event_type = payload
                                     .get("t")
                                     .and_then(Value::as_str)
                                     .unwrap_or_default();
+                                if event_type != "READY"
+                                    && let (Some(seq), Some(prev)) = (seq, last_seq)
+                                    && seq <= prev
+                                {
+                                    continue;
+                                }
                                 let data = payload.get("d").cloned().unwrap_or(Value::Null);
                                 if event_type == "READY" {
                                     let session_id = data
@@ -784,6 +802,7 @@ async fn run_once(
                                         intents: config.intents.bits(),
                                         shard_count: shard.count,
                                     };
+                                    last_seq = seq;
                                     checkpoint.activate(session_id, None).await;
                                     *session = Some(new_session);
                                     ready = true;
@@ -801,7 +820,7 @@ async fn run_once(
                                     );
                                 }
                                 if let Some(seq) = seq {
-                                    last_seq = seq;
+                                    last_seq = Some(seq);
                                     sequence.store(seq, Ordering::Release);
                                     if let Some(current) = session.as_mut() {
                                         current.seq = seq;
@@ -897,10 +916,9 @@ fn spawn_heartbeat(
             tokio::select! {
                 _ = cancel.cancelled() => break,
                 _ = ticker.tick() => {
-                    if backpressured.load(Ordering::Acquire) {
-                        continue;
-                    }
-                    if ack_pending.swap(true, Ordering::AcqRel) {
+                    // 下游背压时读取循环暂停，无法及时收 op=11 ACK，此时跳过超时判死但仍继续发心跳保活。
+                    let is_backpressured = backpressured.load(Ordering::Acquire);
+                    if !is_backpressured && ack_pending.swap(true, Ordering::AcqRel) {
                         let _ = fail.send("gateway heartbeat acknowledgement timed out").await;
                         break;
                     }

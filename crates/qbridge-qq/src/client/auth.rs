@@ -136,7 +136,21 @@ impl Client {
         Ok((response.access_token, response.expires_in))
     }
 
-    pub(super) async fn invalidate_token(&self) {
-        *self.token.lock().await = None;
+    pub(crate) async fn has_cached_token(&self) -> bool {
+        self.token
+            .lock()
+            .await
+            .as_ref()
+            .is_some_and(|token| token.deadline > Instant::now())
+    }
+
+    pub(super) async fn invalidate_token(&self, failed_token: &str) {
+        let mut cached = self.token.lock().await;
+        if cached
+            .as_ref()
+            .is_some_and(|token| token.value == failed_token)
+        {
+            *cached = None;
+        }
     }
 }
