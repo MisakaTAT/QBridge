@@ -469,7 +469,7 @@
   });
 
   $("btn-save").addEventListener("click", async () => {
-    const prevBind = configResp && configResp.config && configResp.config.web ? configResp.config.web.bind : "";
+    const prevBind = configResp?.config?.web?.bind;
     const dto = collectSettings();
     if (!dto.web.enabled && !confirm("关闭 Web 面板后将无法访问此页面，确定继续？")) return;
     const btn = $("btn-save");
@@ -481,12 +481,9 @@
         toast("已保存，Web 面板即将关闭");
         return;
       }
-      if (res.web_bind && prevBind && res.web_bind !== prevBind) {
-        toast(`配置已保存，Web 面板地址已变更为 ${res.web_bind}，请通过新地址访问`);
-        return;
-      }
       toast("配置已保存，正在重载");
-      await waitForReload();
+      const pendingBind = res.web_bind !== prevBind ? res.web_bind : undefined;
+      await waitForReload(pendingBind);
     } catch (err) {
       if (err instanceof Unauthorized) return toLogin("密码已失效，请重新登录。");
       if (err.saved) {
@@ -500,14 +497,25 @@
     }
   });
 
-  async function waitForReload() {
+  async function waitForReload(pendingBind) {
     for (let i = 0; i < 16; i++) {
       await sleep(i === 0 ? 500 : 400);
       try {
         const s = await api("/api/status");
-        if (s.mode === "running" || s.last_error) break;
+        if (s.last_error) {
+          toast(s.last_error, true);
+          break;
+        }
+        if (s.mode === "running" && (!pendingBind || s.web_bind === pendingBind)) break;
+        if (pendingBind && i === 15 && s.mode === "running") {
+          toast(`Web 面板当前监听 ${s.web_bind}`);
+        }
       } catch (err) {
         if (err instanceof Unauthorized) return toLogin("密码已更新，请重新登录。");
+        if (pendingBind && i === 15) {
+          toast(`旧地址不可达，请尝试新配置地址 ${pendingBind} 并检查运行状态`, true);
+          return;
+        }
       }
     }
     try { await loadAll(); } catch (err) { loadError(err); }

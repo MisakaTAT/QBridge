@@ -354,6 +354,7 @@ impl WebManager {
         if let Some(active) = &self.active
             && active.bind == web_cfg.bind
         {
+            let _guard = self.config_write.lock().await;
             if !init_mode && let Some(token) = configured_token {
                 active.state.set_token(token).await;
                 active.state.set_must_change_password(false);
@@ -473,15 +474,22 @@ impl WebManager {
     }
 
     async fn set_runtime(&self, runtime: RuntimeState) {
+        let _guard = self.config_write.lock().await;
         if let Some(active) = &self.active {
             active.state.set_runtime(runtime).await;
         }
     }
 
     async fn stop(&mut self) {
-        if let Some(active) = self.active.take() {
+        if let Some(mut active) = self.active.take() {
             active.cancel.cancel();
-            let _ = tokio::time::timeout(Duration::from_secs(5), active.task).await;
+            if tokio::time::timeout(Duration::from_secs(5), &mut active.task)
+                .await
+                .is_err()
+            {
+                active.task.abort();
+                let _ = active.task.await;
+            }
         }
     }
 }
@@ -590,6 +598,7 @@ async fn run_once(
     web_manager: &WebManager,
     web_reload_rx: &mut mpsc::Receiver<u64>,
 ) -> Result<Outcome, AppError> {
+    let config_guard = web_manager.config_write.lock().await;
     let store = Store::open_with_identity(
         &config.storage_path,
         &config.qq.app_id,
@@ -761,13 +770,17 @@ async fn run_once(
             }
         }
     });
-    web_manager
-        .set_runtime(RuntimeState::Running {
-            bridge: bridge.clone(),
-            hub: hub.clone(),
-            mapping_file: config.mapping_file.clone(),
-        })
-        .await;
+    if let Some(active) = &web_manager.active {
+        active
+            .state
+            .set_runtime(RuntimeState::Running {
+                bridge: bridge.clone(),
+                hub: hub.clone(),
+                mapping_file: config.mapping_file.clone(),
+            })
+            .await;
+    }
+    drop(config_guard);
     hub.publish_lifecycle(LifecycleType::Enable);
 
     let outcome = tokio::select! {
@@ -970,6 +983,61 @@ pub async fn healthcheck(config_path: &Path) -> Result<(), AppError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn web_rebind_preserves_old_listener_on_conflict_and_reports_actual_address() {
+        let directory = tempfile::tempdir().unwrap();
+        let (reload, _receiver) = mpsc::channel(1);
+        let mut manager =
+            WebManager::new(directory.path().join("test.toml"), None, None, reload, None);
+        let unassigned = "127.0.0.1:0".parse().unwrap();
+        let occupied = TcpListener::bind(unassigned).await.unwrap();
+        let blocked_address = occupied.local_addr().unwrap();
+        let config = |bind| {
+            Some(ResolvedWeb {
+                enabled: true,
+                bind,
+                token: Some("test-password".into()),
+            })
+        };
+        let setup = || RuntimeState::Setup { last_error: None };
+        manager
+            .ensure(config(unassigned), false, setup())
+            .await
+            .unwrap();
+        let old_address = manager.active.as_ref().unwrap().actual_bind;
+        let client = reqwest::Client::new();
+        assert!(
+            manager
+                .ensure(config(blocked_address), false, setup())
+                .await
+                .is_err()
+        );
+        let health: Value = client
+            .get(format!("http://{old_address}/api/health"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(health["web_bind"], old_address.to_string());
+        drop(occupied);
+        manager
+            .ensure(config(blocked_address), false, setup())
+            .await
+            .unwrap();
+        let health: Value = client
+            .get(format!("http://{blocked_address}/api/health"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(health["web_bind"], blocked_address.to_string());
+        manager.stop().await;
+    }
 
     #[test]
     fn probe_addr_maps_unspecified_ips_to_loopback() {

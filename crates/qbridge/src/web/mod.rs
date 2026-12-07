@@ -2,6 +2,9 @@
 
 pub mod dto;
 
+#[cfg(test)]
+mod tests;
+
 use crate::{
     bridge::Bridge,
     config::{Config, Error as ConfigError, LogLevel, Secret, WebConfig},
@@ -327,6 +330,7 @@ async fn health(State(state): State<WebState>) -> Json<Value> {
         "ok": true,
         "version": crate::VERSION,
         "mode": mode,
+        "web_bind": state.web_bind.to_string(),
         "must_change_password": state.must_change_password(),
     }))
 }
@@ -342,6 +346,7 @@ async fn status(State(state): State<WebState>, headers: HeaderMap) -> Response {
         RuntimeState::Setup { last_error } => Json(json!({
             "version": crate::VERSION,
             "mode": "setup",
+            "web_bind": state.web_bind.to_string(),
             "config_path": state.config_path.display().to_string(),
             "config_exists": config_exists,
             "must_change_password": must_change_password,
@@ -358,6 +363,7 @@ async fn status(State(state): State<WebState>, headers: HeaderMap) -> Response {
             Json(json!({
                 "version": crate::VERSION,
                 "mode": "running",
+                "web_bind": state.web_bind.to_string(),
                 "config_path": state.config_path.display().to_string(),
                 "config_exists": config_exists,
                 "must_change_password": must_change_password,
@@ -383,9 +389,44 @@ async fn change_password(
     headers: HeaderMap,
     Json(request): Json<ChangePasswordRequest>,
 ) -> Response {
+    config_mutation(state, headers, false, |state| {
+        persist_password(state, request)
+    })
+    .await
+}
+
+async fn config_mutation<F, Fut>(
+    state: WebState,
+    headers: HeaderMap,
+    require_changed_password: bool,
+    operation: F,
+) -> Response
+where
+    F: FnOnce(WebState) -> Fut + Send + 'static,
+    Fut: Future<Output = Response> + Send + 'static,
+{
     if let Some(response) = authorize(&state, &headers).await {
         return response;
     }
+    let guard = state.config_write.clone().lock_owned().await;
+    if let Some(response) = authorize(&state, &headers).await {
+        return response;
+    }
+    if require_changed_password && let Some(response) = password_change_gate(&state) {
+        return response;
+    }
+    match tokio::spawn(async move {
+        let _guard = guard;
+        operation(state).await
+    })
+    .await
+    {
+        Ok(response) => response,
+        Err(error) => internal_error(error),
+    }
+}
+
+async fn persist_password(state: WebState, request: ChangePasswordRequest) -> Response {
     let new_password = request.new_password.trim().to_owned();
     if new_password.len() < MIN_PASSWORD_LEN {
         return (
@@ -394,7 +435,6 @@ async fn change_password(
         )
             .into_response();
     }
-    let _guard = state.config_write.lock().await;
     let current = state.token.read().await.clone();
     if state.must_change_password() && constant_time_eq(new_password.as_bytes(), current.as_bytes())
     {
@@ -405,7 +445,7 @@ async fn change_password(
             .into_response();
     }
 
-    // 若配置文件已存在，同步持久化新密码到 [web].token；锁保持到内存密码更新完成，避免并发交错。
+    // 若配置文件已存在，同步持久化新密码到 [web].token。
     let path = state.config_path.clone();
     let web_bind = state.web_bind;
     let password_for_save = new_password.clone();
@@ -553,13 +593,10 @@ async fn save_config(
     headers: HeaderMap,
     Json(dto): Json<ConfigDto>,
 ) -> Response {
-    if let Some(response) = authorize(&state, &headers).await {
-        return response;
-    }
-    if let Some(response) = password_change_gate(&state) {
-        return response;
-    }
-    let _guard = state.config_write.lock().await;
+    config_mutation(state, headers, true, |state| persist_config(state, dto)).await
+}
+
+async fn persist_config(state: WebState, dto: ConfigDto) -> Response {
     let current_token = state.token.read().await.clone();
     let (config, resolved) = match build_and_validate_config(&state, dto, &current_token).await {
         Ok(result) => result,
@@ -830,12 +867,10 @@ async fn add_mapping(
     headers: HeaderMap,
     Json(request): Json<MappingUpsertRequest>,
 ) -> Response {
-    if let Some(response) = authorize(&state, &headers).await {
-        return response;
-    }
-    if let Some(response) = password_change_gate(&state) {
-        return response;
-    }
+    config_mutation(state, headers, true, |state| upsert_mapping(state, request)).await
+}
+
+async fn upsert_mapping(state: WebState, request: MappingUpsertRequest) -> Response {
     let Some(kind) = parse_mapping_kind(&request.kind) else {
         return invalid_kind_response();
     };
@@ -882,7 +917,6 @@ async fn add_mapping(
                 .into_response(),
         },
         RuntimeState::Setup { .. } => {
-            let _guard = state.config_write.lock().await;
             let result = tokio::task::spawn_blocking(move || {
                 let mut mappings = CustomMappings::load(&mapping_file, self_id)?;
                 mappings.entries_mut(kind).insert(openid, request.id);
@@ -913,12 +947,10 @@ async fn delete_mapping(
     headers: HeaderMap,
     Json(request): Json<MappingDeleteRequest>,
 ) -> Response {
-    if let Some(response) = authorize(&state, &headers).await {
-        return response;
-    }
-    if let Some(response) = password_change_gate(&state) {
-        return response;
-    }
+    config_mutation(state, headers, true, |state| remove_mapping(state, request)).await
+}
+
+async fn remove_mapping(state: WebState, request: MappingDeleteRequest) -> Response {
     let Some(kind) = parse_mapping_kind(&request.kind) else {
         return invalid_kind_response();
     };
@@ -965,7 +997,6 @@ async fn delete_mapping(
                 .into_response(),
         },
         RuntimeState::Setup { .. } => {
-            let _guard = state.config_write.lock().await;
             let result = tokio::task::spawn_blocking(move || {
                 let mut mappings = CustomMappings::load(&mapping_file, self_id)?;
                 kind.validate_openid(&openid)?;
