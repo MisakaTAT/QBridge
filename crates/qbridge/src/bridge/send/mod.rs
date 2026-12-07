@@ -1,5 +1,11 @@
 //! 发送流程：plan → resolve → deliver → record。
 
+mod group_code;
+mod stream;
+mod upload;
+
+pub(super) use upload::{file_info, parse_file_uri};
+
 use crate::{
     bridge::{
         Bridge, forward, group, markdown, markdown_image,
@@ -12,10 +18,11 @@ use crate::{
     error::{ActionError, NotFoundKind, UnsupportedKind},
     store::IdentityKind,
 };
-use base64::{Engine, engine::general_purpose::STANDARD};
 use qbridge_ob11::{AtTarget, Message, Segment, Target, action::SendMsg};
-use qbridge_qq::{Keyboard, Markdown, Peer, StreamRequest, UserOpenId, limits};
-use serde_json::{Map, Value, json};
+use qbridge_qq::{Keyboard, Markdown, Peer, UserOpenId};
+use serde_json::{Value, json};
+
+const MAX_PASSIVE_FALLBACK_ATTEMPTS: usize = 3;
 
 pub async fn send(bridge: &Bridge, request: SendMsg, now: i64) -> Result<Value, ActionError> {
     for segment in &request.message.0 {
@@ -60,7 +67,7 @@ async fn prepare_actions(
     for mut segment in message.0 {
         match &mut segment {
             Segment::Other { kind, data } if kind == "set_group" => {
-                run_group_code(bridge, target, data, now).await?;
+                group_code::run(bridge, target, data, now).await?;
             }
             Segment::Other { kind, .. } if kind == "member" => {}
             Segment::Node(node) => {
@@ -71,213 +78,6 @@ async fn prepare_actions(
         }
     }
     Ok(Message(kept))
-}
-
-async fn run_group_code(
-    bridge: &Bridge,
-    target: Target,
-    data: &Map<String, Value>,
-    now: i64,
-) -> Result<(), ActionError> {
-    let action = data
-        .get("action")
-        .and_then(Value::as_str)
-        .ok_or_else(|| ActionError::BadParam("set_group action is required".into()))?;
-    let group_id = match target {
-        Target::Group(id) if !data.contains_key("group_id") => id,
-        _ => integer_param(data, "group_id")?,
-    };
-    let mut params = Map::new();
-    params.insert("group_id".into(), group_id.into());
-    match action {
-        "ban" => {
-            let duration = match data.get("duration") {
-                None => 0,
-                Some(value) => qbridge_ob11::lenient::uint(value).map_err(|error| {
-                    ActionError::BadParam(format!("set_group duration: {error}"))
-                })?,
-            };
-            crate::bridge::group::ban(
-                bridge,
-                qbridge_ob11::action::SetGroupBan {
-                    group_id,
-                    user_id: integer_param(data, "user_id")?,
-                    duration,
-                },
-                now,
-            )
-            .await
-            .map(|_| ())
-        }
-        "kick" => {
-            add_user_ids(&mut params, data)?;
-            params.insert(
-                "add_blacklist".into(),
-                bool_param(data, "add_blacklist")?.into(),
-            );
-            crate::bridge::group::kick(
-                bridge,
-                qbridge_ob11::action::SetGroupKick {
-                    group_id,
-                    user_id: integer_param(data, "user_id")?,
-                    reject_add_request: false,
-                    add_blacklist: bool_param(data, "add_blacklist")?,
-                },
-            )
-            .await
-            .map(|_| ())
-        }
-        "blacklist_add" | "blacklist_del" => {
-            params.insert(
-                "op".into(),
-                (if action == "blacklist_add" {
-                    "add"
-                } else {
-                    "del"
-                })
-                .into(),
-            );
-            add_user_ids(&mut params, data)?;
-            let group = crate::bridge::group::group_openid(bridge, group_id).await?;
-            let ids = params
-                .get("user_ids")
-                .and_then(Value::as_array)
-                .ok_or_else(|| ActionError::BadParam("user_ids is required".into()))?;
-            let mut members = Vec::with_capacity(ids.len());
-            for id in ids {
-                let id = id
-                    .as_i64()
-                    .ok_or_else(|| ActionError::BadParam("user_ids must be integers".into()))?;
-                members.push(crate::bridge::group::member_openid(bridge, id).await?);
-            }
-            Ok(bridge
-                .qq
-                .update_group_blacklist(
-                    &group,
-                    if action == "blacklist_add" {
-                        "add"
-                    } else {
-                        "del"
-                    },
-                    &members,
-                )
-                .await
-                .map(|_| ())?)
-        }
-        "add_request" => {
-            let user_id = integer_param(data, "user_id")?;
-            let request_id = data
-                .get("flag")
-                .and_then(Value::as_str)
-                .filter(|flag| !flag.is_empty())
-                .ok_or_else(|| {
-                    ActionError::BadParam("set_group add_request requires flag".into())
-                })?;
-            params.insert("user_id".into(), user_id.into());
-            params.insert("sub_type".into(), Value::String("add".into()));
-            params.insert(
-                "flag".into(),
-                Value::String(crate::bridge::group::join_flag(
-                    group_id, user_id, request_id,
-                )),
-            );
-            params.insert("approve".into(), bool_param(data, "approve")?.into());
-            params.insert(
-                "reason".into(),
-                data.get("reason").cloned().unwrap_or_else(|| "".into()),
-            );
-            crate::bridge::group::add_request(
-                bridge,
-                qbridge_ob11::action::SetGroupAddRequest {
-                    flag: params
-                        .get("flag")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default()
-                        .to_owned(),
-                    sub_type: "add".into(),
-                    approve: bool_param(data, "approve")?,
-                    reason: data
-                        .get("reason")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default()
-                        .to_owned(),
-                },
-            )
-            .await
-            .map(|_| ())
-        }
-        "strategy_execute" | "strategy_delete" => {
-            params.insert(
-                "strategy_id".into(),
-                data.get("strategy_id").cloned().unwrap_or(Value::Null),
-            );
-            let strategy_id = data
-                .get("strategy_id")
-                .and_then(Value::as_str)
-                .filter(|id| !id.is_empty())
-                .ok_or_else(|| ActionError::BadParam("strategy_id is required".into()))?;
-            if action == "strategy_execute" {
-                Ok(bridge.qq.join_strategy_execute(strategy_id).await?)
-            } else {
-                Ok(bridge.qq.join_strategy_delete(strategy_id).await?)
-            }
-        }
-        "whole_ban" => Err(ActionError::Unsupported(
-            crate::error::UnsupportedKind::Action,
-        )),
-        _ => Err(ActionError::BadParam(format!(
-            "unknown set_group action {action}"
-        ))),
-    }
-}
-
-fn integer_param(data: &Map<String, Value>, key: &str) -> Result<i64, ActionError> {
-    data.get(key)
-        .and_then(Value::as_i64)
-        .or_else(|| {
-            data.get(key)
-                .and_then(Value::as_str)
-                .and_then(|value| value.parse().ok())
-        })
-        .ok_or_else(|| ActionError::BadParam(format!("set_group requires integer {key}")))
-}
-
-fn bool_param(data: &Map<String, Value>, key: &str) -> Result<bool, ActionError> {
-    match data.get(key) {
-        None => Ok(false),
-        Some(Value::Bool(value)) => Ok(*value),
-        Some(Value::String(value)) if value == "true" => Ok(true),
-        Some(Value::String(value)) if value == "false" => Ok(false),
-        _ => Err(ActionError::BadParam(format!(
-            "set_group {key} must be boolean"
-        ))),
-    }
-}
-
-fn add_user_ids(
-    params: &mut Map<String, Value>,
-    data: &Map<String, Value>,
-) -> Result<(), ActionError> {
-    let mut ids = Vec::new();
-    if data.contains_key("user_id") {
-        ids.push(integer_param(data, "user_id")?);
-    }
-    if let Some(text) = data.get("user_ids").and_then(Value::as_str) {
-        for part in text.split(',') {
-            if !part.is_empty() {
-                ids.push(part.parse().map_err(|error| {
-                    ActionError::BadParam(format!("user_ids must be integers: {error}"))
-                })?);
-            }
-        }
-    }
-    if ids.is_empty() || ids.len() > 20 {
-        return Err(ActionError::BadParam(
-            "set_group requires 1 to 20 users".into(),
-        ));
-    }
-    params.insert("user_ids".into(), ids.into());
-    Ok(())
 }
 
 struct Resolved {
@@ -534,103 +334,16 @@ async fn deliver(
     now: i64,
 ) -> Result<i32, ActionError> {
     if let ResolvedBody::Stream { state, text } = resolved.body {
-        let Peer::User(user) = &resolved.peer else {
-            return Err(ActionError::Unsupported(
-                crate::error::UnsupportedKind::MessageCombination,
-            ));
-        };
-        let key = user;
-        let user_lock = bridge.streams.lock_user(key).await;
-        let _stream_guard = user_lock.lock().await;
-        let (stream_msg_id, index, msg_id, msg_seq, content_raw, local_id) = match state {
-            StreamState::Start => {
-                if resolved.active {
-                    return Err(ActionError::BadParam(
-                        "stream start requires a passive msg_id".into(),
-                    ));
-                }
-                let context = bridge
-                    .store
-                    .reserve_reply(&resolved.peer, resolved.reply_inbound, now)
-                    .await?;
-                (
-                    None,
-                    0,
-                    Some(context.official_id.clone()),
-                    Some(context.sequence),
-                    text,
-                    None,
-                )
-            }
-            StreamState::Mid | StreamState::Finish => {
-                let progress = bridge
-                    .streams
-                    .get_valid(key, now, bridge.cache.stream_ttl_secs)
-                    .await
-                    .ok_or_else(|| {
-                        ActionError::BadParam("stream mid/finish without a started stream".into())
-                    })?;
-                let content = format!("{}{}", progress.text, text);
-                (
-                    Some(progress.id),
-                    progress.index + 1,
-                    progress.msg_id,
-                    progress.msg_seq,
-                    content,
-                    Some(progress.local_id),
-                )
-            }
-        };
-        let base_stream_id = stream_msg_id.clone();
-        let request = StreamRequest {
-            input_mode: (state == StreamState::Start).then(|| "replace".into()),
-            input_state: if state == StreamState::Finish { 10 } else { 1 },
-            index,
-            content_type: "text".into(),
-            content_raw: content_raw.clone(),
-            stream_msg_id,
-            msg_id,
-            msg_seq,
-        };
-        let sent = bridge.qq.send_stream(user, &request).await?;
-        let resolved_stream_id = if !sent.id.is_empty() {
-            sent.id.clone()
-        } else if let Some(existing) = base_stream_id.clone() {
-            existing
-        } else {
-            return Err(ActionError::SendOutcomeUnknown);
-        };
-        let stream_message = stream_cache_message(&content_raw);
-        let (local_id, cached) = match local_id {
-            Some(local_id) => {
-                let cached = update_record(bridge, local_id, &sent, &stream_message, now).await;
-                (local_id, cached)
-            }
-            None => (
-                record(bridge, &resolved.peer, &sent, &stream_message, now).await?,
-                Ok(()),
-            ),
-        };
-        if state == StreamState::Finish {
-            bridge.streams.remove(key).await;
-        } else {
-            bridge
-                .streams
-                .set(
-                    key,
-                    crate::bridge::StreamProgress {
-                        id: base_stream_id.unwrap_or(resolved_stream_id),
-                        index,
-                        msg_id: request.msg_id,
-                        msg_seq: request.msg_seq,
-                        text: content_raw,
-                        local_id,
-                        updated_at: now,
-                    },
-                )
-                .await;
-        }
-        return cached.map(|()| local_id);
+        return stream::deliver(
+            bridge,
+            &resolved.peer,
+            state,
+            text,
+            resolved.active,
+            resolved.reply_inbound,
+            now,
+        )
+        .await;
     }
     let cache_message = !matches!(&resolved.body, ResolvedBody::InputNotify { .. });
     let mut used_materials = Vec::new();
@@ -641,7 +354,7 @@ async fn deliver(
             mut text,
             has_caption,
         } => {
-            let result = upload(bridge, &resolved.peer, &media).await;
+            let result = upload::upload(bridge, &resolved.peer, &media).await;
             match result {
                 Ok(file_info) => {
                     // QQ 会在富媒体图片与配文之间自动换行
@@ -776,8 +489,6 @@ async fn deliver(
     record(bridge, &resolved.peer, &sent, &cached_segments, now).await
 }
 
-const MAX_PASSIVE_FALLBACK_ATTEMPTS: usize = 3;
-
 async fn reserve_passive_context(
     bridge: &Bridge,
     peer: &Peer,
@@ -803,93 +514,7 @@ async fn reserve_passive_context(
     }
 }
 
-async fn upload(bridge: &Bridge, peer: &Peer, media: &MediaPlan) -> Result<String, ActionError> {
-    if media.kind == MediaKind::Image {
-        return bridge.rich_images.upload(bridge, peer.clone(), media).await;
-    }
-    let source = match &media.source {
-        MediaSource::Url(url) => qbridge_qq::MediaSource::Url {
-            url: url.clone(),
-            file_name: (media.kind == MediaKind::File).then(|| media.file_name.clone()),
-        },
-        MediaSource::Bytes(bytes) => qbridge_qq::MediaSource::Data {
-            file_data: STANDARD.encode(bytes),
-            file_name: media.file_name.clone(),
-        },
-        MediaSource::File(path) => {
-            return upload_local_file(bridge, peer, media.kind, &media.file_name, path).await;
-        }
-    };
-    let upload = qbridge_qq::MediaUpload {
-        file_type: media.kind.file_type(),
-        source,
-    };
-    file_info(bridge.qq.upload_media(peer, &upload).await?)
-}
-
-async fn upload_local_file(
-    bridge: &Bridge,
-    peer: &Peer,
-    kind: MediaKind,
-    file_name: &str,
-    path: &std::path::Path,
-) -> Result<String, ActionError> {
-    let metadata = tokio::fs::metadata(path).await.map_err(|error| {
-        ActionError::BadParam(format!("cannot inspect local media file: {error}"))
-    })?;
-    if !metadata.is_file() || metadata.len() == 0 {
-        return Err(ActionError::BadParam(
-            "local media must be a regular nonempty file".into(),
-        ));
-    }
-    if metadata.len() > limits::CHUNKED_MEDIA_MAX_BYTES as u64 {
-        return Err(ActionError::BadParam(
-            "local media exceeds the 200 MiB QQ limit".into(),
-        ));
-    }
-    if metadata.len() > limits::DIRECT_MEDIA_MAX_BYTES as u64 {
-        let uploaded = bridge
-            .qq
-            .upload_file_chunked(peer, kind.file_type(), file_name, path)
-            .await?;
-        return file_info(uploaded);
-    }
-    let bytes = tokio::fs::read(path)
-        .await
-        .map_err(|error| ActionError::BadParam(format!("cannot read local media file: {error}")))?;
-    if bytes.is_empty() || bytes.len() > limits::DIRECT_MEDIA_MAX_BYTES {
-        return Err(ActionError::BadParam(
-            "local media must be 1 byte to 5 MiB for direct upload".into(),
-        ));
-    }
-    let upload = qbridge_qq::MediaUpload {
-        file_type: kind.file_type(),
-        source: qbridge_qq::MediaSource::Data {
-            file_data: STANDARD.encode(bytes),
-            file_name: file_name.to_owned(),
-        },
-    };
-    file_info(bridge.qq.upload_media(peer, &upload).await?)
-}
-
-pub(super) fn file_info(uploaded: qbridge_qq::UploadedMedia) -> Result<String, ActionError> {
-    if uploaded.file_info.is_empty() {
-        return Err(ActionError::Platform(qbridge_qq::Error::decode(
-            "QQ upload response omitted file_info",
-        )));
-    }
-    Ok(uploaded.file_info)
-}
-
-fn stream_cache_message(text: &str) -> Value {
-    if text.is_empty() {
-        json!([])
-    } else {
-        json!([{"type":"text", "data":{"text":text}}])
-    }
-}
-
-async fn record(
+pub(super) async fn record(
     bridge: &Bridge,
     peer: &Peer,
     sent: &qbridge_qq::SentMessage,
@@ -923,7 +548,7 @@ async fn record(
     }
 }
 
-async fn update_record(
+pub(super) async fn update_record(
     bridge: &Bridge,
     local_id: i32,
     sent: &qbridge_qq::SentMessage,

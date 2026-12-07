@@ -48,21 +48,25 @@ impl ImageBytes {
     }
 }
 
-pub(super) fn image_file_name(bytes: &[u8]) -> &'static str {
+pub(super) fn detect_image_file_name(bytes: &[u8]) -> Option<&'static str> {
     use imagesize::ImageType;
     match imagesize::image_type(bytes) {
-        Ok(ImageType::Png) => "image.png",
-        Ok(ImageType::Jpeg) => "image.jpg",
-        Ok(ImageType::Gif) => "image.gif",
-        Ok(ImageType::Webp) => "image.webp",
-        Ok(ImageType::Bmp) => "image.bmp",
-        Ok(ImageType::Ico) => "image.ico",
-        Ok(ImageType::Tiff) => "image.tiff",
-        Ok(ImageType::Jxl) => "image.jxl",
-        Ok(ImageType::Heif(imagesize::Compression::Av1)) => "image.avif",
-        Ok(ImageType::Heif(_)) => "image.heif",
-        _ => "image.bin",
+        Ok(ImageType::Png) => Some("image.png"),
+        Ok(ImageType::Jpeg) => Some("image.jpg"),
+        Ok(ImageType::Gif) => Some("image.gif"),
+        Ok(ImageType::Webp) => Some("image.webp"),
+        Ok(ImageType::Bmp) => Some("image.bmp"),
+        Ok(ImageType::Ico) => Some("image.ico"),
+        Ok(ImageType::Tiff) => Some("image.tiff"),
+        Ok(ImageType::Jxl) => Some("image.jxl"),
+        Ok(ImageType::Heif(imagesize::Compression::Av1)) => Some("image.avif"),
+        Ok(ImageType::Heif(_)) => Some("image.heif"),
+        _ => None,
     }
+}
+
+pub(super) fn image_file_name(bytes: &[u8]) -> &'static str {
+    detect_image_file_name(bytes).unwrap_or("image.bin")
 }
 
 fn dimensions(bytes: &[u8]) -> Option<Dimensions> {

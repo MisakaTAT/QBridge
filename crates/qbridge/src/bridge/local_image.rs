@@ -68,6 +68,15 @@ impl LocalImage {
         }
     }
 
+    pub(super) fn as_memory(&self) -> Result<&ImageBytes, ActionError> {
+        match self {
+            Self::Memory(image) => Ok(image),
+            Self::File { .. } => Err(ActionError::BadParam(format!(
+                "local image exceeds the {MARKDOWN_IMAGE_MAX_BYTES}-byte in-memory limit"
+            ))),
+        }
+    }
+
     async fn read(key: FileKey) -> Result<Self, ActionError> {
         let mut file = File::open(&key.path).await.map_err(file_error)?;
         let metadata = file.metadata().await.map_err(file_error)?;

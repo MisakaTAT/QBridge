@@ -705,11 +705,8 @@ async fn upload_media_image(
             .materials
             .upload_explicit(&image, name.unwrap_or(image.file_name))
             .await?
-    } else if let Some(rest) = file.strip_prefix("file://") {
-        let path = url::Url::parse(file)
-            .ok()
-            .and_then(|url| url.to_file_path().ok())
-            .unwrap_or_else(|| std::path::PathBuf::from(rest));
+    } else if file.starts_with("file://") {
+        let path = super::send::parse_file_uri(file)?;
         let file_name = name
             .or_else(|| path.file_name().and_then(|name| name.to_str()))
             .unwrap_or("image.png");
@@ -721,10 +718,10 @@ async fn upload_media_image(
                 qbridge_qq::limits::MARKDOWN_IMAGE_MAX_BYTES,
             )
             .await?;
-        let super::local_image::LocalImage::Memory(image) = &**image else {
-            unreachable!()
-        };
-        bridge.materials.upload_explicit(image, file_name).await?
+        bridge
+            .materials
+            .upload_explicit(image.as_memory()?, file_name)
+            .await?
     } else {
         return Err(ActionError::BadParam(
             "upload_media_image file must use HTTP(S), base64:// or file://".into(),

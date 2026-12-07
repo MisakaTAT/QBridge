@@ -36,7 +36,8 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 const INDEX_HTML: &str = include_str!("index.html");
-const TAILWIND_JS: &str = include_str!("tailwindcss.min.js");
+const APP_CSS: &str = include_str!("app.css");
+const APP_JS: &str = include_str!("app.js");
 const MIN_PASSWORD_LEN: usize = 6;
 
 /// 生成随机初始密码（Unix 读取 `/dev/urandom`，其他平台使用高熵哈希回退）。
@@ -170,7 +171,8 @@ impl WebState {
 pub fn router(state: WebState) -> Router {
     Router::new()
         .route("/", get(index))
-        .route("/assets/tailwindcss.min.js", get(tailwind_asset))
+        .route("/assets/app.css", get(app_css_asset))
+        .route("/assets/app.js", get(app_js_asset))
         .route("/api/health", get(health))
         .route("/api/status", get(status))
         .route("/api/auth/change-password", post(change_password))
@@ -259,7 +261,18 @@ async fn index() -> Response {
     ([(header::CACHE_CONTROL, "no-store")], Html(INDEX_HTML)).into_response()
 }
 
-async fn tailwind_asset() -> Response {
+async fn app_css_asset() -> Response {
+    (
+        [
+            (header::CONTENT_TYPE, "text/css; charset=utf-8"),
+            (header::CACHE_CONTROL, "public, max-age=86400"),
+        ],
+        APP_CSS,
+    )
+        .into_response()
+}
+
+async fn app_js_asset() -> Response {
     (
         [
             (
@@ -268,7 +281,7 @@ async fn tailwind_asset() -> Response {
             ),
             (header::CACHE_CONTROL, "public, max-age=86400"),
         ],
-        TAILWIND_JS,
+        APP_JS,
     )
         .into_response()
 }

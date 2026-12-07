@@ -124,9 +124,12 @@ async fn free_addr() -> SocketAddr {
 }
 
 #[test]
-fn html_uses_offline_tailwind_and_supported_intents() {
+fn html_uses_offline_static_assets_and_supported_intents() {
     let html = include_str!("../src/web/index.html");
-    assert!(html.contains("/assets/tailwindcss.min.js"));
+    assert!(html.contains("/assets/app.css"));
+    assert!(html.contains("/assets/app.js"));
+    assert!(!html.contains("/assets/tailwindcss.min.js"));
+    assert!(!html.contains("<style>"));
     assert!(!html.contains("cdn.tailwindcss.com"));
     assert!(!html.contains("cdn.jsdelivr.net"));
     let expected = json!(
@@ -179,33 +182,44 @@ async fn serves_offline_tailwind_and_enforces_initial_password_change() {
     .await;
     let client = reqwest::Client::new();
 
-    // Index & offline Tailwind JS asset.
+    // Index & offline static CSS/JS assets.
     let index = client.get(server.url("/")).send().await.unwrap();
     assert_eq!(index.status(), 200);
-    assert!(
-        index
-            .text()
-            .await
-            .unwrap()
-            .contains("/assets/tailwindcss.min.js")
-    );
+    let html = index.text().await.unwrap();
+    assert!(html.contains("/assets/app.css"));
+    assert!(html.contains("/assets/app.js"));
 
-    let asset = client
-        .get(server.url("/assets/tailwindcss.min.js"))
+    let css = client
+        .get(server.url("/assets/app.css"))
         .send()
         .await
         .unwrap();
-    assert_eq!(asset.status(), 200);
+    assert_eq!(css.status(), 200);
     assert!(
-        asset
-            .headers()
+        css.headers()
+            .get("content-type")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .contains("text/css")
+    );
+    assert!(css.text().await.unwrap().len() > 5_000);
+
+    let js = client
+        .get(server.url("/assets/app.js"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(js.status(), 200);
+    assert!(
+        js.headers()
             .get("content-type")
             .unwrap()
             .to_str()
             .unwrap()
             .contains("javascript")
     );
-    assert!(asset.text().await.unwrap().len() > 10_000);
+    assert!(js.text().await.unwrap().len() > 10_000);
 
     // Health reports must_change_password without auth.
     let health: Value = client

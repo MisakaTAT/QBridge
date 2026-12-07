@@ -2,7 +2,6 @@
 
 use super::{
     Bridge,
-    local_image::LocalImage,
     markdown::{link_destination, push_text},
     plan::MediaSource,
     remote_image::{ImageBytes, host_for_log},
@@ -108,10 +107,7 @@ pub(super) async fn upload_file(
         .local_images
         .load(&bridge.image_tasks, path, MARKDOWN_IMAGE_MAX_BYTES)
         .await?;
-    let LocalImage::Memory(image) = &**image else {
-        unreachable!()
-    };
-    upload(bridge, image, file_name).await
+    upload(bridge, image.as_memory()?, file_name).await
 }
 
 pub(super) async fn upload(

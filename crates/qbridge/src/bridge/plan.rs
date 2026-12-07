@@ -475,16 +475,21 @@ fn media_source(kind: MediaKind, media: &Media) -> Result<(MediaSource, String),
             ));
         }
         let file_name = if kind == MediaKind::Image {
-            match imagesize::image_type(&bytes) {
-                Ok(imagesize::ImageType::Jpeg) => "image.jpg",
-                Ok(imagesize::ImageType::Gif) => "image.gif",
-                Ok(imagesize::ImageType::Webp) => "image.webp",
-                _ => kind.default_name(),
-            }
+            super::remote_image::detect_image_file_name(&bytes).unwrap_or(kind.default_name())
         } else {
             kind.default_name()
         };
         return Ok((MediaSource::Bytes(bytes.into()), file_name.into()));
+    }
+    if media.file.starts_with("file://") {
+        let path = super::send::parse_file_uri(&media.file)?;
+        let name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .filter(|name| !name.is_empty())
+            .unwrap_or(kind.default_name())
+            .to_owned();
+        return Ok((MediaSource::File(path), name));
     }
     let (url, original) = match (Url::parse(&media.file), kind, media.url.as_deref()) {
         (Err(url::ParseError::RelativeUrlWithoutBase), MediaKind::Image, Some(remote)) => {
@@ -514,18 +519,6 @@ fn media_source(kind: MediaKind, media: &Media) -> Result<(MediaSource, String),
             }),
             kind.default_name().into(),
         )),
-        "file" if url.host_str().is_none() && url.query().is_none() => {
-            let path = url
-                .to_file_path()
-                .map_err(|_| ActionError::BadParam("invalid local file URI".into()))?;
-            let name = path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .filter(|name| !name.is_empty())
-                .unwrap_or(kind.default_name())
-                .to_owned();
-            Ok((MediaSource::File(path), name))
-        }
         _ => Err(ActionError::BadParam(
             "media file must be an HTTP(S) URL, file URI or base64 URI".into(),
         )),

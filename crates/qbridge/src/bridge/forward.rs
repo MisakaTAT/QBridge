@@ -96,38 +96,19 @@ async fn upload_local_image(
         })?;
         let image = ImageBytes::new(data.into());
         markdown_image::upload(bridge, &image, image.file_name).await
-    } else {
-        let path = if let Some(rest) = file.strip_prefix("file://") {
-            std::path::PathBuf::from(percent_decode(rest))
-        } else {
-            std::path::PathBuf::from(file)
-        };
+    } else if file.starts_with("file://") {
+        let path = super::send::parse_file_uri(file)?;
         let file_name = path
             .file_name()
             .and_then(|name| name.to_str())
             .unwrap_or("forward.png")
             .to_owned();
         markdown_image::upload_file(bridge, &path, &file_name).await
+    } else {
+        Err(ActionError::BadParam(
+            "forward image must use HTTP(S), qqbot-media://, base64:// or file://".into(),
+        ))
     }
-}
-
-fn percent_decode(value: &str) -> String {
-    let bytes = value.as_bytes();
-    let mut output = Vec::with_capacity(bytes.len());
-    let mut index = 0;
-    while index < bytes.len() {
-        if bytes[index] == b'%'
-            && index + 2 < bytes.len()
-            && let Ok(byte) = u8::from_str_radix(&value[index + 1..index + 3], 16)
-        {
-            output.push(byte);
-            index += 3;
-            continue;
-        }
-        output.push(bytes[index]);
-        index += 1;
-    }
-    String::from_utf8_lossy(&output).into_owned()
 }
 
 struct Renderer<'a> {
