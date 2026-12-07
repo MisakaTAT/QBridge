@@ -7,10 +7,10 @@ use super::{
 };
 use crate::error::ActionError;
 use axum::{
-    Json, Router,
+    Extension, Json, Router,
     body::Bytes,
     extract::{
-        DefaultBodyLimit, Path, Query, State,
+        DefaultBodyLimit, FromRequest, Path, Query, Request, State,
         ws::{WebSocketUpgrade, rejection::WebSocketUpgradeRejection},
     },
     http::{HeaderMap, Method, StatusCode},
@@ -19,8 +19,12 @@ use axum::{
 };
 use qbridge_ob11::{Call, Response};
 use serde_json::{Map, Value};
-use std::{collections::HashMap, net::SocketAddr, sync::Arc};
+use std::{collections::HashMap, net::SocketAddr, sync::Arc, time::Duration};
+use tokio::{sync::Semaphore, time::timeout};
 use tokio_util::sync::CancellationToken;
+
+const MAX_CONCURRENT_HTTP: usize = 256;
+const BODY_READ_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Routes {
@@ -89,6 +93,7 @@ pub fn router(hub: Arc<Hub>, routes: Routes) -> Router {
             .route("/{action}/", any(http_action));
     }
     router
+        .layer(Extension(Arc::new(Semaphore::new(MAX_CONCURRENT_HTTP))))
         .layer(DefaultBodyLimit::max(body_limit))
         .with_state(hub)
 }
@@ -97,11 +102,11 @@ async fn http_action(
     State(hub): State<Arc<Hub>>,
     Path(action): Path<String>,
     Query(query): Query<HashMap<String, String>>,
-    method: Method,
-    headers: HeaderMap,
-    body: Bytes,
+    Extension(slots): Extension<Arc<Semaphore>>,
+    request: Request,
 ) -> HttpResponse {
-    if let Err(status) = authorize(&hub, &headers, &query) {
+    let method = request.method().clone();
+    if let Err(status) = authorize(&hub, request.headers(), &query) {
         tracing::warn!(
             method = %method,
             action,
@@ -110,6 +115,9 @@ async fn http_action(
         );
         return status.into_response();
     }
+    let Ok(_permit) = slots.try_acquire_owned() else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
     let mut params = Map::new();
     for (key, value) in &query {
         if key != "access_token" {
@@ -119,7 +127,8 @@ async fn http_action(
     match method {
         Method::GET => {}
         Method::POST => {
-            let content_type = headers
+            let content_type = request
+                .headers()
                 .get(axum::http::header::CONTENT_TYPE)
                 .and_then(|value| value.to_str().ok())
                 .unwrap_or_default()
@@ -128,6 +137,16 @@ async fn http_action(
                 .unwrap_or_default()
                 .trim()
                 .to_ascii_lowercase();
+            let body = match content_type.as_str() {
+                "application/json" | "application/x-www-form-urlencoded" => {
+                    match timeout(BODY_READ_TIMEOUT, Bytes::from_request(request, &hub)).await {
+                        Ok(Ok(body)) => body,
+                        Ok(Err(error)) => return error.into_response(),
+                        Err(_) => return StatusCode::REQUEST_TIMEOUT.into_response(),
+                    }
+                }
+                _ => Bytes::new(),
+            };
             if content_type == "application/json" {
                 match serde_json::from_slice::<Value>(&body) {
                     Ok(Value::Object(body)) => params.extend(body),

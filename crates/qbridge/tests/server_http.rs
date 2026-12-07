@@ -50,6 +50,53 @@ async fn serves_get_json_and_form_actions_with_echo() {
 }
 
 #[tokio::test]
+async fn rejects_unauthorized_post_without_waiting_for_its_body() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let mut options = hub_options();
+    options.access_token = Some("TOKEN".into());
+    let hub = Hub::new(Arc::new(StubHandler::new(10_000)), options);
+    let server = start_http(hub).await;
+    for (authorization, status) in [("", "401"), ("Authorization: Bearer wrong\r\n", "403")] {
+        let mut stream = tokio::net::TcpStream::connect(server.addr).await.unwrap();
+        stream.write_all(format!(
+            "POST /get_login_info HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 10\r\n{authorization}\r\n"
+        ).as_bytes()).await.unwrap();
+        let mut response = [0; 12];
+        tokio::time::timeout(Duration::from_secs(1), stream.read_exact(&mut response))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&response, format!("HTTP/1.1 {status}").as_bytes());
+    }
+}
+
+#[tokio::test]
+async fn times_out_an_authenticated_body_without_stopping_http() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let mut options = hub_options();
+    options.access_token = Some("TOKEN".into());
+    let hub = Hub::new(Arc::new(StubHandler::new(10_000)), options);
+    let server = start_http(hub).await;
+    let mut stream = tokio::net::TcpStream::connect(server.addr).await.unwrap();
+    stream.write_all(b"POST /get_login_info HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer TOKEN\r\nContent-Type: application/json\r\nContent-Length: 10\r\n\r\n{").await.unwrap();
+    let mut response = [0; 12];
+    tokio::time::timeout(Duration::from_secs(20), stream.read_exact(&mut response))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&response, b"HTTP/1.1 408");
+    let completed = reqwest::Client::new()
+        .get(format!("http://{}/get_login_info", server.addr))
+        .bearer_auth("TOKEN")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(completed.status(), 200);
+}
+
+#[tokio::test]
 async fn enforces_auth_and_http_status_contract() {
     let handler = Arc::new(StubHandler::new(10_000));
     let mut options = hub_options();
