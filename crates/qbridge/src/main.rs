@@ -6,6 +6,7 @@ use tracing_subscriber::util::SubscriberInitExt;
 async fn main() {
     let mut config_path = PathBuf::from("qbridge.toml");
     let mut check = false;
+    let mut healthcheck = false;
     let mut arguments = std::env::args().skip(1);
     while let Some(argument) = arguments.next() {
         match argument.as_str() {
@@ -17,12 +18,13 @@ async fn main() {
                 config_path = PathBuf::from(path);
             }
             "--check" => check = true,
+            "--healthcheck" => healthcheck = true,
             "--version" | "-V" => {
                 println!("qbridge {VERSION}");
                 return;
             }
             "--help" | "-h" => {
-                println!("usage: qbridge [--config PATH] [--check] [--version]");
+                println!("usage: qbridge [--config PATH] [--check] [--healthcheck] [--version]");
                 return;
             }
             other => {
@@ -30,6 +32,17 @@ async fn main() {
                 std::process::exit(2);
             }
         }
+    }
+    if check && healthcheck {
+        eprintln!("--check and --healthcheck cannot be used together");
+        std::process::exit(2);
+    }
+    if healthcheck {
+        if let Err(error) = app::healthcheck(&config_path).await {
+            eprintln!("healthcheck failed: {error}");
+            std::process::exit(1);
+        }
+        return;
     }
     if check {
         match Config::load(&config_path)

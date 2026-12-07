@@ -812,3 +812,178 @@ async fn shutdown_signal() {
 async fn shutdown_signal() {
     let _ = tokio::signal::ctrl_c().await;
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HealthcheckTarget {
+    Web(SocketAddr),
+    Tcp(SocketAddr),
+}
+
+fn probe_addr(bind: SocketAddr) -> SocketAddr {
+    if bind.ip().is_unspecified() {
+        match bind {
+            SocketAddr::V4(v4) => SocketAddr::from(([127, 0, 0, 1], v4.port())),
+            SocketAddr::V6(v6) => SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 1], v6.port())),
+        }
+    } else {
+        bind
+    }
+}
+
+fn resolve_healthcheck_target(
+    resolved: Option<&ResolvedConfig>,
+    default_web_bind: SocketAddr,
+) -> Option<HealthcheckTarget> {
+    let Some(config) = resolved else {
+        return Some(HealthcheckTarget::Web(probe_addr(default_web_bind)));
+    };
+    if config.web.enabled {
+        return Some(HealthcheckTarget::Web(probe_addr(config.web.bind)));
+    }
+    let tcp = config.http_bind.or(config.forward_ws_bind).or_else(|| {
+        (config.qq.source == crate::config::QqSource::Webhook)
+            .then(|| config.qq.webhook.as_ref().map(|webhook| webhook.bind))
+            .flatten()
+    });
+    tcp.map(|bind| HealthcheckTarget::Tcp(probe_addr(bind)))
+}
+
+/// 探测本地运行中的 QBridge 实例健康状态，供容器 `HEALTHCHECK` 使用。
+pub async fn healthcheck(config_path: &Path) -> Result<(), AppError> {
+    let resolved = load_resolved(config_path).ok();
+    let target = resolve_healthcheck_target(resolved.as_ref(), crate::config::default_web_bind())
+        .ok_or_else(|| {
+            std::io::Error::other(
+                "no local healthcheck endpoint is enabled (enable [web], [http], [forward_ws], or [qq.webhook])",
+            )
+        })?;
+    match target {
+        HealthcheckTarget::Web(addr) => {
+            let client = reqwest::Client::builder()
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .timeout(Duration::from_secs(3))
+                .build()?;
+            let url = format!("http://{addr}/api/health");
+            let response = client.get(&url).send().await?;
+            if !response.status().is_success() {
+                return Err(std::io::Error::other(format!(
+                    "{url} returned HTTP {}",
+                    response.status().as_u16()
+                ))
+                .into());
+            }
+            let body: Value = response.json().await?;
+            if body.get("ok").and_then(Value::as_bool) != Some(true) {
+                return Err(std::io::Error::other(format!("{url} did not report ok=true")).into());
+            }
+            Ok(())
+        }
+        HealthcheckTarget::Tcp(addr) => {
+            tokio::time::timeout(Duration::from_secs(3), tokio::net::TcpStream::connect(addr))
+                .await
+                .map_err(|_| std::io::Error::other(format!("timed out connecting to {addr}")))??;
+            Ok(())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn probe_addr_maps_unspecified_ips_to_loopback() {
+        assert_eq!(
+            probe_addr("0.0.0.0:5780".parse().unwrap()),
+            "127.0.0.1:5780".parse().unwrap()
+        );
+        assert_eq!(
+            probe_addr("[::]:5780".parse().unwrap()),
+            "[::1]:5780".parse().unwrap()
+        );
+        assert_eq!(
+            probe_addr("127.0.0.2:5780".parse().unwrap()),
+            "127.0.0.2:5780".parse().unwrap()
+        );
+    }
+
+    #[test]
+    fn healthcheck_target_prefers_web_and_falls_back_to_local_listeners() {
+        let default_bind: SocketAddr = "0.0.0.0:5780".parse().unwrap();
+        assert_eq!(
+            resolve_healthcheck_target(None, default_bind),
+            Some(HealthcheckTarget::Web("127.0.0.1:5780".parse().unwrap()))
+        );
+
+        let web_disabled_with_http = Config::parse(
+            r#"
+self_id = 10000
+
+[http]
+bind = "0.0.0.0:5700"
+
+[qq]
+app_id = "1234"
+secret = "secret"
+
+[web]
+enabled = false
+"#,
+        )
+        .unwrap()
+        .resolve()
+        .unwrap();
+        assert_eq!(
+            resolve_healthcheck_target(Some(&web_disabled_with_http), default_bind),
+            Some(HealthcheckTarget::Tcp("127.0.0.1:5700".parse().unwrap()))
+        );
+
+        let web_enabled = Config::parse(
+            r#"
+self_id = 10000
+
+[http]
+bind = "0.0.0.0:5700"
+
+[qq]
+app_id = "1234"
+secret = "secret"
+
+[web]
+enabled = true
+bind = "0.0.0.0:5788"
+"#,
+        )
+        .unwrap()
+        .resolve()
+        .unwrap();
+        assert_eq!(
+            resolve_healthcheck_target(Some(&web_enabled), default_bind),
+            Some(HealthcheckTarget::Web("127.0.0.1:5788".parse().unwrap()))
+        );
+
+        let reverse_only = Config::parse(
+            r#"
+self_id = 10000
+
+[[reverse_ws]]
+url = "ws://127.0.0.1:6700/ws"
+
+[qq]
+app_id = "1234"
+secret = "secret"
+
+[web]
+enabled = false
+"#,
+        )
+        .unwrap()
+        .resolve()
+        .unwrap();
+        assert_eq!(
+            resolve_healthcheck_target(Some(&reverse_only), default_bind),
+            None
+        );
+    }
+}

@@ -26,7 +26,18 @@ fn local_builds_are_marked_as_dev_unless_a_release_version_is_injected() {
 
 #[test]
 fn help_lists_the_version_flag() {
-    assert!(qbridge("--help").contains("[--version]"));
+    let help = qbridge("--help");
+    assert!(help.contains("[--version]"));
+    assert!(help.contains("[--healthcheck]"));
+}
+
+#[test]
+fn rejects_check_and_healthcheck_together() {
+    let output = Command::new(env!("CARGO_BIN_EXE_qbridge"))
+        .args(["--check", "--healthcheck"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
 }
 
 #[test]

@@ -124,6 +124,7 @@ target/release/qbridge
 | 指定配置启动 | `qbridge --config ./bot.toml`         | 使用指定的配置文件                                         |
 | 检查配置     | `qbridge --check`                     | 校验配置和所需的环境变量，不连接 QQ，也不启动服务          |
 | 检查指定配置 | `qbridge --check --config ./bot.toml` | 只校验指定的配置文件及其所需的环境变量                     |
+| 健康检查     | `qbridge --healthcheck`               | 探测本地运行的 QBridge 实例（供容器 `HEALTHCHECK` 使用）   |
 | 查看版本     | `qbridge --version` 或 `qbridge -V`   | 输出程序版本，不读取配置                                   |
 | 查看帮助     | `qbridge --help` 或 `qbridge -h`      | 显示命令用法，不读取配置                                   |
 
@@ -165,7 +166,7 @@ docker compose up -d
 docker logs qbridge
 ```
 
-`/app/data` 保存 `qbridge.toml`、`qbridge.sqlite` 和 `mappings.toml`。容器内启用 HTTP、正向 WS 或 Webhook 监听时，把对应 `bind` 设为 `0.0.0.0:<端口>`。如需本地从源码构建镜像，可执行 `docker build -t qbridge .`。
+`/app/data` 保存 `qbridge.toml`、`qbridge.sqlite` 和 `mappings.toml`。镜像内置了 `tzdata` 与 `HEALTHCHECK`（调用 `qbridge --healthcheck`）。容器内启用 HTTP、正向 WS 或 Webhook 监听时，把对应 `bind` 设为 `0.0.0.0:<端口>`。如需本地从源码构建镜像，可执行 `docker build -t qbridge .`。
 
 ## 能力
 

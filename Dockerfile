@@ -40,5 +40,8 @@ WORKDIR /app
 
 EXPOSE 5700 5780 8080
 
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+    CMD ["/usr/local/bin/qbridge", "--healthcheck", "--config", "/app/data/qbridge.toml"]
+
 ENTRYPOINT ["/usr/local/bin/qbridge"]
 CMD ["--config", "/app/data/qbridge.toml"]
