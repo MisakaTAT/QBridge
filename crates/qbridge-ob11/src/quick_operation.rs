@@ -14,6 +14,16 @@ pub fn expand(
     context: &Map<String, Value>,
     operation: &Map<String, Value>,
 ) -> Result<Vec<ExpandedAction>, ParseError> {
+    expand_with_sender_mention(self_id, context, operation, |_| true)
+}
+
+/// 用原始回复段决定是否添加自动提及。
+pub fn expand_with_sender_mention(
+    self_id: i64,
+    context: &Map<String, Value>,
+    operation: &Map<String, Value>,
+    should_mention: impl FnOnce(&Message) -> bool,
+) -> Result<Vec<ExpandedAction>, ParseError> {
     if context
         .get("self_id")
         .is_some_and(|id| id.as_i64() != Some(self_id))
@@ -22,7 +32,7 @@ pub fn expand(
     }
     let mut actions = Vec::new();
     match context.get("post_type").and_then(Value::as_str) {
-        Some("message") => message(context, operation, &mut actions)?,
+        Some("message") => message(context, operation, should_mention, &mut actions)?,
         Some("request") => request(context, operation, &mut actions)?,
         Some("notice" | "meta_event") if operation.is_empty() => {}
         _ => return Err(bad("context does not support quick operations")),
@@ -33,6 +43,7 @@ pub fn expand(
 fn message(
     context: &Map<String, Value>,
     operation: &Map<String, Value>,
+    should_mention: impl FnOnce(&Message) -> bool,
     actions: &mut Vec<ExpandedAction>,
 ) -> Result<(), ParseError> {
     let group = match context.get("message_type").and_then(Value::as_str) {
@@ -49,7 +60,7 @@ fn message(
     let ban = flag(operation, "ban", false)?;
     if let Some(reply) = operation.get("reply") {
         let mut message = Message::from_value(reply.clone(), auto_escape)?;
-        if group.is_some() && anonymous.is_none() && at_sender {
+        if group.is_some() && anonymous.is_none() && at_sender && should_mention(&message) {
             message.0.insert(0, Segment::At(AtTarget::User(user)));
         }
         let message = message.to_value();
