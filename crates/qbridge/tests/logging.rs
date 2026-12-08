@@ -113,6 +113,45 @@ fn writes_file_logs_with_rotation_and_retention() {
     assert_local_timestamp(&log);
 }
 
+#[test]
+fn logging_layer_globally_redacts_unfiltered_base64_in_file_logs() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = Config::parse(&format!(
+        "self_id = 1\n[qq]\napp_id = '1'\nsecret = 'test'\n[logging]\nlevel = 'info'\n[logging.file]\ndirectory = '{}'\nrotation = 'hourly'\nmax_files = 2\n",
+        dir.path().display()
+    ))
+    .unwrap();
+    let (logging, subscriber) = Logging::new();
+    logging.configure(&config.logging).unwrap();
+
+    let line = "QUJD".repeat(19);
+    let multiline = format!("{line}\n{line}\n{line}==");
+    let expected = format!("{}{}… [Base64: 230 characters]", line, &line[..52]);
+    let raw_field = "QUJD".repeat(100);
+    let expected_field = format!("{}… [Base64: 400 characters]", "QUJD".repeat(32));
+
+    tracing::dispatcher::with_default(&subscriber, || {
+        tracing::info!(
+            target: "qbridge::test",
+            debug_uri = format!("base64://{multiline}"),
+            display_uri = %format!("base64://{multiline}"),
+            file_data = %raw_field,
+            "unredacted base64 fallback"
+        );
+    });
+    drop(logging);
+
+    let mut files: Vec<_> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    files.sort();
+    let log = std::fs::read_to_string(files.last().unwrap()).unwrap();
+    assert_eq!(log.matches(&format!("base64://{expected}")).count(), 2, "log was: {log}");
+    assert!(log.contains(&expected_field), "log was: {log}");
+    assert!(!log.contains(&raw_field), "raw base64 leaked into file log");
+}
+
 fn assert_local_timestamp(line: &str) {
     let (timestamp, _) = line.split_at(19);
     let parsed = chrono::NaiveDateTime::parse_from_str(timestamp, "%Y-%m-%d %H:%M:%S").unwrap();

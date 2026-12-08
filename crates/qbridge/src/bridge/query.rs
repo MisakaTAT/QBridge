@@ -76,7 +76,7 @@ pub async fn login_info(bridge: &Bridge) -> Result<Value, ActionError> {
     if !bridge.state.has_profile()
         && let Err(error) = bridge.sync_bot_profile().await
     {
-        tracing::debug!(reason = %error.message(), "cannot fetch bot profile from /users/@me");
+        tracing::debug!(reason = %error.log_detail(), "cannot fetch bot profile from /users/@me");
     }
     Ok(json!({
         "user_id": bridge.self_id,

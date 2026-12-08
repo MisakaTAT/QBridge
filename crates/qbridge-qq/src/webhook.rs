@@ -238,7 +238,10 @@ async fn handle(State(state): State<WebhookState>, headers: HeaderMap, body: Byt
     let payload: Value = match serde_json::from_slice(&body) {
         Ok(payload) => payload,
         Err(error) => {
-            tracing::warn!(reason = %error, "QQ webhook rejected invalid JSON");
+            tracing::warn!(
+                reason = %redact::text(&error.to_string()),
+                "QQ webhook rejected invalid JSON"
+            );
             return (
                 StatusCode::BAD_REQUEST,
                 Json(json!({"error": error.to_string()})),

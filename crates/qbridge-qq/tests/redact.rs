@@ -88,3 +88,76 @@ fn preserves_error_details_and_truncates_embedded_base64() {
         )
     );
 }
+
+#[test]
+fn truncates_multiline_base64_and_preserves_following_prose() {
+    let line = "QUJD".repeat(19); // 76 chars per MIME line
+    let multiline = format!("{line}\n{line}\r\n{line}==\n");
+    let expected_head = format!("{line}{}", &line[..52]);
+    let expected_preview = format!("{expected_head}… [Base64: 230 characters]");
+
+    let payload = json!({
+        "file_data": multiline,
+        "uri": format!("base64://{line}\n{line}\r\n{line}=="),
+        "data_uri": format!("data:image/png;base64,{line}\r\n{line}\n{line}=="),
+        "cq": format!("[CQ:image,file=base64://{line}\n{line}\n{line}==]"),
+        "base64": "not base64 ".repeat(20),
+    });
+    let output: Value = serde_json::from_str(&redact::value(&payload).to_string()).unwrap();
+    assert_eq!(output["file_data"], expected_preview);
+    assert_eq!(output["uri"], format!("base64://{expected_preview}"));
+    assert_eq!(
+        output["data_uri"],
+        format!("data:image/png;base64,{expected_preview}")
+    );
+    assert_eq!(
+        output["cq"],
+        format!("[CQ:image,file=base64://{expected_preview}]")
+    );
+    assert_eq!(output["base64"], "not base64 ".repeat(20));
+
+    let with_prose = format!("base64://{line}\n{line}\nhello world");
+    assert_eq!(
+        redact::text(&with_prose),
+        format!("base64://{expected_head}… [Base64: 152 characters]\nhello world")
+    );
+
+    let with_cjk = format!("base64://{line}\n{line}\n你好世界");
+    assert_eq!(
+        redact::text(&with_cjk),
+        format!("base64://{expected_head}… [Base64: 152 characters]\n你好世界")
+    );
+
+    let escaped_json = format!(r#"{{"file":"base64://{line}\n{line}\r\n{line}=="}}"#);
+    assert_eq!(
+        redact::text(&escaped_json),
+        format!(r#"{{"file":"base64://{expected_preview}"}}"#)
+    );
+}
+
+#[test]
+fn truncates_raw_fields_and_ansi_formatted_log_lines() {
+    let encoded = "QUJD".repeat(100);
+    let shortened = format!("{}… [Base64: 400 characters]", "QUJD".repeat(32));
+
+    let raw_json = format!(r#"{{"file_data":"{encoded}\n","other":"ok"}}"#);
+    assert_eq!(
+        redact::text(&raw_json),
+        format!(r#"{{"file_data":"{shortened}","other":"ok"}}"#)
+    );
+
+    let ansi_scheme = format!("\x1b[3mfile\x1b[0m\x1b[2m=\x1b[0mbase64://{encoded}\x1b[0m");
+    assert_eq!(
+        redact::text(&ansi_scheme),
+        format!("\x1b[3mfile\x1b[0m\x1b[2m=\x1b[0mbase64://{shortened}\x1b[0m")
+    );
+
+    let ansi_field = format!("\x1b[3mfile_data\x1b[0m\x1b[2m=\x1b[0m{encoded}\x1b[0m");
+    assert_eq!(
+        redact::text(&ansi_field),
+        format!("\x1b[3mfile_data\x1b[0m\x1b[2m=\x1b[0m{shortened}\x1b[0m")
+    );
+
+    let non_base64 = format!(r#"{{"base64":"{}"}}"#, "not base64 ".repeat(20));
+    assert_eq!(redact::text(&non_base64), non_base64);
+}

@@ -1,6 +1,7 @@
 use crate::config::{LogFileConfig, LogLevel, LogRotation, LoggingConfig};
 use serde::Serialize;
 use std::{
+    borrow::Cow,
     collections::VecDeque,
     io::{self, IsTerminal, Write},
     sync::{Arc, Mutex},
@@ -53,6 +54,7 @@ impl Logging {
             tracing_subscriber::fmt::layer()
                 .with_timer(LocalTimestamp)
                 .with_ansi(true)
+                .with_writer(|| ConsoleWriter)
         });
         let writer = LogWriter {
             output: output.clone(),
@@ -147,6 +149,30 @@ impl FormatTime for LocalTimestamp {
     }
 }
 
+#[derive(Clone, Copy)]
+struct ConsoleWriter;
+
+impl Write for ConsoleWriter {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.write_all(bytes)?;
+        Ok(bytes.len())
+    }
+
+    fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
+        let line = String::from_utf8_lossy(bytes);
+        let redacted = qbridge_qq::redact::text_cow(&line);
+        let out_bytes = match &redacted {
+            Cow::Borrowed(_) => bytes,
+            Cow::Owned(text) => text.as_bytes(),
+        };
+        io::stdout().lock().write_all(out_bytes)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        io::stdout().lock().flush()
+    }
+}
+
 #[derive(Clone)]
 struct LogWriter {
     output: Arc<Mutex<Output>>,
@@ -160,19 +186,26 @@ impl Write for LogWriter {
     }
 
     fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
+        let line = String::from_utf8_lossy(bytes);
+        let redacted = qbridge_qq::redact::text_cow(&line);
+        let out_bytes = match &redacted {
+            Cow::Borrowed(_) => bytes,
+            Cow::Owned(text) => text.as_bytes(),
+        };
         {
             let mut output = self.output.lock().unwrap();
             if output.recent.len() == RECENT_LINES {
                 output.recent.pop_front();
             }
-            let line = String::from_utf8_lossy(bytes);
-            output.recent.push_back(line.trim_end_matches('\n').into());
+            output
+                .recent
+                .push_back(redacted.trim_end_matches('\n').into());
             if let Some(file) = &mut output.file {
-                file.write_all(bytes)?;
+                file.write_all(out_bytes)?;
             }
         }
         if self.write_stdout {
-            io::stdout().lock().write_all(bytes)?;
+            io::stdout().lock().write_all(out_bytes)?;
         }
         Ok(())
     }

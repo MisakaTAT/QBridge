@@ -529,7 +529,7 @@ impl Hub {
             Ok(expanded) => expanded,
             Err(error) => {
                 tracing::debug!(
-                    reason = %error,
+                    reason = %qbridge_qq::redact::text(&error.to_string()),
                     "HTTP POST response did not contain a valid quick operation"
                 );
                 return;
@@ -542,7 +542,7 @@ impl Hub {
                 Err(error) => {
                     tracing::warn!(
                         action = name,
-                        reason = %error,
+                        reason = %ActionError::from(error).log_detail(),
                         "quick operation contains an action that cannot be executed"
                     );
                     return;

@@ -179,7 +179,10 @@ async fn deliver(
     match serde_json::from_slice::<Value>(&body) {
         Ok(value) => Ok(Some(value)),
         Err(error) => {
-            tracing::debug!(reason = %error, "HTTP POST response was not JSON; no quick operation");
+            tracing::debug!(
+                reason = %qbridge_qq::redact::text(&error.to_string()),
+                "HTTP POST response was not JSON; no quick operation"
+            );
             Ok(None)
         }
     }
