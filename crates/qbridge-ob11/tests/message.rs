@@ -21,7 +21,10 @@ fn parses_cq_string_into_typed_segments() {
             Segment::At(AtTarget::User(123)),
             Segment::At(AtTarget::All),
             Segment::Reply(9),
-            Segment::Face("14".into()),
+            Segment::Face {
+                id: "14".into(),
+                raw: None,
+            },
             Segment::Image(Media {
                 file: "a.png".into(),
                 url: None,
@@ -57,6 +60,36 @@ fn cq_entities_are_unescaped_once() {
         Message::from_cq("&#91;x&#93;[CQ:image,file=https://a/?x=1&amp;y=2&#44;3]").unwrap();
     assert_eq!(message.0[0], Segment::Text("[x]".into()));
     assert_eq!(message.0[1], Segment::Image(media("https://a/?x=1&y=2,3")));
+}
+
+#[test]
+fn face_raw_round_trips_as_an_escaped_cq_parameter() {
+    let value = json!([{"type": "face", "data": {
+        "id": "212", "raw": {"faceIndex": 212, "faceText": "/[托&腮,&#44;]", "faceType": 1}
+    }}]);
+    let cq = r#"[CQ:face,id=212,raw={"faceIndex":212&#44;"faceText":"/&#91;托&amp;腮&#44;&amp;#44;&#93;"&#44;"faceType":1}]"#;
+    assert_eq!(
+        Message::from_value(value.clone(), false).unwrap().to_cq(),
+        cq
+    );
+    assert_eq!(Message::from_cq(cq).unwrap().to_value(), value);
+}
+
+#[test]
+fn ignores_invalid_face_raw_without_losing_the_remaining_segments() {
+    let parsed = Message::from_cq(
+        "[CQ:face,id=3,raw=oops][CQ:face,id=4,raw=&#91;&#93;]后[CQ:image,file=a.png,raw={}]",
+    )
+    .unwrap();
+    assert_eq!(
+        parsed.to_value(),
+        json!([
+            {"type": "face", "data": {"id": "3"}},
+            {"type": "face", "data": {"id": "4"}},
+            {"type": "text", "data": {"text": "后"}},
+            {"type": "image", "data": {"file": "a.png", "raw": "{}"}},
+        ])
+    );
 }
 
 #[test]
@@ -155,7 +188,13 @@ fn node_content_is_nested_cq_in_string_form() {
     let message = Message(vec![Segment::Node(Node::Custom {
         user_id: Some("1".into()),
         nickname: None,
-        content: Message(vec![Segment::Text("a,b".into()), Segment::Face("1".into())]),
+        content: Message(vec![
+            Segment::Text("a,b".into()),
+            Segment::Face {
+                id: "1".into(),
+                raw: None,
+            },
+        ]),
         extra: Map::new(),
     })]);
     let cq = message.to_cq();

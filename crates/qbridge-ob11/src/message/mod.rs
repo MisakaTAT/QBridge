@@ -23,7 +23,10 @@ pub struct Message(pub Vec<Segment>);
 #[derive(Debug, Clone, PartialEq)]
 pub enum Segment {
     Text(String),
-    Face(String),
+    Face {
+        id: String,
+        raw: Option<Map<String, Value>>,
+    },
     Image(Media),
     Record(Media),
     Video(Media),
@@ -93,7 +96,23 @@ impl Message {
     pub fn from_cq(input: &str) -> Result<Self, MessageError> {
         cq::parse(input)
             .into_iter()
-            .map(|(kind, data)| Segment::from_parts(&kind, data))
+            .map(|(kind, mut data)| {
+                if kind == "face"
+                    && let Some(Value::String(raw)) = data.remove("raw")
+                {
+                    match serde_json::from_str::<Map<String, Value>>(&raw) {
+                        Ok(raw) => {
+                            data.insert("raw".into(), Value::Object(raw));
+                        }
+                        Err(error) => tracing::warn!(
+                            line = error.line(),
+                            column = error.column(),
+                            "invalid CQ face raw JSON object"
+                        ),
+                    }
+                }
+                Segment::from_parts(&kind, data)
+            })
             .collect::<Result<_, _>>()
             .map(Self)
     }
@@ -153,11 +172,16 @@ impl Segment {
                 Some(Value::String(text)) => Self::Text(text),
                 _ => return Err(invalid("text segment requires string text")),
             },
-            "face" => Self::Face(
-                data.get("id")
+            "face" => Self::Face {
+                id: data
+                    .get("id")
                     .and_then(scalar_text)
                     .ok_or_else(|| invalid("face segment requires id"))?,
-            ),
+                raw: match data.remove("raw") {
+                    Some(Value::Object(raw)) => Some(raw),
+                    _ => None,
+                },
+            },
             "image" => Self::Image(Media::from_data(data)?),
             "record" => Self::Record(Media::from_data(data)?),
             "video" => Self::Video(Media::from_data(data)?),
@@ -195,8 +219,11 @@ impl Segment {
                 data.insert("text".into(), Value::String(text.clone()));
                 "text"
             }
-            Self::Face(id) => {
+            Self::Face { id, raw } => {
                 data.insert("id".into(), Value::String(id.clone()));
+                if let Some(raw) = raw {
+                    data.insert("raw".into(), Value::Object(raw.clone()));
+                }
                 "face"
             }
             Self::Image(media) => {
