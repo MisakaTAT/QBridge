@@ -1,4 +1,6 @@
 mod common;
+#[path = "send/faces.rs"]
+mod faces;
 #[path = "send/images.rs"]
 mod images;
 #[path = "send/mention_image.rs"]
@@ -139,18 +141,16 @@ async fn sends_a_single_remote_image_between_text_segments() {
     service.fake.respond(200, json!({"id": "OUT"}));
     let bridge = service.bridge(store.clone());
     let image_url = format!("{}/large", service.image_url());
+    let message = json!([
+        {"type": "text", "data": {"text": "https://example.com/"}},
+        {"type": "image", "data": {"file": image_url}},
+        {"type": "text", "data": {"text": "after"}}
+    ]);
 
     let sent = run(
         &bridge,
         "send_group_msg",
-        json!({
-            "group_id": group,
-            "message": [
-                {"type": "text", "data": {"text": "https://example.com/"}},
-                {"type": "image", "data": {"file": image_url}},
-                {"type": "text", "data": {"text": "after"}}
-            ]
-        }),
+        json!({"group_id": group, "message": message}),
     )
     .await
     .unwrap();
@@ -160,13 +160,13 @@ async fn sends_a_single_remote_image_between_text_segments() {
     assert_eq!(requests[0].path, "/v2/groups/GROUP/messages");
     assert_eq!(
         requests[0].body,
-        json!({"msg_type": 2, "markdown": {"content": format!("[https://example&#46;com/](https://example.com/)![图片 #64px #64px]({image_url})after")}, "msg_id": "IN", "msg_seq": 1})
+        json!({"msg_type": 2, "markdown": {"content": format!("[https://example&#46;com/](https://example.com/)\n![图片 #64px #64px]({image_url})\nafter")}, "msg_id": "IN", "msg_seq": 1})
     );
     let id = sent["message_id"].as_i64().unwrap() as i32;
     let cached = run(&bridge, "get_msg", json!({"message_id":id}))
         .await
         .unwrap();
-    assert_eq!(cached["message"][1]["data"]["file"], image_url);
+    assert_eq!(cached["message"], message);
 }
 
 #[tokio::test]
@@ -537,23 +537,22 @@ async fn invalid_combinations_fail_before_network_access() {
     let store = memory_store();
     let group = store.identity(IdentityKind::Group, "GROUP").await.unwrap();
     let bridge = service.bridge(store);
-    let error = run(
-        &bridge,
-        "send_group_msg",
-        json!({
-            "group_id": group,
-            "message": [
-                {"type": "image", "data": {"file": "https://example.com/a.png"}},
-                {"type": "video", "data": {"file": "https://example.com/b.mp4"}}
-            ]
-        }),
-    )
-    .await
-    .unwrap_err();
-    assert_eq!(
-        error,
-        ActionError::Unsupported(UnsupportedKind::MessageCombination)
-    );
+    let image = json!({"type": "image", "data": {"file": "https://example.com/a.png"}});
+    let video = json!({"type": "video", "data": {"file": "https://example.com/b.mp4"}});
+    let markdown = json!({"type": "markdown", "data": {"content": "# 标题"}});
+    for message in [json!([image, video]), json!([markdown, image, markdown])] {
+        let error = run(
+            &bridge,
+            "send_group_msg",
+            json!({"group_id": group, "message": message}),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            error,
+            ActionError::Unsupported(UnsupportedKind::MessageCombination)
+        );
+    }
     assert!(service.fake.requests().is_empty());
 }
 

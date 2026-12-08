@@ -3,6 +3,7 @@
 pub mod commands;
 pub mod events;
 pub mod extension;
+mod face;
 mod flight;
 pub mod forward;
 pub mod group;
@@ -405,8 +406,12 @@ impl Bridge {
         {
             return Err(crate::store::Error::ReplyContextUnavailable.into());
         }
-        let expanded =
-            quick_operation::expand(self.self_id, &operation.context, &operation.operation)?;
+        let expanded = quick_operation::expand_with_sender_mention(
+            self.self_id,
+            &operation.context,
+            &operation.operation,
+            send::should_mention_sender,
+        )?;
         let mut calls = Vec::with_capacity(expanded.len());
         for (name, params) in expanded {
             calls.push(Call::parse(name, params)?);
@@ -422,10 +427,15 @@ impl Bridge {
         context: &Map<String, Value>,
         operation: &Map<String, Value>,
     ) -> Result<(), ActionError> {
-        let calls = quick_operation::expand(self.self_id, context, operation)?
-            .into_iter()
-            .map(|(name, params)| Call::parse(name, params))
-            .collect::<Result<Vec<_>, _>>()?;
+        let calls = quick_operation::expand_with_sender_mention(
+            self.self_id,
+            context,
+            operation,
+            send::should_mention_sender,
+        )?
+        .into_iter()
+        .map(|(name, params)| Call::parse(name, params))
+        .collect::<Result<Vec<_>, _>>()?;
         if calls.is_empty() {
             return Ok(());
         }

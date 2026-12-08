@@ -146,7 +146,7 @@ pub(in crate::bridge) async fn resolve_images(
             Ok(media) => media,
             Err(error) => {
                 markdown_image::log_replacement(error, "markdown_content", &image.url)?;
-                markdown_image::push_placeholder(&mut output, false);
+                markdown_image::push_placeholder(&mut output);
                 if let Some(at) = parsed.placeholder_newline(&content, &image.range) {
                     output.push_str(&content[end..at]);
                     push_text(&mut output, "\n");

@@ -1,11 +1,12 @@
 mod common;
 
-use common::{StubHandler, hub_options, sample_event, service};
+use common::{StubHandler, hub_options, memory_store, sample_event, service};
 use qbridge::{
     error::ActionError,
     server::{Hub, PostTargetConfig, reverse, session::Role},
-    store::{Error, Store},
+    store::{Error, IdentityKind, Store},
 };
+use qbridge_ob11::Call;
 use qbridge_qq::{Envelope, gateway::SessionStore};
 use serde_json::json;
 use std::{
@@ -47,6 +48,44 @@ fn storage_action_preserves_its_cause() {
     let error = ActionError::from(Error::SchemaVersion(123));
     assert_eq!(error.reason(), "STORAGE_ERROR");
     assert!(error.message().contains("123"), "{}", error.message());
+}
+
+#[tokio::test]
+async fn warns_once_for_dropped_faces_and_keeps_raw_parse_warnings_separate() {
+    let service = service().await;
+    let store = memory_store();
+    let user = store.identity(IdentityKind::User, "USER").await.unwrap();
+    let bridge = service.bridge(store);
+    let send = |message: &str| {
+        let params = json!({"user_id":user, "message":message, "active":true});
+        let call = Call::parse("send_private_msg", params.as_object().unwrap().clone()).unwrap();
+        bridge.execute(call.action)
+    };
+    let logs = Logs::default();
+    let _capture = logs.capture();
+    let face = r#"[CQ:face,id=212,raw={"faceText":"/托腮"}]"#;
+
+    service.fake.respond(200, json!({"id":"NAMED"}));
+    send(face).await.unwrap();
+    assert!(logs.text().is_empty());
+
+    service.fake.respond(200, json!({"id":"MIXED"}));
+    send(&format!("{face}[CQ:face,id=1][CQ:face,id=2,raw=broken]"))
+        .await
+        .unwrap();
+    let log = logs.text();
+    assert_eq!(
+        log.lines()
+            .filter(|line| line.contains("dropped_faces=2"))
+            .count(),
+        1
+    );
+    assert_eq!(
+        log.lines()
+            .filter(|line| line.contains("qbridge_ob11::message"))
+            .count(),
+        1
+    );
 }
 
 #[tokio::test]

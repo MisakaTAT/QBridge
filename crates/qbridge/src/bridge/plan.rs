@@ -190,7 +190,7 @@ pub fn plan(
                 }
                 reply = Some(*id);
             }
-            Segment::Face(_) => {
+            Segment::Face { .. } => {
                 return Err(ActionError::Unsupported(UnsupportedKind::Segment));
             }
             Segment::Node(node) => nodes.push(node.clone()),

@@ -20,6 +20,111 @@ fn text(value: &str) -> Value {
     json!({"type": "text", "data": {"text": value}})
 }
 
+#[tokio::test]
+async fn puts_markdown_images_on_separate_lines() {
+    let service = service().await;
+    let store = memory_store();
+    let user = store.identity(IdentityKind::User, "USER").await.unwrap();
+    let bridge = service.bridge(store);
+    let url = service.image_url();
+    let rendered = format!("![图片 #64px #64px]({url})");
+
+    for (index, (message, expected)) in [
+        (vec![text("123"), image(&url)], format!("123\n{rendered}")),
+        (
+            vec![text("123\n"), image(&url)],
+            format!("123  \n{rendered}"),
+        ),
+        (
+            vec![text("123\n"), image(&url), text("456")],
+            format!("123  \n{rendered}\n456"),
+        ),
+        (
+            vec![text("123\r"), text("\n"), image(&url), text("\r\n\r456")],
+            format!("123  \n{rendered}  \n\u{200B}  \n456"),
+        ),
+        (
+            vec![image(&url), text(""), image(&url)],
+            format!("{rendered}\n{rendered}"),
+        ),
+        (
+            vec![text("123\n "), image(&url), text("\t\n456")],
+            format!("123  \n&nbsp;\n{rendered}\n&nbsp;&nbsp;&nbsp;&nbsp;  \n456"),
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        service
+            .fake
+            .respond(200, json!({"id": format!("OUT{index}")}));
+        run(
+            &bridge,
+            "send_private_msg",
+            json!({"user_id": user, "active": true, "message": message}),
+        )
+        .await
+        .unwrap();
+
+        let requests = service.fake.take_requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(
+            requests[0].body,
+            json!({"msg_type": 2, "markdown": {"content": expected}}),
+            "case {index}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn separates_markdown_images_from_expanded_content() {
+    let service = service().await;
+    let store = memory_store();
+    let group = store.identity(IdentityKind::Group, "GROUP").await.unwrap();
+    let user = store.identity(IdentityKind::User, "USER").await.unwrap();
+    let bridge = service.bridge(store);
+    let url = service.image_url();
+    let avatar = json!({"type": "avatar", "data": {"user_id": user}});
+    let brief = json!({"type": "group_info", "data": {"group_id": group, "field": "group_brief"}});
+    service
+        .fake
+        .respond_to("/v2/groups/GROUP/info", 200, json!({"group_name": "群名"}));
+    service.fake.respond(200, json!({"id": "OUT"}));
+
+    run(
+        &bridge,
+        "send_group_msg",
+        json!({"group_id": group, "active": true, "message": [
+            avatar,
+            image(&url),
+            {"type": "group_info", "data": {"group_id": group}},
+            image(&url),
+            {"type": "face", "data": {"id": "1", "raw": {"faceText": "/微笑"}}},
+            image(&url),
+            brief,
+            text("\0\r继续"),
+            image(&url),
+            avatar,
+            image(&url),
+            brief,
+            {"type": "face", "data": {"id": "2"}},
+            text("\0")
+        ]}),
+    )
+    .await
+    .unwrap();
+
+    let requests = service.fake.requests();
+    assert_eq!(
+        requests.last().unwrap().body["markdown"]["content"],
+        format!(
+            "{avatar}\n{image}\n群名\n{image}\n/微笑\n{image}  \n继续\n{image}\n{avatar}\n{image}",
+            avatar = "[https://q&#46;qlogo&#46;cn/qqapp/1234/USER/640](https://q.qlogo.cn/qqapp/1234/USER/640)",
+            image = format_args!("![图片 #64px #64px]({url})")
+        )
+    );
+}
+
 async fn image_origin(size: usize) -> (String, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
     let requests = Arc::new(AtomicUsize::new(0));
     let mut data = PNG.to_vec();
@@ -235,7 +340,7 @@ async fn shares_a_twelve_mb_download_then_applies_the_markdown_limit() {
         run(
             &bridge,
             "send_group_msg",
-            json!({"group_id": group, "active": true, "message": [text("前\n"), image(&url), image(&url), text("")]})
+            json!({"group_id": group, "active": true, "message": [text("前"), image(&url), image(&url), text("")]})
         ),
     );
     rich.unwrap();
@@ -264,7 +369,7 @@ async fn shares_a_twelve_mb_download_then_applies_the_markdown_limit() {
         .unwrap();
     assert_eq!(
         markdown.body["markdown"]["content"],
-        format!("前  \n{PLACEHOLDER}  \n{PLACEHOLDER}")
+        format!("前\n{PLACEHOLDER}\n{PLACEHOLDER}")
     );
     origin.abort();
 }
@@ -280,8 +385,9 @@ async fn preserves_only_existing_terminal_newlines_in_handwritten_markdown_and_f
     for id in ["TERMINAL", "INLINE", "FORWARD"] {
         service.fake.respond(200, json!({"id": id}));
     }
-    let forward_node =
-        json!({"type": "node", "data": {"content": [image(&url), text(""), image(&url)]}});
+    let forward_node = json!({"type": "node", "data": {
+        "content": [image(&url), text("\n后文"), image(&url), text("")]
+    }});
     for (message, expected) in [
         (
             json!({"type": "markdown", "data": {"content": format!("**{inline}**\n")}}),
@@ -293,7 +399,7 @@ async fn preserves_only_existing_terminal_newlines_in_handwritten_markdown_and_f
         ),
         (
             json!([forward_node]),
-            format!("{PLACEHOLDER}  \n{PLACEHOLDER}"),
+            format!("{PLACEHOLDER}  \n后文\n{PLACEHOLDER}"),
         ),
     ] {
         run(
@@ -359,7 +465,7 @@ async fn uploads_an_exactly_ten_mb_material_and_reuses_it_by_content() {
     {
         assert_eq!(
             send.body["markdown"]["content"],
-            "图片![图片 #64px #64px](qqbot-media://image/v1/T)"
+            "图片\n![图片 #64px #64px](qqbot-media://image/v1/T)"
         );
     }
     origin.abort();

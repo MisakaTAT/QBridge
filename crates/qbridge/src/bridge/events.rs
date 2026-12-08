@@ -8,7 +8,7 @@ use super::notices::{
     translate_interaction,
 };
 use crate::{
-    bridge::{Bridge, unix_now},
+    bridge::{Bridge, face, unix_now},
     store::{
         Error as StoreError, IdentityKind, InboundBody, MessageTransaction, passive_window,
         profile::{GroupProfileUpdate, PrivateProfileUpdate},
@@ -447,11 +447,10 @@ pub(super) fn render_inbound(
         )?;
         at_event || mentions_bot
     } else {
-        push_text_segment(&mut segments, content);
+        face::append_content(&mut segments, content);
         true
     };
     append_attachments(&mut segments, attachments).map_err(|_| StoreError::InvalidContent)?;
-    segments.retain(|segment| !matches!(segment, Segment::Text(text) if text.is_empty()));
 
     let user_openid = member
         .as_ref()
@@ -516,10 +515,10 @@ fn append_group_content(
     let mut to_me = false;
     while !rest.is_empty() {
         let Some((index, tag)) = next_group_mention(rest) else {
-            push_text_segment(segments, rest);
+            face::append_content(segments, rest);
             break;
         };
-        push_text_segment(segments, &rest[..index]);
+        face::append_content(segments, &rest[..index]);
         match tag {
             GroupMention::All(len) => {
                 segments.push(Segment::At(AtTarget::All));
@@ -542,7 +541,7 @@ fn append_group_content(
                     segments.push(Segment::At(AtTarget::User(user_id)));
                     mention_openids.push(Some(id.to_owned()));
                 } else {
-                    push_text_segment(segments, &rest[index..index + len]);
+                    face::append_content(segments, &rest[index..index + len]);
                 }
                 rest = &rest[index + len..];
             }
@@ -632,14 +631,6 @@ fn extract_tag_id(attrs: &str) -> Option<&str> {
         }
     }
     None
-}
-
-fn push_text_segment(segments: &mut Vec<Segment>, text: &str) {
-    if let Some(Segment::Text(existing)) = segments.last_mut() {
-        existing.push_str(text);
-    } else {
-        segments.push(Segment::Text(text.to_owned()));
-    }
 }
 
 fn append_attachments(
@@ -767,12 +758,8 @@ fn quoted_snapshot(data: &Value, reference: &str) -> Option<Message> {
                 }));
             }
         }
-        if let Some(content) = element
-            .get("content")
-            .and_then(Value::as_str)
-            .filter(|text| !text.is_empty())
-        {
-            segments.push(Segment::Text(content.to_owned()));
+        if let Some(content) = element.get("content").and_then(Value::as_str) {
+            face::append_content(&mut segments, content);
         }
         if !segments.is_empty() {
             return Some(Message(segments));

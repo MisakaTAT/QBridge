@@ -397,7 +397,13 @@ fn rejects_nodes_mixed_with_other_content() {
 
 #[test]
 fn rejects_unsupported_segments_and_empty_messages() {
-    for segment in [Segment::Face("1".into()), other("shake", json!({}))] {
+    for segment in [
+        Segment::Face {
+            id: "1".into(),
+            raw: None,
+        },
+        other("shake", json!({})),
+    ] {
         assert_eq!(
             plan_message(Message(vec![segment]), json!({})).unwrap_err(),
             ActionError::Unsupported(UnsupportedKind::Segment)

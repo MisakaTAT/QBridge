@@ -2,8 +2,8 @@
 
 use crate::{
     bridge::{
-        Bridge,
-        markdown::{push_escaped, push_text},
+        Bridge, face,
+        markdown::{self, push_escaped},
         markdown_image,
         message_cache::{self, SendOpenIds},
         remote_image::ImageBytes,
@@ -15,37 +15,20 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use qbridge_ob11::{AtTarget, EventKind, Media, Message, Node, Segment};
 use qbridge_qq::Peer;
 
-/// 在发送和缓存之前丢弃自定义节点的作者字段。
-pub(super) fn discard_authors(node: &mut Node) {
-    if let Node::Custom {
-        user_id,
-        nickname,
-        content,
-        ..
-    } = node
-    {
-        *user_id = None;
-        *nickname = None;
-        for segment in &mut content.0 {
-            if let Segment::Node(child) = segment {
-                discard_authors(child);
-            }
-        }
-    }
-}
-
 /// 按节点顺序渲染合并转发正文。
 pub async fn render(bridge: &Bridge, nodes: &[Node], now: i64) -> Result<String, ActionError> {
-    render_nodes(bridge, nodes, now, None).await
+    let mut message = Message(nodes.iter().cloned().map(Segment::Node).collect());
+    let (content, _) = render_nodes(bridge, &mut message, now, None).await?;
+    Ok(content)
 }
 
 pub(super) async fn render_for_send(
     bridge: &Bridge,
     peer: &Peer,
-    nodes: &[Node],
+    message: &mut Message,
     openids: &SendOpenIds,
     now: i64,
-) -> Result<String, ActionError> {
+) -> Result<(String, usize), ActionError> {
     let bot_id = bridge.state.bot_id().await;
     let source = MentionSource {
         peer,
@@ -54,16 +37,16 @@ pub(super) async fn render_for_send(
             bot_id: bot_id.as_deref(),
         },
     };
-    render_nodes(bridge, nodes, now, Some(source)).await
+    render_nodes(bridge, message, now, Some(source)).await
 }
 
 async fn render_nodes(
     bridge: &Bridge,
-    nodes: &[Node],
+    message: &mut Message,
     now: i64,
     mut source: Option<MentionSource<'_>>,
-) -> Result<String, ActionError> {
-    if nodes.is_empty() {
+) -> Result<(String, usize), ActionError> {
+    if message.0.is_empty() {
         return Err(ActionError::BadParam(
             "forward messages must contain at least one node".into(),
         ));
@@ -72,18 +55,28 @@ async fn render_nodes(
         bridge,
         now,
         remote_images: Default::default(),
+        dropped_faces: 0,
     };
     let mut output = String::new();
-    for node in nodes {
-        let rendered = renderer.render_node(node, false, source.as_mut()).await?;
-        push_block(&mut output, rendered);
+    for mut segment in std::mem::take(&mut message.0) {
+        if let Segment::Node(node) = &mut segment {
+            let rendered = renderer.render_node(node, false, source.as_mut()).await?;
+            if rendered.is_empty() {
+                continue;
+            }
+            push_block(&mut output, rendered);
+        }
+        message.0.push(segment);
     }
     if output.is_empty() {
+        if renderer.dropped_faces != 0 {
+            return Err(ActionError::Unsupported(UnsupportedKind::Segment));
+        }
         return Err(ActionError::BadParam(
             "forward message content must not be empty".into(),
         ));
     }
-    Ok(output)
+    Ok((output, renderer.dropped_faces))
 }
 
 async fn upload_local_image(
@@ -115,6 +108,7 @@ struct Renderer<'a> {
     bridge: &'a Bridge,
     now: i64,
     remote_images: markdown_image::RemoteImages,
+    dropped_faces: usize,
 }
 
 struct MentionSource<'a> {
@@ -157,33 +151,40 @@ fn push_block(output: &mut String, block: String) {
     output.push_str(&block);
 }
 
-fn flush_inline_text(block: &mut String, text: &mut String, after_placeholder: &mut bool) {
-    if std::mem::take(after_placeholder) {
-        push_text(block, "\n");
-    }
-    push_text(block, text);
+fn flush_inline_text(block: &mut markdown::Body, text: &mut String) {
+    block.push_text(text);
     text.clear();
 }
 
 impl Renderer<'_> {
     async fn render_node(
         &mut self,
-        node: &Node,
+        node: &mut Node,
         from_cache: bool,
         source: Option<&mut MentionSource<'_>>,
     ) -> Result<String, ActionError> {
         match node {
-            Node::Custom { content, .. } => self.render_message(content, from_cache, source).await,
+            Node::Custom {
+                user_id,
+                nickname,
+                content,
+                ..
+            } => {
+                // 在渲染和缓存之前丢弃自定义节点的作者字段
+                *user_id = None;
+                *nickname = None;
+                self.render_message(content, from_cache, source).await
+            }
             Node::Reference(id) => {
                 let cached = message_cache::read(self.bridge, *id, self.now).await?;
-                let EventKind::Message(message) = cached.event.kind else {
+                let EventKind::Message(mut message) = cached.event.kind else {
                     unreachable!()
                 };
                 let mut source = MentionSource {
                     peer: &cached.peer,
                     targets: MentionTargets::Cached(cached.mention_openids.iter()),
                 };
-                self.render_message(&message.message, true, Some(&mut source))
+                self.render_message(&mut message.message, true, Some(&mut source))
                     .await
             }
         }
@@ -191,40 +192,37 @@ impl Renderer<'_> {
 
     async fn render_message(
         &mut self,
-        message: &Message,
+        message: &mut Message,
         from_cache: bool,
         mut source: Option<&mut MentionSource<'_>>,
     ) -> Result<String, ActionError> {
         let mut output = String::new();
-        let mut block = String::new();
+        let mut block = markdown::Body::default();
         let mut pending_text = String::new();
-        // 图片占位只在同一正文块还有内容时补换行。
-        let mut after_placeholder = false;
-        let mut skipped_reply = false;
-        for segment in &message.0 {
-            match segment {
-                Segment::Reply(_) => skipped_reply = true,
+        let dropped = face::replace_for_send(message);
+        self.dropped_faces += dropped;
+        let mut skipped_content = dropped != 0;
+        for mut segment in std::mem::take(&mut message.0) {
+            match &mut segment {
+                Segment::Reply(_) => skipped_content = true,
                 Segment::Text(text) => pending_text.push_str(text),
                 Segment::Node(node) => {
                     let rendered =
                         Box::pin(self.render_node(node, from_cache, source.as_deref_mut())).await?;
                     if rendered.is_empty() {
-                        skipped_reply = true;
+                        skipped_content = true;
                         continue;
                     }
-                    if !pending_text.is_empty() {
-                        flush_inline_text(&mut block, &mut pending_text, &mut after_placeholder);
-                    }
-                    push_block(&mut output, std::mem::take(&mut block));
+                    flush_inline_text(&mut block, &mut pending_text);
+                    push_block(&mut output, std::mem::take(&mut block).into_content());
                     push_block(&mut output, rendered);
-                    after_placeholder = false;
                 }
                 Segment::At(AtTarget::All) => {
-                    flush_inline_text(&mut block, &mut pending_text, &mut after_placeholder);
-                    block.push_str("@全体成员");
+                    flush_inline_text(&mut block, &mut pending_text);
+                    block.start_inline().push_str("@全体成员");
                 }
                 Segment::At(AtTarget::User(user_id)) => {
-                    flush_inline_text(&mut block, &mut pending_text, &mut after_placeholder);
+                    flush_inline_text(&mut block, &mut pending_text);
                     let name = if let Some(source) = source.as_deref_mut()
                         && let Some(openid) = source.openid(*user_id, self.bridge.self_id)
                     {
@@ -235,41 +233,34 @@ impl Renderer<'_> {
                     } else {
                         None
                     };
-                    block.push('@');
-                    push_escaped(&mut block, &name.unwrap_or_else(|| user_id.to_string()));
+                    let text = block.start_inline();
+                    text.push('@');
+                    push_escaped(text, &name.unwrap_or_else(|| user_id.to_string()));
                 }
                 Segment::Image(media) => {
-                    flush_inline_text(&mut block, &mut pending_text, &mut after_placeholder);
-                    if !block.is_empty() && !block.ends_with('\n') {
-                        block.push('\n');
-                    }
+                    flush_inline_text(&mut block, &mut pending_text);
                     match self.render_image(media, from_cache).await {
-                        Ok(rendered) => {
-                            block.push_str(&rendered);
-                            block.push('\n');
-                        }
+                        Ok(rendered) => block.start_image().push_str(&rendered),
                         Err(error) => {
                             let url = media.url.as_deref().unwrap_or(&media.file);
                             markdown_image::log_replacement(error, "forward", url)?;
-                            markdown_image::push_placeholder(&mut block, false);
-                            after_placeholder = true;
+                            markdown_image::push_placeholder(block.start_image());
                         }
                     }
                 }
                 Segment::Other { .. }
-                | Segment::Face(_)
+                | Segment::Face { .. }
                 | Segment::Record(_)
                 | Segment::Video(_)
                 | Segment::File(_) => {
                     return Err(ActionError::Unsupported(UnsupportedKind::Segment));
                 }
             }
+            message.0.push(segment);
         }
-        if !pending_text.is_empty() {
-            flush_inline_text(&mut block, &mut pending_text, &mut after_placeholder);
-        }
-        push_block(&mut output, block);
-        if output.is_empty() && !skipped_reply {
+        flush_inline_text(&mut block, &mut pending_text);
+        push_block(&mut output, block.into_content());
+        if output.is_empty() && !skipped_content {
             return Err(ActionError::BadParam(
                 "forward node content must not be empty".into(),
             ));

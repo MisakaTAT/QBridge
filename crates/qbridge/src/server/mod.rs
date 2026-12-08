@@ -7,6 +7,7 @@ pub mod session;
 pub mod ws;
 
 use crate::{
+    bridge::send::should_mention_sender,
     error::ActionError,
     store::{Outbox, Store, WEBSOCKET},
 };
@@ -525,7 +526,12 @@ impl Hub {
             }
             return;
         }
-        let expanded = match quick_operation::expand(self.self_id(), context, operation) {
+        let expanded = match quick_operation::expand_with_sender_mention(
+            self.self_id(),
+            context,
+            operation,
+            should_mention_sender,
+        ) {
             Ok(expanded) => expanded,
             Err(error) => {
                 tracing::debug!(

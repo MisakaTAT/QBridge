@@ -140,11 +140,8 @@ pub(super) fn log_replacement(
     Ok(())
 }
 
-pub(super) fn push_placeholder(output: &mut String, following: bool) {
+pub(super) fn push_placeholder(output: &mut String) {
     push_text(output, TOO_LARGE);
-    if following {
-        push_text(output, "\n");
-    }
 }
 
 pub(super) fn content_type(file_name: &str) -> &'static str {

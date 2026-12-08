@@ -188,6 +188,101 @@ async fn sending_a_forward_keeps_its_outer_reply() {
 }
 
 #[tokio::test]
+async fn forward_renders_face_names_and_prunes_empty_custom_and_reference_nodes() {
+    let service = service().await;
+    let store = memory_store();
+    let target = store.identity(IdentityKind::User, "USER").await.unwrap();
+    let bridge = service.bridge(store);
+    let time = now();
+    let incoming = |id: &str, content: &str| {
+        Envelope::parse(
+            None,
+            "C2C_MESSAGE_CREATE",
+            json!({
+                "id":id, "timestamp":time, "author":{"user_openid":"USER"}, "content":content
+            }),
+        )
+    };
+    let skipped = bridge
+        .translate(incoming("BARE", r#"<faceType=1,faceId="2",ext="A">"#))
+        .await
+        .unwrap();
+    let named = bridge
+        .translate(incoming(
+            "NAMED",
+            r#"<faceType=1,faceId="212",ext="eyJ0ZXh0Ijoi5omY6IWuIn0=">"#,
+        ))
+        .await
+        .unwrap();
+    let message_id = |event: qbridge_ob11::Event| match event.kind {
+        qbridge_ob11::EventKind::Message(message) => message.message_id,
+        _ => panic!("expected a message"),
+    };
+    let skipped_id = message_id(skipped);
+    let named_id = message_id(named);
+    let reference = |id: i32| json!({"type":"node","data":{"id":id.to_string()}});
+    let empty_custom = json!({"type":"node","data":{"content":"[CQ:face,id=2]"}});
+    let nested = json!({"type":"node","data":{"content":[
+        reference(skipped_id),
+        empty_custom,
+        {"type":"node","data":{"nickname":"A","content":r#"前[CQ:face,id=3,raw={"faceText":"/文字"}]后"#}},
+    ]}});
+    let request = |segments| SendMsg {
+        target: Target::Private(target),
+        message: Message::from_value(segments, false).unwrap(),
+        extra: Map::from_iter([("active".into(), json!(true))]),
+    };
+
+    let dropped = send::send(
+        &bridge,
+        request(json!([reference(skipped_id), empty_custom])),
+        time,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(dropped.reason(), "UNSUPPORTED_SEGMENT");
+    assert!(service.fake.requests().is_empty());
+
+    service.fake.respond(200, json!({"id":"FORWARD"}));
+    let sent = send::send(
+        &bridge,
+        request(json!([reference(skipped_id), nested, reference(named_id)])),
+        time,
+    )
+    .await
+    .unwrap();
+    let requests = service.fake.take_requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(
+        requests[0].body["markdown"]["content"],
+        "前/文字后\n\n-----\n\n/托腮"
+    );
+    let message_id = sent["message_id"].as_i64().unwrap().try_into().unwrap();
+    let cached = query::get_msg(&bridge, MessageRef { message_id }, time)
+        .await
+        .unwrap();
+    assert_eq!(
+        cached["message"],
+        json!([
+            {"type":"node","data":{"content":[
+                {"type":"node","data":{"content":[{"type":"text","data":{"text":"前/文字后"}}]}},
+            ]}},
+            reference(named_id),
+        ])
+    );
+    let original = query::get_msg(
+        &bridge,
+        MessageRef {
+            message_id: named_id,
+        },
+        time,
+    )
+    .await
+    .unwrap();
+    assert_eq!(original["message"][0]["data"]["raw"]["faceText"], "/托腮");
+}
+
+#[tokio::test]
 async fn forward_mentions_use_the_original_group_and_only_local_profiles() {
     let service = service().await;
     let store = memory_store();
@@ -455,6 +550,10 @@ async fn uploads_a_remote_image_once_across_nested_and_cached_nodes() {
         Message(vec![
             Segment::Node(Node::Reference(id)),
             Segment::Image(media(&image_url)),
+            Segment::Text("\n图后".into()),
+            Segment::Image(media(&image_url)),
+            Segment::At(AtTarget::All),
+            Segment::Image(media(&image_url)),
         ]),
     );
     let group = store.identity(IdentityKind::Group, "GROUP").await.unwrap();
@@ -471,8 +570,11 @@ async fn uploads_a_remote_image_once_across_nested_and_cached_nodes() {
     .unwrap();
     let requests = service.fake.requests();
     let output = &requests.last().unwrap().body["markdown"]["content"];
-    let expected = "![图片 #64px #64px](qqbot-media://image/v1/T)\n";
-    assert_eq!(output, &format!("{expected}\n-----\n\n{expected}"));
+    let image = "![图片 #64px #64px](qqbot-media://image/v1/T)";
+    assert_eq!(
+        output,
+        &format!("{image}\n\n-----\n\n{image}  \n图后\n{image}\n@全体成员\n{image}")
+    );
     assert_eq!(
         requests
             .iter()

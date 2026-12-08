@@ -1,4 +1,6 @@
 mod common;
+#[path = "events/faces.rs"]
+mod faces;
 
 use common::*;
 use qbridge::{

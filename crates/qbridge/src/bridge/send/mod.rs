@@ -8,7 +8,7 @@ pub(super) use upload::{file_info, parse_file_uri};
 
 use crate::{
     bridge::{
-        Bridge, QuickMessage, forward, group, markdown, markdown_image,
+        Bridge, QuickMessage, face, forward, group, markdown, markdown_image,
         message_cache::{self, SendOpenIds},
         plan::{
             self, Body, MediaKind, MediaPlan, MediaSource, Plan, StreamState, TextFormat, TextPart,
@@ -29,6 +29,23 @@ pub async fn send(bridge: &Bridge, request: SendMsg, now: i64) -> Result<Value, 
     send_bound(bridge, request, now, None).await
 }
 
+pub(crate) fn should_mention_sender(reply: &Message) -> bool {
+    !face::has_face(reply) || has_body(reply)
+}
+
+fn has_body(message: &Message) -> bool {
+    message.0.iter().any(|segment| match segment {
+        Segment::Text(text) => !text.is_empty(),
+        Segment::Face { raw, .. } => face::fallback_text(raw.as_ref()).is_some(),
+        Segment::Reply(_) => false,
+        Segment::Other { kind, .. } => !matches!(
+            kind.as_str(),
+            "active" | "wakeup" | "keyboard" | "stream" | "member" | "set_group"
+        ),
+        _ => true,
+    })
+}
+
 pub(super) async fn send_bound(
     bridge: &Bridge,
     request: SendMsg,
@@ -36,7 +53,13 @@ pub(super) async fn send_bound(
     binding: Option<&QuickMessage>,
 ) -> Result<Value, ActionError> {
     let started = std::time::Instant::now();
-    for segment in &request.message.0 {
+    let (action_data, mut message) = extract_actions(request.message);
+    let dropped_faces = face::replace_for_send(&mut message);
+    let actions_only = message.0.is_empty() && !action_data.is_empty();
+    if dropped_faces != 0 && !actions_only && !has_body(&message) {
+        return Err(ActionError::Unsupported(UnsupportedKind::Segment));
+    }
+    for segment in &message.0 {
         if let Segment::Reply(id) = segment
             && bridge.store.is_snapshot(*id).await?
         {
@@ -45,8 +68,7 @@ pub(super) async fn send_bound(
     }
     if !bridge.group_member_mentions
         && matches!(request.target, Target::Group(_))
-        && request
-            .message
+        && message
             .0
             .iter()
             .any(|segment| matches!(segment, Segment::At(AtTarget::User(_))))
@@ -59,45 +81,50 @@ pub(super) async fn send_bound(
         Some(binding) => binding.peer.clone(),
         None => resolve_peer(bridge, request.target).await?,
     };
-    let (action_data, message) = extract_actions(request.message);
     let mut group_actions = Vec::with_capacity(action_data.len());
     for data in &action_data {
         group_actions.push(group_code::prepare(bridge, request.target, data, now, binding).await?);
     }
-    let outgoing = if message.0.is_empty() {
-        None
-    } else {
-        let plan = plan::plan(request.target, &message, &request.extra)?;
-        let (segments, openids) =
-            message_cache::prepare_outbound(bridge, request.target, &peer, &message, binding)
-                .await?;
-        let resolved = resolve(bridge, peer, plan, &openids, now).await?;
-        Some((resolved, segments))
-    };
-    let Some((resolved, segments)) = outgoing else {
+    let (message_id, dropped_faces) = if message.0.is_empty() {
         for action in group_actions {
             action.execute(bridge).await?;
         }
-        return Ok(json!({"message_id": 0}));
+        (0, dropped_faces)
+    } else {
+        let plan = plan::plan(request.target, &message, &request.extra)?;
+        let forward = matches!(plan.body, Body::Forward { .. });
+        let mut segments = message.to_value();
+        let openids =
+            message_cache::outbound_openids(bridge, request.target, &peer, &mut segments, binding)
+                .await?;
+        if !forward {
+            message_cache::encode_outbound(&mut segments, bridge.self_id, &openids)?;
+        }
+        let (resolved, dropped_in_forward) =
+            resolve(bridge, peer, plan, &openids, now, &mut message).await?;
+        if forward {
+            segments = message.to_value();
+            message_cache::encode_outbound(&mut segments, bridge.self_id, &openids)?;
+        }
+        let message_id = deliver(bridge, resolved, segments, group_actions, now, started).await?;
+        (message_id, dropped_faces + dropped_in_forward)
     };
-    let message_id = deliver(bridge, resolved, segments, group_actions, now, started).await?;
+    if dropped_faces != 0 {
+        tracing::warn!(dropped_faces, "dropped face segments with no fallback text");
+    }
     Ok(json!({ "message_id": message_id }))
 }
 
 fn extract_actions(message: Message) -> (Vec<serde_json::Map<String, Value>>, Message) {
     let mut actions = Vec::new();
     let mut kept = Vec::new();
-    for mut segment in message.0 {
-        match &mut segment {
+    for segment in message.0 {
+        match segment {
             Segment::Other { kind, data } if kind == "set_group" => {
-                actions.push(std::mem::take(data));
+                actions.push(data);
             }
             Segment::Other { kind, .. } if kind == "member" => {}
-            Segment::Node(node) => {
-                forward::discard_authors(node);
-                kept.push(segment);
-            }
-            _ => kept.push(segment),
+            segment => kept.push(segment),
         }
     }
     (actions, Message(kept))
@@ -158,7 +185,8 @@ async fn resolve(
     plan: Plan,
     openids: &SendOpenIds,
     now: i64,
-) -> Result<Resolved, ActionError> {
+    message: &mut Message,
+) -> Result<(Resolved, usize), ActionError> {
     let mut reference = None;
     let mut reply_inbound = None;
     if let Some(reply) = plan.reply {
@@ -175,6 +203,7 @@ async fn resolve(
         reference = quote.reference;
     }
 
+    let mut dropped_faces = 0;
     let body = match plan.body {
         Body::Text { parts, format } => {
             let content = resolve_text(bridge, &parts, format, openids).await?;
@@ -224,8 +253,10 @@ async fn resolve(
             state,
             text: resolve_text(bridge, &text, TextFormat::Plain, openids).await?,
         },
-        Body::Forward { nodes } => {
-            let content = forward::render_for_send(bridge, &peer, &nodes, openids, now).await?;
+        Body::Forward { .. } => {
+            let (content, dropped) =
+                forward::render_for_send(bridge, &peer, message, openids, now).await?;
+            dropped_faces = dropped;
             ResolvedBody::Markdown {
                 markdown: Markdown::Content { content },
                 keyboard: None,
@@ -233,14 +264,17 @@ async fn resolve(
         }
     };
 
-    Ok(Resolved {
-        peer,
-        body,
-        reference,
-        reply_inbound,
-        active: plan.active,
-        wakeup: plan.wakeup,
-    })
+    Ok((
+        Resolved {
+            peer,
+            body,
+            reference,
+            reply_inbound,
+            active: plan.active,
+            wakeup: plan.wakeup,
+        },
+        dropped_faces,
+    ))
 }
 
 fn resolve_keyboard(
@@ -285,40 +319,40 @@ async fn resolve_text(
     openids: &SendOpenIds,
 ) -> Result<String, ActionError> {
     let mut uploaded_images = markdown_image::RemoteImages::default();
-    let mut text = String::new();
+    let mut body = markdown::Body::default();
     let mut pending_text = String::new();
-    let append_literal = |text: &mut String, value: &str| match format {
-        TextFormat::Plain => text.push_str(value),
-        TextFormat::Markdown => markdown::push_text(text, value),
+    let append_literal = |body: &mut markdown::Body, value: &str| match format {
+        TextFormat::Plain => body.start_inline().push_str(value),
+        TextFormat::Markdown => body.push_text(value),
     };
     for (index, part) in parts.iter().enumerate() {
         match part {
             TextPart::Text(value) if matches!(format, TextFormat::Markdown) => {
                 pending_text.push_str(value);
                 if !matches!(parts.get(index + 1), Some(TextPart::Text(_))) {
-                    markdown::push_text(&mut text, &pending_text);
+                    body.push_text(&pending_text);
                     pending_text.clear();
                 }
             }
-            TextPart::Text(value) => text.push_str(value),
-            TextPart::AtAll => text.push_str("<qqbot-at-everyone />"),
+            TextPart::Text(value) => body.start_inline().push_str(value),
+            TextPart::AtAll => body.start_inline().push_str("<qqbot-at-everyone />"),
             TextPart::Image { source, file_name } => {
                 match markdown_image::resolve(bridge, &mut uploaded_images, source, file_name).await
                 {
-                    Ok(rendered) => text.push_str(&rendered),
+                    Ok(rendered) => body.start_image().push_str(&rendered),
                     Err(error) => {
                         let url = match source {
                             MediaSource::Url(url) => url,
                             _ => return Err(error),
                         };
                         markdown_image::log_replacement(error, "image_segment", url)?;
-                        markdown_image::push_placeholder(&mut text, index + 1 < parts.len());
+                        markdown_image::push_placeholder(body.start_image());
                     }
                 }
             }
             TextPart::Avatar(id) => {
                 let openid = message_cache::send_openid(openids, IdentityKind::User, *id)?;
-                append_literal(&mut text, &bridge.qq.avatar_url(openid));
+                append_literal(&mut body, &bridge.qq.avatar_url(openid));
             }
             TextPart::GroupInfo { group_id, field } => {
                 let openid = message_cache::send_openid(openids, IdentityKind::Group, *group_id)?;
@@ -337,17 +371,18 @@ async fn resolve_text(
                         ));
                     }
                 };
-                append_literal(&mut text, &value);
+                append_literal(&mut body, &value);
             }
             TextPart::At(id) => {
                 let member = message_cache::send_openid(openids, IdentityKind::User, *id)?;
+                let text = body.start_inline();
                 text.push_str("<qqbot-at-user id=\"");
                 text.push_str(member);
                 text.push_str("\" />");
             }
         }
     }
-    Ok(text)
+    Ok(body.into_content())
 }
 
 async fn deliver(

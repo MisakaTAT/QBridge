@@ -28,16 +28,15 @@ pub(super) fn send_openid(
         .ok_or(ActionError::NotFound(NotFoundKind::UnknownTarget))
 }
 
-pub(super) async fn prepare_outbound(
+pub(super) async fn outbound_openids(
     bridge: &Bridge,
     target: Target,
     peer: &Peer,
-    message: &Message,
+    segments: &mut Value,
     binding: Option<&QuickMessage>,
-) -> Result<(Value, SendOpenIds), ActionError> {
-    let mut segments = message.to_value();
+) -> Result<SendOpenIds, ActionError> {
     let mut keys = HashSet::new();
-    visit_number_fields(&mut segments, false, &mut |field, value| {
+    visit_number_fields(segments, false, &mut |field, value| {
         if let Some(id) = field.input_number(value)?
             && !(field.is_node_at() && id == bridge.self_id)
         {
@@ -67,13 +66,21 @@ pub(super) async fn prepare_outbound(
     if let Some((key, member)) = sender {
         openids.insert(key, member.as_str().to_owned());
     }
-    visit_number_fields(&mut segments, false, &mut |field, value| {
+    Ok(openids)
+}
+
+pub(super) fn encode_outbound(
+    segments: &mut Value,
+    self_id: i64,
+    openids: &SendOpenIds,
+) -> Result<(), ActionError> {
+    visit_number_fields(segments, false, &mut |field, value| {
         if let Some(id) = field.input_number(value)? {
-            if field.is_node_at() && id == bridge.self_id {
+            if field.is_node_at() && id == self_id {
                 *value = json!(SELF_AT);
                 return Ok(());
             }
-            let openid = match send_openid(&openids, field.kind(), id) {
+            let openid = match send_openid(openids, field.kind(), id) {
                 Err(ActionError::NotFound(NotFoundKind::UnknownTarget)) if field.is_node_at() => {
                     return Ok(());
                 }
@@ -82,8 +89,7 @@ pub(super) async fn prepare_outbound(
             *value = json!({"openid": openid, "as_string": value.is_string()});
         }
         Ok::<(), ActionError>(())
-    })?;
-    Ok((segments, openids))
+    })
 }
 
 #[derive(Clone, Copy)]
