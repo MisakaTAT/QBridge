@@ -115,13 +115,15 @@ OneBot v11 的 38 个标准动作名中，QBridge 没有实现的会返回 `UNSU
 | `markdown` | 支持 | 正文或 `custom_template_id` + `params` |
 | `keyboard` | 支持 | 模板 `id` 或自定义 `content`；必须有 Markdown；最多 5 行、每行 5 键；自定义按钮 `permission.specify_user_ids` 中的本地数字 ID 自动转换为 OpenID |
 | `node` | 支持 | 纯 node 消息或合并转发扩展动作，渲染为一条 Markdown |
-| `tts` / `face` / `share` / `music` / `xml` / `json` | 不支持 | 返回 `UNSUPPORTED_SEGMENT`；QQ 官方没有对应的通用消息类型，不能用文本伪造 |
+| `face` | 文本回退 | 有非空 `raw.faceText` 时按原值发送文字并合并相邻文本。没有可用文字时丢弃表情，继续发送其余内容并记录 WARN。正文因此为空时返回 `UNSUPPORTED_SEGMENT`，只剩合法 `set_group` 动作时仍执行动作 |
+| `tts` / `share` / `music` / `xml` / `json` | 不支持 | 返回 `UNSUPPORTED_SEGMENT`；QQ 官方没有对应的通用消息类型，不能用文本伪造 |
 
 组合规则：
 
 - 群聊和私聊的 Markdown 图文按 OB11 段顺序渲染，支持 `reply`。公网外链保留原 URL，宽高未知时省略尺寸。回环、私网 IP、配置强制转存的域名和本地图片使用 `qqbot-media://` 素材，每张上限 10 MB。待上传的远程图片超限时原位替换为 `[图片过大]`，后面还有正文时换行。`image` 段的 Base64 输入上限为 5 MiB。
 - `record`、`video`、`file` 每条消息只能发送其中一个，可附普通文本。与 `at`、图片或其他媒体段混排返回 `UNSUPPORTED_MESSAGE_COMBINATION`。
 - `[qq].group_member_mentions` 默认开启。关闭后，发送含指定成员 `at` 段的群消息会返回 `UNSUPPORTED_SEGMENT`，包括带 `at_sender=true` 的群快速回复。`qq=all` 仍可使用。开启后会自动转 Markdown 发送。
+- 群快速回复在自动提及发送者前判断表情过滤后的正文是否可发。调用方提供的回复只有无可用文字的表情时返回 `UNSUPPORTED_SEGMENT`。
 - 自动转换的 Markdown 会拼接相邻 `text` 段，在连续可见 ASCII 中识别带协议的 HTTP(S) 网址并转换为链接形式。与 Markdown 语法有关的特殊字符会被转义以保持普通文本语义。
 - 显式 `markdown` 正文中的 HTTP(S) 图片沿用同一套外链、素材和超限规则。普通超链接、代码和已有 `qqbot-media://` 引用按原文发送。图文卡片的封面 `pic_url` 使用 HTTPS 地址，Markdown/Ark 模板的参数由模板定义。
 - 显式 `markdown` 段的文字和图片应写进该段正文。与独立的 `text` 或媒体段混排会返回 `UNSUPPORTED_MESSAGE_COMBINATION`。
@@ -150,6 +152,7 @@ OneBot v11 的 38 个标准动作名中，QBridge 没有实现的会返回 `UNSU
 
 - 节点正文按原顺序展开，相邻节点用独占一行的 `-----` 分隔。缓存引用节点取原消息正文，嵌套节点使用相同格式。
 - 渲染时跳过节点正文中的 `reply` 段，也跳过因此变空的节点。整份转发没有可发送内容时返回参数错误。普通 `send_msg` 中与 `node` 并列的 `reply` 可为整条转发添加引用。
+- 自定义、嵌套和缓存引用节点都使用 `face` 的文本回退规则。因表情过滤而变空的节点会从转发正文和出站缓存中移除，整份转发因此为空时返回 `UNSUPPORTED_SEGMENT`。
 - 节点文本使用与图文混排和群成员提及相同的 Markdown 转义和网址识别规则。
 - 节点中的 `at` 发给 QQ 时作为普通文字显示。`at(all)` 显示为 `@全体成员`。引用节点按原消息会话查资料，自定义节点使用发送目标，嵌套节点沿用当前会话。群聊依次使用本地群名片、昵称、ID，私聊依次使用本地昵称、ID。可读取库中仍存在的过期资料，缺失时直接使用ID。
 - 自定义节点接受 OB11 作者字段 `user_id` / `uin` 和 `nickname` / `name`。发送时静默丢弃这些值，`get_msg` 读取本次发送的节点时也会省略它们。
@@ -173,6 +176,8 @@ OneBot v11 的 38 个标准动作名中，QBridge 没有实现的会返回 `UNSU
 | `INTERACTION_CREATE` | `notice` / `interaction`，子类型 `button` |
 
 - 附件按 MIME 转为 `image`、`record`、`video`；其他类型转为 `qq_attachment` 扩展段。
+- 入站有非零 `faceId` 的 QQ 表情转为 `face` 段，`id` 为原始数字串。`raw` 对象包含整数 `faceIndex`、字符串 `faceText` 和整数 `faceType`。`faceText` 使用 QQ 表情名称并加 `/` 前缀，名称无法解析时写入空字符串并记录 WARN。`CQ:face` 的 `raw` 参数使用按 CQ 规则转义的紧凑 JSON，反向解析失败时忽略该字段并记录 WARN。
+- 类型 `6` 的正文占位标签会移除，自定义表情按图片附件处理。空或全零 ID 的其他表情使用 `ext` 的非空 `text` 作为字面文本并合并相邻文本，解析失败时记录 WARN 并保留原标签。实时事件、`get_msg` 和新建引用快照使用相同的表情解析规则。
 - 入站消息有非空 `ref_msg_idx` 时去掉正文开头的一个半角空格（给官方bug擦屁股），优先匹配同会话内未过期的真实消息。真实消息重号时取本地 ID 最大的一条，其次复用同索引的有效还原消息。匹配成功后在首位生成 `reply`。
 - 表中无匹配时，从 `qq.data.msg_elements` 取首个 `msg_idx` 精确匹配且能还原内容的元素，按顺序保存有 URL 的图片和非空文本。图片的 `file` 和 `url` 使用原始 URL。存在可用内容时创建还原消息，用其本地 ID 生成 `reply`。`get_msg` 回读时也可补建。
 - `get_msg` 返回还原消息时使用创建时刻，`user_id` 和 `sender.user_id` 都为 `0`。图片可通过 `get_image` 查询，合并转发可通过 `node.id` 展开其正文。撤回返回 `113 MESSAGE_NOT_OWNED`，用作快速操作上下文返回 `111 REPLY_CONTEXT_UNAVAILABLE`。

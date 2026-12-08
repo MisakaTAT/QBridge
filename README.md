@@ -256,8 +256,8 @@ docker logs qbridge
 - [x] `[CQ:group_info]`
 - [x] `[CQ:member]`
 - [x] `[CQ:set_group]`
+- [x] `[CQ:face]` 部分支持
 - [ ] `[CQ:tts]`
-- [ ] `[CQ:face]`
 - [ ] `[CQ:share]`
 - [ ] `[CQ:music]`
 - [ ] `[CQ:xml]`
