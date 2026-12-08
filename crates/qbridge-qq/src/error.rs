@@ -495,6 +495,7 @@ impl Error {
         self.http_status() == Some(http_status::TOO_MANY_REQUESTS)
     }
 
+    /// 是否表示远端图片素材已确认不存在或已被删除（`40035008` 或无业务错误码的 HTTP `404`）。
     pub fn is_media_image_missing(&self) -> bool {
         matches!(self.code(), Some(40035008))
             || (self.http_status() == Some(http_status::NOT_FOUND) && self.code().is_none())

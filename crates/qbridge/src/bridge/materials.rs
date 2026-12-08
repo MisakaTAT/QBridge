@@ -10,6 +10,7 @@ use crate::{
     store::{Store, images::MaterialImage},
 };
 use bytes::Bytes;
+use futures_util::stream::{self, StreamExt};
 use qbridge_qq::{
     Client, Error as QqError, MediaImageUploadError, UploadedMediaImage,
     limits::MARKDOWN_IMAGE_MAX_BYTES,
@@ -17,13 +18,19 @@ use qbridge_qq::{
 use serde::Deserialize;
 use std::{
     collections::{BTreeMap, HashSet},
-    sync::{Arc, OnceLock},
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 use tokio::sync::{RwLock, RwLockReadGuard};
 use tracing::Instrument;
 
 const LIBRARY_FULL: i64 = 40035007;
+const PROACTIVE_EVICT_THRESHOLD: usize = 95;
+const EVICT_BATCH_SIZE: usize = 10;
+const DELETE_CONCURRENCY: usize = 4;
 const MATERIAL_TTL: i64 = 90 * 24 * 60 * 60;
 const ATTEMPTS: u32 = 3;
 
@@ -36,6 +43,7 @@ pub(super) struct Materials {
     maintenance: RwLock<Batch>,
     uploads: Flights<String, String>,
     refresh: Flights<(), ()>,
+    proactive_cleanup: AtomicBool,
 }
 
 #[derive(Deserialize)]
@@ -55,6 +63,7 @@ impl Materials {
             maintenance: RwLock::default(),
             uploads: Flights::default(),
             refresh: Flights::default(),
+            proactive_cleanup: AtomicBool::new(false),
         }
     }
 
@@ -82,6 +91,10 @@ impl Materials {
 
     async fn refresh_once(&self) -> Result<(), ActionError> {
         let _maintenance = self.maintenance.write().await;
+        self.sync_remote_locked().await.map(|_| ())
+    }
+
+    async fn sync_remote_locked(&self) -> Result<usize, ActionError> {
         let mut images = BTreeMap::new();
         let mut seen = HashSet::new();
         let mut cursor: Option<String> = None;
@@ -115,8 +128,9 @@ impl Materials {
             }
             cursor = Some(result.next_cursor);
         }
+        let count = images.len();
         self.store.sync_materials(images).await?;
-        Ok(())
+        Ok(count)
     }
 
     pub(super) async fn reuse_or_upload(
@@ -153,7 +167,7 @@ impl Materials {
     }
 
     pub(super) async fn upload_explicit(
-        &self,
+        self: &Arc<Self>,
         image: &ImageBytes,
         file_name: &str,
     ) -> Result<UploadedMediaImage, ActionError> {
@@ -168,7 +182,7 @@ impl Materials {
     }
 
     async fn upload<'a>(
-        &'a self,
+        self: &'a Arc<Self>,
         mut permit: RwLockReadGuard<'a, Batch>,
         bytes: &Bytes,
         md5: &str,
@@ -187,7 +201,11 @@ impl Materials {
                 .await;
             let error = match uploaded {
                 Ok(uploaded) => {
-                    self.cache_upload(&uploaded, md5).await;
+                    let should_evict = self.cache_upload(&uploaded, md5).await;
+                    drop(permit);
+                    if should_evict {
+                        self.schedule_proactive_cleanup();
+                    }
                     return Ok(uploaded);
                 }
                 Err(MediaImageUploadError::Qq(error)) if error.code() == Some(LIBRARY_FULL) => {
@@ -212,7 +230,7 @@ impl Materials {
         unreachable!()
     }
 
-    async fn cache_upload(&self, uploaded: &UploadedMediaImage, md5: &str) {
+    async fn cache_upload(&self, uploaded: &UploadedMediaImage, md5: &str) -> bool {
         let ttl = uploaded
             .extra
             .get("ttl")
@@ -223,7 +241,7 @@ impl Materials {
                 image_id = uploaded.image_id,
                 "material upload omitted image_id or a valid ttl"
             );
-            return;
+            return false;
         };
         let image = MaterialImage {
             image_id: uploaded.image_id.clone(),
@@ -232,6 +250,69 @@ impl Materials {
         };
         if let Err(error) = self.store.save_material(image, md5.to_owned()).await {
             tracing::warn!(image_id = uploaded.image_id, reason = %error, "could not cache uploaded material");
+            return false;
+        }
+        match self.store.material_count().await {
+            Ok(count) => count >= PROACTIVE_EVICT_THRESHOLD,
+            Err(error) => {
+                tracing::warn!(reason = %error, "could not count cached materials after upload");
+                false
+            }
+        }
+    }
+
+    fn schedule_proactive_cleanup(self: &Arc<Self>) {
+        if self
+            .proactive_cleanup
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let state = self.clone();
+        self.tasks.spawn(
+            async move {
+                struct Reset<'a>(&'a AtomicBool);
+                impl Drop for Reset<'_> {
+                    fn drop(&mut self) {
+                        self.0.store(false, Ordering::Release);
+                    }
+                }
+                let _reset = Reset(&state.proactive_cleanup);
+                state.run_proactive_cleanup().await;
+            }
+            .instrument(tracing::debug_span!(
+                parent: None,
+                "proactive_material_cleanup"
+            )),
+        );
+    }
+
+    async fn run_proactive_cleanup(&self) {
+        let _maintenance = self.maintenance.write().await;
+        let count = match self.store.material_count().await {
+            Ok(count) => count,
+            Err(error) => {
+                tracing::warn!(
+                    reason = %error,
+                    "could not count cached materials for proactive cleanup"
+                );
+                return;
+            }
+        };
+        if count < PROACTIVE_EVICT_THRESHOLD {
+            return;
+        }
+        tracing::debug!(
+            cached_count = count,
+            target = EVICT_BATCH_SIZE,
+            "starting proactive QQ material cleanup"
+        );
+        if let Err(error) = self.delete_oldest_target(EVICT_BATCH_SIZE).await {
+            tracing::warn!(
+                reason = %error.log_detail(),
+                "proactive QQ material cleanup could not update the local list"
+            );
         }
     }
 
@@ -241,7 +322,7 @@ impl Materials {
             tracing::debug!("sharing result of material cleanup");
             return result.clone();
         }
-        let result = self.delete_oldest().await;
+        let result = self.cleanup_on_full_locked().await;
         if let Err(error) = &result {
             tracing::error!(reason = %error.log_detail(), "material cleanup could not update the local list");
         }
@@ -250,40 +331,118 @@ impl Materials {
         result
     }
 
-    async fn delete_oldest(&self) -> Result<(), ActionError> {
-        let candidates = self.store.oldest_materials().await?;
-        let candidate_count = candidates.len();
-        let mut remote_deleted_count = 0;
-        let mut local_only_count = 0;
-        for id in candidates {
-            let result = self.delete_remote(&id).await;
-            let remove_local = match &result {
-                Ok(()) => true,
-                Err(error) => error.is_media_image_missing(),
-            };
-            if remove_local {
-                self.store.delete_material(id.clone()).await?;
+    async fn cleanup_on_full_locked(&self) -> Result<(), ActionError> {
+        match self.sync_remote_locked().await {
+            Ok(remote_count) => {
+                tracing::debug!(
+                    remote_count,
+                    "synced QQ material list before full-library cleanup"
+                );
             }
-            match result {
-                Ok(()) => {
-                    remote_deleted_count += 1;
-                    tracing::debug!(image_id = id, "deleted QQ image material and local row");
-                }
-                Err(error) if remove_local => {
-                    local_only_count += 1;
-                    tracing::warn!(image_id = id, code = error.code(), reason = %error.log_detail(),
-                        "QQ material deletion failed; removed local row");
-                }
-                Err(error) => {
-                    tracing::warn!(image_id = id, code = error.code(), reason = %error.log_detail(),
-                        "QQ material deletion unconfirmed; keeping local row");
-                }
+            Err(error) => {
+                tracing::warn!(
+                    reason = %error.log_detail(),
+                    "could not sync QQ material list before cleanup; falling back to local cache"
+                );
             }
         }
+        self.delete_oldest_target(EVICT_BATCH_SIZE).await
+    }
+
+    #[cfg(test)]
+    async fn delete_oldest(&self) -> Result<(), ActionError> {
+        self.delete_oldest_target(EVICT_BATCH_SIZE).await
+    }
+
+    async fn delete_oldest_target(&self, target: usize) -> Result<(), ActionError> {
+        if target == 0 {
+            return Ok(());
+        }
+        let mut cursor: Option<(i64, String)> = None;
+        let mut attempted_count = 0usize;
+        let mut remote_deleted_count = 0usize;
+        let mut local_only_count = 0usize;
+        let mut aborted = false;
+
+        while remote_deleted_count < target {
+            let remaining = target - remote_deleted_count;
+            let wave_size = remaining.min(DELETE_CONCURRENCY);
+            let candidates = self
+                .store
+                .oldest_materials_after(cursor.clone(), wave_size)
+                .await?;
+            if candidates.is_empty() {
+                break;
+            }
+            if let Some((last_id, last_expires_at)) = candidates.last() {
+                cursor = Some((*last_expires_at, last_id.clone()));
+            }
+            attempted_count += candidates.len();
+
+            let results: Vec<(String, Result<(), QqError>)> =
+                stream::iter(candidates.into_iter().map(|(id, _)| async move {
+                    let result = self.delete_remote(&id).await;
+                    (id, result)
+                }))
+                .buffer_unordered(DELETE_CONCURRENCY)
+                .collect()
+                .await;
+
+            let mut wave_progress = false;
+            let mut wave_systemic = false;
+            let mut wave_transient = false;
+
+            for (id, result) in results {
+                let remove_local = match &result {
+                    Ok(()) => true,
+                    Err(error) => error.is_media_image_missing(),
+                };
+                if remove_local {
+                    self.store.delete_material(id.clone()).await?;
+                    wave_progress = true;
+                }
+                match result {
+                    Ok(()) => {
+                        remote_deleted_count += 1;
+                        tracing::debug!(image_id = id, "deleted QQ image material and local row");
+                    }
+                    Err(error) if remove_local => {
+                        local_only_count += 1;
+                        tracing::warn!(
+                            image_id = id,
+                            code = error.code(),
+                            reason = %error.log_detail(),
+                            "QQ material already missing; removed local row"
+                        );
+                    }
+                    Err(error) => {
+                        if is_systemic_delete_error(&error) {
+                            wave_systemic = true;
+                        } else if is_transient_delete_error(&error) {
+                            wave_transient = true;
+                        }
+                        tracing::warn!(
+                            image_id = id,
+                            code = error.code(),
+                            reason = %error.log_detail(),
+                            "QQ material deletion unconfirmed; keeping local row"
+                        );
+                    }
+                }
+            }
+
+            if wave_systemic || (!wave_progress && wave_transient) {
+                aborted = true;
+                break;
+            }
+        }
+
         tracing::debug!(
-            candidate_count,
+            target,
+            attempted_count,
             remote_deleted_count,
             local_only_count,
+            aborted,
             "material cleanup finished"
         );
         Ok(())
@@ -311,9 +470,24 @@ impl Materials {
 
     pub(super) async fn delete_explicit(&self, id: &str) -> Result<(), ActionError> {
         let _permit = self.maintenance.write().await;
-        self.delete_remote(id).await?;
-        self.store.delete_material(id.to_owned()).await?;
-        Ok(())
+        match self.delete_remote(id).await {
+            Ok(()) => {
+                self.store.delete_material(id.to_owned()).await?;
+                Ok(())
+            }
+            Err(error) => {
+                if error.is_media_image_missing()
+                    && let Err(store_error) = self.store.delete_material(id.to_owned()).await
+                {
+                    tracing::warn!(
+                        image_id = id,
+                        reason = %store_error,
+                        "could not remove missing material from local cache"
+                    );
+                }
+                Err(error.into())
+            }
+        }
     }
 
     pub(super) async fn used(&self, urls: Vec<String>) {
@@ -330,6 +504,14 @@ impl Materials {
             tracing::warn!(reason = %error, "could not extend cached material expiry after sending");
         }
     }
+}
+
+fn is_systemic_delete_error(error: &QqError) -> bool {
+    matches!(error, QqError::Auth(_)) || error.is_rate_limited() || error.is_permission_denied()
+}
+
+fn is_transient_delete_error(error: &QqError) -> bool {
+    matches!(error, QqError::Network(_)) || matches!(error.http_status(), Some(408 | 500..))
 }
 
 fn check_size(bytes: &[u8]) -> Result<(), ActionError> {

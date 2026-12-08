@@ -222,12 +222,67 @@ impl Store {
         .await
     }
 
+    #[cfg(test)]
     pub(crate) async fn oldest_materials(&self) -> Result<Vec<String>, Error> {
         self.call(|db| {
             material_ids(
                 db,
                 "SELECT image_id FROM media_image_cache ORDER BY expires_at, image_id LIMIT 10",
             )
+        })
+        .await
+    }
+
+    pub(crate) async fn material_count(&self) -> Result<usize, Error> {
+        self.call(|db| {
+            let count: i64 = db
+                .query_row("SELECT COUNT(*) FROM media_image_cache", [], |row| {
+                    row.get(0)
+                })
+                .map_err(database)?;
+            Ok(count.max(0) as usize)
+        })
+        .await
+    }
+
+    pub(crate) async fn oldest_materials_after(
+        &self,
+        cursor: Option<(i64, String)>,
+        limit: usize,
+    ) -> Result<Vec<(String, i64)>, Error> {
+        self.call(move |db| {
+            let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+            match cursor {
+                None => {
+                    let mut query = db
+                        .prepare_cached(
+                            "SELECT image_id, expires_at FROM media_image_cache
+                             ORDER BY expires_at, image_id LIMIT ?1",
+                        )
+                        .map_err(database)?;
+                    query
+                        .query_map(params![limit], |row| Ok((row.get(0)?, row.get(1)?)))
+                        .map_err(database)?
+                        .collect::<Result<Vec<_>, _>>()
+                        .map_err(database)
+                }
+                Some((expires_at, image_id)) => {
+                    let mut query = db
+                        .prepare_cached(
+                            "SELECT image_id, expires_at FROM media_image_cache
+                             WHERE (expires_at, image_id) > (?1, ?2)
+                             ORDER BY expires_at, image_id LIMIT ?3",
+                        )
+                        .map_err(database)?;
+                    query
+                        .query_map(params![expires_at, image_id, limit], |row| {
+                            Ok((row.get(0)?, row.get(1)?))
+                        })
+                        .map_err(database)?
+                        .collect::<Result<Vec<_>, _>>()
+                        .map_err(database)
+                }
+            }
         })
         .await
     }
