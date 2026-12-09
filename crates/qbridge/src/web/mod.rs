@@ -8,10 +8,11 @@ mod routes;
 #[cfg(test)]
 mod tests;
 
+pub use crate::management::RuntimeState;
 pub use auth::generate_token;
 pub(crate) use auth::try_generate_token;
 
-use crate::{bridge::Bridge, config::ConfigController, logging::Logging, server::Hub};
+use crate::{config::ConfigController, logging::Logging};
 use axum::{
     Router,
     handler::Handler as _,
@@ -41,18 +42,6 @@ use {
         http::{HeaderMap, header},
     },
 };
-
-#[derive(Clone)]
-pub enum RuntimeState {
-    Setup {
-        last_error: Option<String>,
-    },
-    Running {
-        bridge: Arc<Bridge>,
-        hub: Arc<Hub>,
-        mapping_file: PathBuf,
-    },
-}
 
 #[derive(Clone)]
 pub struct WebState {

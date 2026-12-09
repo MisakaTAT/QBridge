@@ -1,25 +1,25 @@
 //! 健康检查、运行状态、日志查看/调级与进程内重启接口。
 
 use super::super::{
-    RuntimeState, WebState,
+    WebState,
     auth::{WebError, WebResult, config_mutation},
     reload_pending,
 };
-use crate::config::{Config, LogLevel};
+use crate::{
+    config::{Config, LogLevel},
+    management::RuntimeStatus,
+};
 use axum::{
     Json,
     extract::State,
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 pub(in crate::web) async fn health(State(state): State<WebState>) -> Json<Value> {
-    let mode = match &*state.runtime.read().await {
-        RuntimeState::Setup { .. } => "setup",
-        RuntimeState::Running { .. } => "running",
-    };
+    let mode = state.runtime.read().await.mode();
     Json(json!({
         "ok": true,
         "version": crate::VERSION,
@@ -29,43 +29,29 @@ pub(in crate::web) async fn health(State(state): State<WebState>) -> Json<Value>
     }))
 }
 
-pub(in crate::web) async fn status(State(state): State<WebState>) -> Json<Value> {
+#[derive(Serialize)]
+pub(in crate::web) struct StatusResponse {
+    version: &'static str,
+    web_bind: String,
+    config_path: String,
+    config_exists: bool,
+    must_change_password: bool,
+    #[serde(flatten)]
+    runtime: RuntimeStatus,
+}
+
+pub(in crate::web) async fn status(State(state): State<WebState>) -> Json<StatusResponse> {
     let config_exists = state.config.path().exists();
     let must_change_password = state.must_change_password();
     let runtime = state.runtime.read().await.clone();
-    match runtime {
-        RuntimeState::Setup { last_error } => Json(json!({
-            "version": crate::VERSION,
-            "mode": "setup",
-            "web_bind": state.web_bind.to_string(),
-            "config_path": state.config.path().display().to_string(),
-            "config_exists": config_exists,
-            "must_change_password": must_change_password,
-            "last_error": last_error,
-            "qq_online": false,
-            "self_id": Value::Null,
-            "bot_nickname": Value::Null,
-            "identity_stats": Value::Null,
-            "event_delivery": Value::Null,
-        })),
-        RuntimeState::Running { bridge, hub, .. } => {
-            let nickname = bridge.state().nickname().await;
-            Json(json!({
-                "version": crate::VERSION,
-                "mode": "running",
-                "web_bind": state.web_bind.to_string(),
-                "config_path": state.config.path().display().to_string(),
-                "config_exists": config_exists,
-                "must_change_password": must_change_password,
-                "last_error": Value::Null,
-                "qq_online": bridge.state().online(),
-                "self_id": bridge.self_id(),
-                "bot_nickname": nickname,
-                "identity_stats": bridge.store().identity_stats(),
-                "event_delivery": hub.delivery_stats(),
-            }))
-        }
-    }
+    Json(StatusResponse {
+        version: crate::VERSION,
+        web_bind: state.web_bind.to_string(),
+        config_path: state.config.path().display().to_string(),
+        config_exists,
+        must_change_password,
+        runtime: runtime.status().await,
+    })
 }
 
 pub(in crate::web) async fn get_logs(State(state): State<WebState>) -> WebResult<Response> {

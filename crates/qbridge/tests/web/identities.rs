@@ -1,5 +1,90 @@
 use super::*;
 
+#[tokio::test]
+async fn setup_mappings_are_saved_to_the_configured_file() {
+    let dir = TempDir::new("setup-mappings");
+    let config_path = dir.join("qbridge.toml");
+    let mapping_path = dir.join("mappings.toml");
+    let mut config = Config::starter_template("127.0.0.1:0".parse().unwrap());
+    config.identity.mapping_file = mapping_path.clone();
+    config.save(&config_path).unwrap();
+    let server = TestServer::start(
+        config_path,
+        "map-token",
+        false,
+        false,
+        RuntimeState::Setup { last_error: None },
+    )
+    .await;
+    let client = reqwest::Client::new();
+    let url = server.url("/api/mappings");
+
+    let rejected = client
+        .post(&url)
+        .bearer_auth("map-token")
+        .json(&json!({"kind":"user", "openid":"USER", "id":config.self_id}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rejected.status(), 400);
+    assert!(!mapping_path.exists());
+
+    let id = config.self_id + 1;
+    let added: Value = client
+        .post(&url)
+        .bearer_auth("map-token")
+        .json(&json!({"kind":"user", "openid":" USER ", "id":id}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(added, json!({"ok":true, "entity_id":id}));
+    let listed: Value = client
+        .get(&url)
+        .bearer_auth("map-token")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(listed["users"], json!([{"openid":"USER", "id":id}]));
+    assert_eq!(listed["known_identities"], json!([]));
+    assert_eq!(
+        qbridge::store::CustomMappings::load(&mapping_path, config.self_id)
+            .unwrap()
+            .users["USER"],
+        id
+    );
+
+    let removed: Value = client
+        .delete(&url)
+        .bearer_auth("map-token")
+        .json(&json!({"kind":"user", "openid":"USER"}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(removed, json!({"ok":true, "previous_id":id}));
+    assert!(
+        qbridge::store::CustomMappings::load(&mapping_path, config.self_id)
+            .unwrap()
+            .users
+            .is_empty()
+    );
+    server.stop().await;
+}
+
 async fn page(server: &TestServer, query: &str) -> Value {
     let response = reqwest::Client::new()
         .get(server.url(&format!("/api/mappings/identities{query}")))

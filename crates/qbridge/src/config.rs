@@ -2,10 +2,10 @@
 
 use crate::{
     bridge::{
-        CachePolicy, DEFAULT_INBOUND_CACHE_TTL, DEFAULT_PROFILE_CACHE_TTL,
-        DEFAULT_STREAM_SESSION_TTL, IdentityCommandOptions,
+        DEFAULT_INBOUND_CACHE_TTL, DEFAULT_PROFILE_CACHE_TTL, DEFAULT_STREAM_SESSION_TTL,
+        IdentityCommandOptions,
     },
-    server::{PostTargetConfig, session::Role},
+    server::session::Role,
     store::SENT_CACHE_TTL,
 };
 use qbridge_ob11::MessageFormat;
@@ -732,27 +732,6 @@ pub struct ResolvedCache {
     pub cleanup_interval: Duration,
     pub image_url_ttl_secs: i64,
     pub media_image_sync_interval: Duration,
-}
-
-impl ResolvedCache {
-    pub fn policy(&self) -> CachePolicy {
-        CachePolicy {
-            inbound_ttl_secs: self.inbound_ttl_secs,
-            sent_ttl_secs: self.sent_ttl_secs,
-            profile_ttl_secs: self.profile_ttl_secs,
-            stream_ttl_secs: self.stream_ttl_secs,
-        }
-    }
-}
-
-impl ResolvedHttpPost {
-    pub fn target(&self) -> PostTargetConfig {
-        PostTargetConfig {
-            url: self.url.clone(),
-            secret: self.secret.clone(),
-            timeout: self.timeout,
-        }
-    }
 }
 
 fn forward_ws_bind(

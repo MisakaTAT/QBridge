@@ -18,6 +18,7 @@ pub use commands::IdentityCommandOptions;
 
 use crate::{
     error::{ActionError, UnsupportedKind},
+    mappings::LiveMappings,
     store::{SENT_CACHE_TTL, Store},
 };
 use qbridge_ob11::{Action, Call, Event, action::QuickOperation, quick_operation};
@@ -124,7 +125,7 @@ pub struct Bridge {
     pub(crate) streams: StreamManager,
     pub(crate) handled_commands: CommandDeduper,
     pub(crate) identity_commands: IdentityCommandOptions,
-    pub(crate) mapping_file: Option<PathBuf>,
+    mapping_file: Option<PathBuf>,
 }
 
 #[derive(Clone)]
@@ -297,6 +298,10 @@ impl Bridge {
         self.identity_commands = options;
         self.mapping_file = mapping_file;
         self
+    }
+
+    pub(crate) fn mappings(&self) -> LiveMappings<'_> {
+        LiveMappings::new(&self.store, self.mapping_file.as_deref(), self.self_id)
     }
 
     /// 清理超时的单聊流式消息会话，返回清理条数。

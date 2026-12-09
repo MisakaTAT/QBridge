@@ -754,11 +754,7 @@ async fn running_server(
         "map-token",
         false,
         false,
-        RuntimeState::Running {
-            bridge,
-            hub: hub.clone(),
-            mapping_file: mapping_path,
-        },
+        RuntimeState::running(bridge, hub.clone(), mapping_path),
     )
     .await;
     (server, hub)

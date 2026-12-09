@@ -5,6 +5,7 @@ use crate::{
         Bridge,
         events::{GroupMention, is_you, next_group_mention},
     },
+    mappings::EditError,
     store::{IdentityError, IdentityKind, UnregisterOutcome},
 };
 use qbridge_qq::{
@@ -532,8 +533,7 @@ async fn custom_mapped_id(
     openid: &str,
 ) -> Result<Option<i64>, String> {
     bridge
-        .store
-        .identities()
+        .mappings()
         .custom_number(kind, openid)
         .await
         .map_err(|error| error.to_string())
@@ -741,28 +741,11 @@ async fn execute_register(
     openid: &str,
     target_id: i64,
 ) -> String {
-    if target_id == bridge.self_id {
-        return format!(
-            "绑定失败，目标号码不能与机器人自身的号码（{}）相同。",
-            bridge.self_id
-        );
-    }
     let (target_label, id_label, other_label) = match kind {
         IdentityKind::Group => ("本群", "群号", "其他群"),
         IdentityKind::User => ("该用户", "QQ 号", "其他用户"),
     };
-    match bridge
-        .store
-        .identities()
-        .register_custom_mapping(
-            kind,
-            openid,
-            target_id,
-            bridge.mapping_file.as_deref(),
-            bridge.self_id,
-        )
-        .await
-    {
+    match bridge.mappings().bind(kind, openid, target_id).await {
         Ok(change) => {
             if !change.changed {
                 format!("{target_label}已绑定到{id_label} {target_id}。")
@@ -772,10 +755,13 @@ async fn execute_register(
                 format!("已将{target_label}绑定到{id_label} {target_id}。")
             }
         }
-        Err(IdentityError::Conflict) => {
+        Err(EditError::InvalidTarget { self_id }) if target_id == self_id => {
+            format!("绑定失败，目标号码不能与机器人自身的号码（{self_id}）相同。")
+        }
+        Err(EditError::Identity(IdentityError::Conflict)) => {
             format!("绑定失败，{id_label} {target_id} 已被{other_label}绑定。")
         }
-        Err(IdentityError::MappingFile(reason)) => {
+        Err(EditError::Identity(IdentityError::MappingFile(reason))) => {
             tracing::warn!(reason = %reason, "failed to persist custom identity mapping");
             "绑定失败，无法写入映射文件。请检查服务日志和文件权限。".into()
         }
@@ -791,12 +777,7 @@ async fn execute_unregister(bridge: &Bridge, kind: IdentityKind, openid: &str) -
         IdentityKind::Group => ("本群", "群号"),
         IdentityKind::User => ("该用户", "QQ 号"),
     };
-    match bridge
-        .store
-        .identities()
-        .unregister_custom_mapping(kind, openid, bridge.mapping_file.as_deref(), bridge.self_id)
-        .await
-    {
+    match bridge.mappings().unbind(kind, openid).await {
         Ok(UnregisterOutcome::NotMapped) => format!("{target_label}没有自定义映射。"),
         Ok(UnregisterOutcome::Unbound {
             previous_id,
@@ -804,8 +785,10 @@ async fn execute_unregister(bridge: &Bridge, kind: IdentityKind, openid: &str) -
         }) => format!(
             "已解除{target_label}的绑定。原绑定的{id_label}为 {previous_id}，当前映射号码为 {new_id}。"
         ),
-        Err(IdentityError::Conflict) => format!("解绑失败，自动分配的{id_label}已被占用。"),
-        Err(IdentityError::MappingFile(reason)) => {
+        Err(EditError::Identity(IdentityError::Conflict)) => {
+            format!("解绑失败，自动分配的{id_label}已被占用。")
+        }
+        Err(EditError::Identity(IdentityError::MappingFile(reason))) => {
             tracing::warn!(reason = %reason, "failed to persist custom identity mapping");
             "解绑失败，无法写入映射文件。请检查服务日志和文件权限。".into()
         }

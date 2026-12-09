@@ -11,11 +11,11 @@ mod mapping;
 mod outbox;
 pub(crate) mod profile;
 mod schema;
-pub(crate) use mapping::IdentityError;
 pub use mapping::{
     CustomMappings, IdentityIdMode, IdentityKind, IdentityOptions, MappingChange, MappingError,
     UnregisterOutcome,
 };
+pub(crate) use mapping::{IdentityError, KnownIdentity};
 pub(crate) use outbox::Outbox;
 use serde::Serialize;
 use serde_json::Value;

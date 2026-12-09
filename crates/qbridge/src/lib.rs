@@ -10,6 +10,8 @@ pub mod config;
 pub mod error;
 pub(crate) mod infra;
 pub mod logging;
+mod management;
+mod mappings;
 pub mod server;
 pub mod store;
 pub mod web;

@@ -1,13 +1,16 @@
 //! 应用组装、事件泵、Web 初始化模式与进程内重启。
 
 use crate::{
-    bridge::Bridge,
-    config::{ConfigController, ResolvedConfig, ResolvedWeb},
+    bridge::{Bridge, CachePolicy},
+    config::{ConfigController, ResolvedCache, ResolvedConfig, ResolvedHttpPost, ResolvedWeb},
     error::ActionError,
     logging::Logging,
-    server::{self, ActionOutcome, CallContext, Handler, Hub, HubOptions, reverse::ReverseConfig},
-    store::{CustomMappings, Outbox, Store},
-    web::RuntimeState,
+    management::RuntimeState,
+    server::{
+        self, ActionOutcome, CallContext, Handler, Hub, HubOptions, PostTargetConfig,
+        reverse::ReverseConfig,
+    },
+    store::{Outbox, Store},
 };
 use async_trait::async_trait;
 use qbridge_ob11::event::LifecycleType;
@@ -314,6 +317,27 @@ enum Outcome {
     Restart(u64),
 }
 
+impl ResolvedCache {
+    pub fn policy(&self) -> CachePolicy {
+        CachePolicy {
+            inbound_ttl_secs: self.inbound_ttl_secs,
+            sent_ttl_secs: self.sent_ttl_secs,
+            profile_ttl_secs: self.profile_ttl_secs,
+            stream_ttl_secs: self.stream_ttl_secs,
+        }
+    }
+}
+
+impl ResolvedHttpPost {
+    pub fn target(&self) -> PostTargetConfig {
+        PostTargetConfig {
+            url: self.url.clone(),
+            secret: self.secret.clone(),
+            timeout: self.timeout,
+        }
+    }
+}
+
 struct AppHandler {
     bridge: Arc<Bridge>,
     restart: mpsc::Sender<u64>,
@@ -444,7 +468,7 @@ async fn run_once(
         http_posts: config
             .http_post
             .iter()
-            .map(|target| target.target())
+            .map(ResolvedHttpPost::target)
             .collect(),
     };
     let websocket = config.forward_ws_bind.is_some()
@@ -471,25 +495,16 @@ async fn run_once(
     // 避免端口绑定与事件源初始化阻塞 Web 面板写入操作，同时保证映射文件与数据库一致。
     {
         let _config_guard = web_manager.lock_config_write().await;
-        let apply_result: Result<(), AppError> = async {
-            let custom_mappings = CustomMappings::load(&config.mapping_file, config.self_id)?;
-            store
-                .identities()
-                .apply_custom_mappings(&custom_mappings, config.self_id)
-                .await?;
-            Ok(())
-        }
-        .await;
-        if let Err(error) = apply_result {
+        if let Err(error) = bridge.mappings().apply_file().await {
             hub.wait_stopped().await;
-            return Err(error);
+            return Err(error.into());
         }
         web_manager
-            .set_runtime_locked(RuntimeState::Running {
-                bridge: bridge.clone(),
-                hub: hub.clone(),
-                mapping_file: config.mapping_file.clone(),
-            })
+            .set_runtime_locked(RuntimeState::running(
+                bridge.clone(),
+                hub.clone(),
+                config.mapping_file.clone(),
+            ))
             .await;
     }
     let cancel = CancellationToken::new();
