@@ -848,7 +848,9 @@ impl Store {
                     "SELECT EXISTS(SELECT 1 FROM message WHERE id=?1 AND source_type=2)",
                 )
                 .map_err(database)?;
-            statement.query_row([id], |row| row.get(0)).map_err(database)
+            statement
+                .query_row([id], |row| row.get(0))
+                .map_err(database)
         })
         .await
     }
@@ -860,7 +862,9 @@ impl Store {
         self.read(move |connection| {
             let mut statement = connection.prepare_cached(sql).map_err(database)?;
             let row: Option<(Option<String>, i64)> = statement
-                .query_row(params![id, openid, now], |row| Ok((row.get(0)?, row.get(1)?)))
+                .query_row(params![id, openid, now], |row| {
+                    Ok((row.get(0)?, row.get(1)?))
+                })
                 .optional()
                 .map_err(database)?;
             let (reference, source_type) = row.ok_or(Error::ReplyContextUnavailable)?;
@@ -1166,7 +1170,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("qbridge.sqlite");
         let store = Store::open(&path, "app").unwrap();
-        let user_id = store.identity(IdentityKind::User, "USER_OPENID").await.unwrap();
+        let user_id = store
+            .identity(IdentityKind::User, "USER_OPENID")
+            .await
+            .unwrap();
         let peer = Peer::User(UserOpenId::new("USER_OPENID").unwrap());
         let msg_id = store
             .save_outbound(

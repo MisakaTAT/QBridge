@@ -1094,9 +1094,11 @@ mod tests {
                 None
             );
             assert_eq!(
-                Secret::Env(EnvRef { env: "TOKEN".into() })
-                    .resolve_optional_with(|_| Ok(empty.into()))
-                    .unwrap(),
+                Secret::Env(EnvRef {
+                    env: "TOKEN".into()
+                })
+                .resolve_optional_with(|_| Ok(empty.into()))
+                .unwrap(),
                 None
             );
         }
@@ -1108,10 +1110,12 @@ mod tests {
             Some("tok")
         );
         assert_eq!(
-            Secret::Env(EnvRef { env: "TOKEN".into() })
-                .resolve_optional_with(|_| Ok("tok".into()))
-                .unwrap()
-                .as_deref(),
+            Secret::Env(EnvRef {
+                env: "TOKEN".into()
+            })
+            .resolve_optional_with(|_| Ok("tok".into()))
+            .unwrap()
+            .as_deref(),
             Some("tok")
         );
         assert!(matches!(

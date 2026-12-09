@@ -16,20 +16,19 @@ impl Store {
                 .map_err(database)?;
             statement
                 .query_row(params![shard_id], |row| {
-                        let counter = |index| -> rusqlite::Result<u64> {
-                            let value: i64 = row.get(index)?;
-                            value
-                                .try_into()
-                                .map_err(|_| rusqlite::Error::IntegralValueOutOfRange(index, value))
-                        };
-                        Ok(Session {
-                            session_id: row.get(0)?,
-                            seq: counter(1)?,
-                            intents: counter(2)?,
-                            shard_count: row.get::<_, std::num::NonZeroU32>(3)?.get(),
-                        })
-                    },
-                )
+                    let counter = |index| -> rusqlite::Result<u64> {
+                        let value: i64 = row.get(index)?;
+                        value
+                            .try_into()
+                            .map_err(|_| rusqlite::Error::IntegralValueOutOfRange(index, value))
+                    };
+                    Ok(Session {
+                        session_id: row.get(0)?,
+                        seq: counter(1)?,
+                        intents: counter(2)?,
+                        shard_count: row.get::<_, std::num::NonZeroU32>(3)?.get(),
+                    })
+                })
                 .optional()
                 .map_err(database)
         })

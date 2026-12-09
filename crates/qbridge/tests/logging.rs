@@ -147,7 +147,11 @@ fn logging_layer_globally_redacts_unfiltered_base64_in_file_logs() {
         .collect();
     files.sort();
     let log = std::fs::read_to_string(files.last().unwrap()).unwrap();
-    assert_eq!(log.matches(&format!("base64://{expected}")).count(), 2, "log was: {log}");
+    assert_eq!(
+        log.matches(&format!("base64://{expected}")).count(),
+        2,
+        "log was: {log}"
+    );
     assert!(log.contains(&expected_field), "log was: {log}");
     assert!(!log.contains(&raw_field), "raw base64 leaked into file log");
 }

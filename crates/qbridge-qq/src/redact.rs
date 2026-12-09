@@ -352,7 +352,10 @@ fn is_payload_end(chunk: &str, after: &str, quote: QuoteKind) -> bool {
     {
         return true;
     }
-    after.as_bytes().first().is_some_and(|&byte| matches!(byte, b' ' | b'\t'))
+    after
+        .as_bytes()
+        .first()
+        .is_some_and(|&byte| matches!(byte, b' ' | b'\t'))
         && (is_next_log_field(after) || is_likely_base64_tail(chunk))
 }
 
@@ -371,9 +374,8 @@ fn scan_base64_payload(payload: &str, quote: QuoteKind) -> (usize, usize) {
         }
         let chunk = &payload[next_start..next_start + next_len];
         let after = &payload[next_start + next_len..];
-        let continues = after.is_empty()
-            || skip_line_breaks(after) > 0
-            || is_payload_end(chunk, after, quote);
+        let continues =
+            after.is_empty() || skip_line_breaks(after) > 0 || is_payload_end(chunk, after, quote);
         if !continues {
             break;
         }

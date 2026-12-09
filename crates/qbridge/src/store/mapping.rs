@@ -903,15 +903,24 @@ mod tests {
         cache.insert_with_limit(IdentityKind::User, "U1".into(), 1, 2);
         cache.insert_with_limit(IdentityKind::User, "U2".into(), 2, 2);
         assert_eq!(cache.get_id(IdentityKind::User, "U1"), Some(1));
-        assert_eq!(cache.get_openid(IdentityKind::User, 1).as_deref(), Some("U1"));
-        assert_eq!(cache.get_openid(IdentityKind::User, 2).as_deref(), Some("U2"));
+        assert_eq!(
+            cache.get_openid(IdentityKind::User, 1).as_deref(),
+            Some("U1")
+        );
+        assert_eq!(
+            cache.get_openid(IdentityKind::User, 2).as_deref(),
+            Some("U2")
+        );
 
         // 超出上限只淘汰最旧项，保留较新项，避免全量清空。
         cache.insert_with_limit(IdentityKind::Group, "G3".into(), 3, 2);
         assert_eq!(cache.get_id(IdentityKind::User, "U1"), None);
         assert_eq!(cache.get_openid(IdentityKind::User, 1), None);
         assert_eq!(cache.get_id(IdentityKind::User, "U2"), Some(2));
-        assert_eq!(cache.get_openid(IdentityKind::Group, 3).as_deref(), Some("G3"));
+        assert_eq!(
+            cache.get_openid(IdentityKind::Group, 3).as_deref(),
+            Some("G3")
+        );
 
         // clear 递增 generation，旧代并发回填不会污染缓存。
         let stale_gen = cache.generation();

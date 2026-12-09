@@ -76,12 +76,7 @@ fn next_ready(window: &VecDeque<Entry>) -> Option<usize> {
     None
 }
 
-pub(super) async fn pump(
-    mut source: EventSource,
-    bridge: Arc<Bridge>,
-    hub: &Hub,
-    capacity: usize,
-) {
+pub(super) async fn pump(mut source: EventSource, bridge: Arc<Bridge>, hub: &Hub, capacity: usize) {
     // 已完成但前面还有缺口的事件也占用位置。仅 QQ 回复在独立任务中等待 HTTP。
     let capacity = capacity.clamp(1, 32);
     let mut window = VecDeque::<Entry>::new();
