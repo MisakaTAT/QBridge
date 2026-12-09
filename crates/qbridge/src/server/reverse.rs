@@ -19,47 +19,53 @@ pub struct ReverseConfig {
 }
 
 pub fn spawn(hub: Arc<Hub>, config: ReverseConfig) -> JoinHandle<()> {
-    tokio::spawn(async move {
-        let cancel = hub.cancellation();
-        loop {
-            if cancel.is_cancelled() {
-                break;
+    tokio::spawn(run(hub, config))
+}
+
+pub(crate) async fn run(hub: Arc<Hub>, config: ReverseConfig) {
+    let cancel = hub.cancellation();
+    loop {
+        if cancel.is_cancelled() {
+            break;
+        }
+        let connection = tokio::select! {
+            _ = cancel.cancelled() => break,
+            connection = connect(&hub, &config) => connection,
+        };
+        match connection {
+            Ok(socket) => {
+                tracing::info!(
+                    role = config.role.header(),
+                    "OB11 reverse WebSocket connected"
+                );
+                session::run(
+                    hub.clone(),
+                    config.role,
+                    Ws::Reverse(Box::new(socket)),
+                    cancel.clone(),
+                )
+                .await;
+                tracing::info!(
+                    role = config.role.header(),
+                    "OB11 reverse WebSocket disconnected"
+                );
             }
-            match connect(&hub, &config).await {
-                Ok(socket) => {
-                    tracing::info!(
-                        role = config.role.header(),
-                        "OB11 reverse WebSocket connected"
-                    );
-                    session::run(
-                        hub.clone(),
-                        config.role,
-                        Ws::Reverse(Box::new(socket)),
-                        cancel.clone(),
-                    )
-                    .await;
-                    tracing::info!(
-                        role = config.role.header(),
-                        "OB11 reverse WebSocket disconnected"
-                    );
-                }
-                Err(reason) => {
-                    tracing::warn!(
-                        role = config.role.header(),
-                        reason,
-                        "OB11 reverse WebSocket connection failed"
-                    );
-                }
-            }
-            if cancel.is_cancelled() {
-                break;
-            }
-            tokio::select! {
-                _ = cancel.cancelled() => break,
-                _ = tokio::time::sleep(config.reconnect) => {}
+            Err(reason) => {
+                tracing::warn!(
+                    role = config.role.header(),
+                    reason,
+                    "OB11 reverse WebSocket connection failed"
+                );
             }
         }
-    })
+        if cancel.is_cancelled() {
+            break;
+        }
+        tokio::select! {
+            _ = cancel.cancelled() => break,
+            _ = tokio::time::sleep(config.reconnect) => {}
+        }
+    }
 }
 
 async fn connect(

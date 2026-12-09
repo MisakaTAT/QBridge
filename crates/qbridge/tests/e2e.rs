@@ -39,6 +39,160 @@ async fn start_post_receiver() -> (PostReceiver, SocketAddr, tokio::task::JoinHa
     (state, address, task)
 }
 
+#[tokio::test]
+async fn webhook_opens_other_groups_while_a_command_reply_is_pending() {
+    use axum::{
+        Json,
+        response::IntoResponse,
+        routing::{get, post},
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::sync::{Semaphore, mpsc};
+
+    let (reply_tx, mut replies) = mpsc::channel(1);
+    let (event_tx, mut events) = mpsc::channel(8);
+    let (profile_tx, mut profiles) = mpsc::channel(1);
+    let release = Arc::new(Semaphore::new(0));
+    let router = Router::new()
+        .route(
+            "/token",
+            post(|| async { Json(json!({"access_token":"test","expires_in":7200})) }),
+        )
+        .route(
+            "/users/@me",
+            get({
+                let attempts = Arc::new(AtomicUsize::new(0));
+                move || async move {
+                    if attempts.fetch_add(1, Ordering::Relaxed) == 0 {
+                        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                    }
+                    let _ = profile_tx.try_send(());
+                    Json(json!({"id":"BOT","username":"Webhook Bot"})).into_response()
+                }
+            }),
+        )
+        .route(
+            "/v2/groups/{id}/messages",
+            post({
+                let release = release.clone();
+                move |Json(body): Json<Value>| async move {
+                    reply_tx.send(body).await.unwrap();
+                    release.acquire().await.unwrap().forget();
+                    Json(json!({"id":"command-reply"}))
+                }
+            }),
+        )
+        .route(
+            "/events",
+            post(move |Json(body): Json<Value>| async move {
+                if body["post_type"] == "message" {
+                    event_tx.send(body).await.unwrap();
+                }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let qq = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let webhook = free_address().await;
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("db.sqlite");
+    let mapping = dir.path().join("mappings.toml");
+    let config = dir.path().join("qbridge.toml");
+    std::fs::write(
+        &config,
+        format!(
+            r#"
+self_id = 10000
+heartbeat_ms = 0
+[qq]
+app_id = "1234"
+secret = "{SECRET}"
+source = "webhook"
+intents = ["group_and_c2c"]
+[qq.webhook]
+bind = "{webhook}"
+path = "/qq/webhook"
+[storage]
+path = {db:?}
+[identity]
+mapping_file = {mapping:?}
+[identity.commands]
+get_openid = true
+allow_self_mapping = true
+[[http_post]]
+url = "{qq}/events"
+"#
+        ),
+    )
+    .unwrap();
+    let stop = CancellationToken::new();
+    let task = tokio::spawn(app::run_until(
+        config,
+        Endpoints {
+            token_url: Some(format!("{qq}/token")),
+            api_base: Some(qq),
+        },
+        stop.clone(),
+    ));
+    let deadline = Duration::from_secs(5);
+    tokio::time::timeout(deadline, profiles.recv())
+        .await
+        .unwrap()
+        .unwrap();
+
+    let client = Client::new();
+    let send = |id, group, content| {
+        let client = &client;
+        async move {
+            let body = json!({"op":0,"id":id,"t":"GROUP_AT_MESSAGE_CREATE","d":{
+                "id":id, "group_openid":group, "content":content, "timestamp":now(),
+                "author":{"member_openid":"MEMBER"}
+            }})
+            .to_string();
+            client
+                .post(format!("http://{webhook}/qq/webhook"))
+                .headers(signature(SECRET, body.as_bytes()))
+                .body(body)
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap();
+        }
+    };
+    send("cmd", "A", "/getopenid me").await;
+    assert_eq!(
+        tokio::time::timeout(deadline, replies.recv())
+            .await
+            .unwrap()
+            .unwrap()["msg_id"],
+        "cmd"
+    );
+    send("one", "A", "first in A").await;
+    send("two", "A", "second in A").await;
+    send("three", "B", "independent B").await;
+    assert_eq!(
+        tokio::time::timeout(deadline, events.recv())
+            .await
+            .unwrap()
+            .unwrap()["raw_message"],
+        "independent B"
+    );
+    release.add_permits(1);
+    for expected in ["first in A", "second in A"] {
+        assert_eq!(
+            tokio::time::timeout(deadline, events.recv())
+                .await
+                .unwrap()
+                .unwrap()["raw_message"],
+            expected
+        );
+    }
+    stop.cancel();
+    task.await.unwrap().unwrap();
+    server.abort();
+}
+
 async fn free_address() -> SocketAddr {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     listener.local_addr().unwrap()

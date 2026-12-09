@@ -20,7 +20,7 @@ use std::{
     sync::Arc,
     time::Duration,
 };
-use tokio::{net::TcpListener, sync::mpsc};
+use tokio::{net::TcpListener, sync::mpsc, task::JoinSet};
 use tokio_util::sync::CancellationToken;
 
 mod health;
@@ -501,21 +501,21 @@ async fn run_once(
     }
     let cancel = CancellationToken::new();
     let (http_failure_tx, mut http_failure_rx) = mpsc::channel::<String>(1);
-    let mut http_tasks = Vec::new();
+    let has_http = !listeners.is_empty();
+    let mut tasks = JoinSet::new();
     for (listener, routes) in listeners {
         let hub = hub.clone();
         let cancel = cancel.clone();
         let failure = http_failure_tx.clone();
-        http_tasks.push(tokio::spawn(async move {
+        tasks.spawn(async move {
             if let Err(error) = server::http::serve_listener(hub, listener, cancel, routes).await {
                 let _ = failure.send(format!("OB11 listener failed: {error}")).await;
             }
-        }));
+        });
     }
     drop(http_failure_tx);
-    let mut reverse_tasks = Vec::new();
     for target in &config.reverse_ws {
-        reverse_tasks.push(server::reverse::spawn(
+        tasks.spawn(server::reverse::run(
             hub.clone(),
             ReverseConfig {
                 url: target.url.clone(),
@@ -524,12 +524,15 @@ async fn run_once(
             },
         ));
     }
+    if matches!(&source, EventSource::Webhook(_)) {
+        tasks.spawn(sync_webhook_profile(bridge.clone(), cancel.clone()));
+    }
     let (source_end_tx, mut source_end_rx) = mpsc::channel::<()>(1);
     let pump_hub = hub.clone();
     let pump_bridge = bridge.clone();
     let pump_cancel = cancel.clone();
     let capacity = config.limits.queue_capacity;
-    let source_task = tokio::spawn(async move {
+    tasks.spawn(async move {
         let hub_cancel = pump_hub.cancellation();
         let pump = pump::pump(source, pump_bridge, &pump_hub, outbox.as_deref(), capacity);
         tokio::select! {
@@ -543,7 +546,7 @@ async fn run_once(
     let cleanup_cancel = cancel.clone();
     let cleanup_hub = hub.clone();
     let cleanup_interval = config.cache.cleanup_interval;
-    let cleanup_task = tokio::spawn(async move {
+    tasks.spawn(async move {
         let hub_cancel = cleanup_hub.cancellation();
         let mut ticker = tokio::time::interval(cleanup_interval);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -564,7 +567,7 @@ async fn run_once(
     let material_bridge = bridge.clone();
     let material_cancel = cancel.clone();
     let material_interval = config.cache.media_image_sync_interval;
-    let material_task = tokio::spawn(async move {
+    tasks.spawn(async move {
         let mut ticker = tokio::time::interval(material_interval);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
@@ -583,7 +586,7 @@ async fn run_once(
         delay = restart_rx.recv() => Ok(Outcome::Restart(delay.unwrap_or(0))),
         delay = web_reload_rx.recv() => Ok(Outcome::Restart(delay.unwrap_or(0))),
         _ = source_end_rx.recv() => Err("QQ event source terminated unexpectedly".to_string()),
-        failure = http_failure_rx.recv(), if !http_tasks.is_empty() => Err(failure
+        failure = http_failure_rx.recv(), if has_http => Err(failure
             .unwrap_or_else(|| "OB11 HTTP server stopped unexpectedly".to_string())),
     };
 
@@ -594,26 +597,21 @@ async fn run_once(
     tokio::time::sleep(Duration::from_millis(100)).await;
     cancel.cancel();
     hub.shutdown();
-    let mut managed_tasks = Vec::with_capacity(http_tasks.len() + reverse_tasks.len() + 3);
-    managed_tasks.extend(http_tasks);
-    managed_tasks.extend(reverse_tasks);
-    managed_tasks.push(source_task);
-    managed_tasks.push(cleanup_task);
-    managed_tasks.push(material_task);
     let shutdown = async {
         bridge.stop_image_tasks().await;
         hub.wait_stopped().await;
-        drain_tasks(&mut managed_tasks).await;
+        while let Some(result) = tasks.join_next().await {
+            if let Err(error) = result {
+                tracing::warn!(reason = %error, "runtime task stopped");
+            }
+        }
     };
     if tokio::time::timeout(Duration::from_secs(10), shutdown)
         .await
         .is_err()
     {
         tracing::warn!("timed out waiting for tasks to stop; aborting remaining tasks");
-        for task in &managed_tasks {
-            task.abort();
-        }
-        let _ = tokio::time::timeout(Duration::from_secs(1), drain_tasks(&mut managed_tasks)).await;
+        let _ = tokio::time::timeout(Duration::from_secs(1), tasks.shutdown()).await;
     }
     drop(hub);
     drop(bridge);
@@ -664,10 +662,25 @@ async fn create_source(
     }
 }
 
-async fn drain_tasks(tasks: &mut Vec<tokio::task::JoinHandle<()>>) {
-    while let Some(task) = tasks.last_mut() {
-        let _ = task.await;
-        tasks.pop();
+async fn sync_webhook_profile(bridge: Arc<Bridge>, cancel: CancellationToken) {
+    let mut delay = Duration::from_secs(1);
+    loop {
+        let result = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return,
+            result = bridge.sync_bot_profile() => result,
+        };
+        match result {
+            Ok(_) => return,
+            Err(error) => {
+                tracing::debug!(reason = %error.log_detail(), "could not sync Webhook bot profile")
+            }
+        }
+        tokio::select! {
+            _ = cancel.cancelled() => return,
+            _ = tokio::time::sleep(delay) => {}
+        }
+        delay = (2 * delay).min(Duration::from_secs(60));
     }
 }
 
