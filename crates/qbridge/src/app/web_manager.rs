@@ -6,7 +6,12 @@ use crate::{
     logging::Logging,
     web::{self, RuntimeState, WebState},
 };
-use std::{net::SocketAddr, path::PathBuf, time::Duration};
+use std::{
+    io::{self, IsTerminal},
+    net::{Ipv4Addr, Ipv6Addr, SocketAddr},
+    path::PathBuf,
+    time::Duration,
+};
 use tokio::{
     net::TcpListener,
     sync::{MutexGuard, mpsc},
@@ -146,10 +151,32 @@ impl WebManager {
         };
         let must_change_password = prev_must_change.unwrap_or(init_mode);
         let persist_session_token = init_mode || auto_generated;
-        print_web_banner(
-            actual_bind,
-            init_mode,
-            auto_generated.then_some(token.as_str()),
+        let mode = if init_mode {
+            "First-run setup"
+        } else if matches!(
+            &runtime,
+            RuntimeState::Setup {
+                last_error: Some(_)
+            }
+        ) {
+            "Recovery"
+        } else {
+            "Management"
+        };
+        let generated_password =
+            (auto_generated && token == self.fallback_token).then_some(token.as_str());
+        let styled = io::stdout().is_terminal()
+            && std::env::var_os("NO_COLOR").is_none()
+            && std::env::var_os("TERM").as_deref() != Some(std::ffi::OsStr::new("dumb"));
+        println!(
+            "{}",
+            web_banner(
+                actual_bind,
+                mode,
+                generated_password,
+                must_change_password,
+                styled,
+            )
         );
         let mut state = WebState::with_controller(
             self.config.clone(),
@@ -221,32 +248,104 @@ impl WebManager {
     }
 }
 
-fn print_web_banner(bind: SocketAddr, init_mode: bool, auto_generated_token: Option<&str>) {
-    println!("============================================================");
-    println!("QBridge Web UI listening at http://{bind}");
-    if init_mode {
-        println!("  Mode:             initialization (no configuration file found)");
-        if let Some(token) = auto_generated_token {
-            println!("  Initial Password: {token}");
-        } else {
-            println!("  Initial Password: (configured via environment)");
+fn web_banner(
+    bind: SocketAddr,
+    mode: &str,
+    generated_password: Option<&str>,
+    must_change_password: bool,
+    styled: bool,
+) -> String {
+    const WORDMARK: &str = r"  ____    ___      _    __
+ / __ \  / _ )____(_)__/ /__ ____
+/ /_/ / / _  / __/ / _  / _ `/ -_)
+\___\_\/____/_/ /_/\_,_/\_, /\__/
+                       /___/";
+
+    let address = match bind {
+        SocketAddr::V4(address) if address.ip().is_unspecified() => {
+            SocketAddr::from((Ipv4Addr::LOCALHOST, address.port()))
         }
-        println!("  Notice:           Change the password on first login to continue.");
+        SocketAddr::V6(address) if address.ip().is_unspecified() => {
+            SocketAddr::from((Ipv6Addr::LOCALHOST, address.port()))
+        }
+        _ => bind,
+    };
+    let ansi = |code: &'static str| if styled { code } else { "" };
+    let dim = ansi("\x1b[2m");
+    let accent = ansi("\x1b[1;36m");
+    let highlight = ansi("\x1b[1;33m");
+    let reset = ansi("\x1b[0m");
+    let mode_color = if mode == "Management" {
+        accent
     } else {
-        println!("  Mode:  management");
-        if let Some(token) = auto_generated_token {
-            println!("  Token: {token}");
-        } else {
-            println!("  Token: (configured via config/environment)");
-        }
+        highlight
+    };
+    let mode = mode.to_ascii_uppercase();
+    let version = crate::VERSION;
+    let width = 60_usize;
+    let gap = width.saturating_sub(1 + version.len() + mode.len()).max(2);
+    let divider = if styled { "─" } else { "-" }.repeat(width);
+    let wordmark = WORDMARK.replace('\n', "\n  ");
+    let mut banner = format!(
+        "  {accent}{wordmark}{reset}\n\n  {dim}v{version}{reset}{:gap$}{mode_color}{mode}{reset}\n  {dim}{divider}{reset}",
+        ""
+    );
+    let mut row = |label: &str, value: &str| {
+        banner.push_str(&format!("\n  {dim}{label:<16}{reset}  {value}"));
+    };
+    row("Web UI", &format!("{accent}http://{address}{reset}"));
+    if address != bind {
+        row("Listening", &bind.to_string());
     }
-    println!("============================================================");
+    let password_label = if must_change_password {
+        "Initial password"
+    } else {
+        "Password"
+    };
+    if let Some(password) = generated_password {
+        row(password_label, &format!("{highlight}{password}{reset}"));
+    } else {
+        row(password_label, "Use your configured or existing password");
+    }
+    if must_change_password {
+        row("Next", "Change the password on first login.");
+    }
+    banner
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::Value;
+
+    #[test]
+    fn banner_shows_local_access_for_wildcard_listeners() {
+        let ipv4 = web_banner(
+            "0.0.0.0:5780".parse().unwrap(),
+            "First-run setup",
+            Some("generated-password"),
+            true,
+            false,
+        );
+        assert!(ipv4.contains("http://127.0.0.1:5780"));
+        assert!(ipv4.contains("0.0.0.0:5780"));
+        assert!(ipv4.contains("Initial password  generated-password"));
+        assert!(ipv4.contains("Change the password on first login."));
+        assert!(ipv4.starts_with("    ____    ___"));
+        assert!(
+            ipv4.lines()
+                .any(|line| line.starts_with(&format!("  v{}", crate::VERSION))
+                    && line.ends_with("FIRST-RUN SETUP"))
+        );
+        assert!(!ipv4.contains('\x1b'));
+
+        let ipv6 = web_banner("[::]:5780".parse().unwrap(), "Recovery", None, false, true);
+        assert!(ipv6.contains("http://[::1]:5780"));
+        assert!(ipv6.contains("[::]:5780"));
+        assert!(ipv6.contains("Use your configured or existing password"));
+        assert!(ipv6.starts_with("  \x1b[1;36m  ____    ___"));
+        assert!(ipv6.contains("\x1b[1;33mRECOVERY\x1b[0m"));
+    }
 
     #[tokio::test]
     async fn web_rebind_preserves_old_listener_on_conflict_and_reports_actual_address() {
