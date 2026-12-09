@@ -8,6 +8,7 @@ pub mod app;
 pub mod bridge;
 pub mod config;
 pub mod error;
+pub(crate) mod infra;
 pub mod logging;
 pub mod server;
 pub mod store;

@@ -8,10 +8,33 @@ pub(crate) const WEBSOCKET: &str = "ws";
 
 #[derive(Clone)]
 pub(crate) struct Outbox {
-    pub(crate) store: Store,
-    pub(crate) format: MessageFormat,
-    pub(crate) destinations: Arc<[String]>,
-    pub(crate) changed: watch::Sender<()>,
+    store: Store,
+    format: MessageFormat,
+    destinations: Arc<[String]>,
+    changed: watch::Sender<()>,
+}
+
+impl Outbox {
+    pub(crate) fn new(store: Store, format: MessageFormat, destinations: Vec<String>) -> Self {
+        Self {
+            store,
+            format,
+            destinations: destinations.into(),
+            changed: watch::channel(()).0,
+        }
+    }
+
+    pub(crate) fn notify(&self) {
+        self.changed.send_replace(());
+    }
+
+    pub(crate) fn subscribe(&self) -> watch::Receiver<()> {
+        self.changed.subscribe()
+    }
+
+    pub(crate) fn destination(&self, index: usize) -> Option<&str> {
+        self.destinations.get(index).map(String::as_str)
+    }
 }
 
 impl MessageTransaction<'_> {

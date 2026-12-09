@@ -52,7 +52,7 @@ async fn run_with_observer(
     mut on_tasks_len: impl FnMut(usize),
 ) {
     let connect = Event {
-        time: crate::bridge::unix_now(),
+        time: crate::infra::unix_now(),
         self_id: hub.self_id(),
         kind: EventKind::MetaEvent(MetaEvent::Lifecycle {
             sub_type: LifecycleType::Connect,

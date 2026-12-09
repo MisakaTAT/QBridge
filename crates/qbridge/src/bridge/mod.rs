@@ -523,13 +523,7 @@ impl QuickMessage {
     }
 }
 
-pub(crate) fn unix_now() -> i64 {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs() as i64
-}
+pub(crate) use crate::infra::unix_now;
 
 #[cfg(test)]
 mod tests {

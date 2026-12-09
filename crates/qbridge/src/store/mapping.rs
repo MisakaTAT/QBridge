@@ -8,7 +8,7 @@ use sha1::{Digest, Sha1};
 use std::{
     collections::{BTreeMap, HashSet},
     path::Path,
-    sync::atomic::{AtomicU64, Ordering},
+    sync::atomic::Ordering,
 };
 
 const HEADER: &str = "# QBridge 自定义群号与 QQ 号映射，可手动编辑或通过映射命令自动维护。\n# 手动修改本文件后，需要重启 QBridge（或调用 set_restart）才会生效。\n";
@@ -46,7 +46,7 @@ impl CustomMappings {
             }
             Err(error) => return Err(MappingError::Io(error)),
         };
-        let mappings: Self = crate::config::parse_toml(&text)?;
+        let mappings: Self = crate::infra::parse_toml(&text)?;
         mappings.validate(self_id)?;
         Ok(mappings)
     }
@@ -78,33 +78,9 @@ impl CustomMappings {
 
     /// 原子写入映射文件（同目录临时文件 + rename）。
     pub fn save(&self, path: &Path) -> Result<(), MappingError> {
-        if let Some(parent) = path
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-        {
-            std::fs::create_dir_all(parent)?;
-        }
         let body = toml::to_string_pretty(self)?;
         let content = format!("{HEADER}{body}");
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let file_name = path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or("mappings.toml");
-        let temp_name = format!(
-            ".{file_name}.tmp.{}.{}",
-            std::process::id(),
-            COUNTER.fetch_add(1, Ordering::Relaxed)
-        );
-        let temp_path = path.with_file_name(temp_name);
-        if let Err(error) = std::fs::write(&temp_path, content) {
-            let _ = std::fs::remove_file(&temp_path);
-            return Err(MappingError::Io(error));
-        }
-        if let Err(error) = std::fs::rename(&temp_path, path) {
-            let _ = std::fs::remove_file(&temp_path);
-            return Err(MappingError::Io(error));
-        }
+        crate::infra::atomic_write(path, "mappings.toml", content)?;
         Ok(())
     }
 }

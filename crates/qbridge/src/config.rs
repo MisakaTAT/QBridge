@@ -14,7 +14,6 @@ use serde::{Deserialize, Serialize};
 use std::{
     net::SocketAddr,
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
     time::Duration,
 };
 use url::Url;
@@ -775,31 +774,6 @@ fn validate_command_name(field: &str, value: &str) -> Result<String, Error> {
     Ok(trimmed.to_owned())
 }
 
-/// Keep TOML's location and reason without its excerpt, which may contain credentials.
-pub(crate) fn parse_toml<T: serde::de::DeserializeOwned>(text: &str) -> Result<T, toml::de::Error> {
-    toml::from_str(text).map_err(|error: toml::de::Error| {
-        let formatted = error.to_string();
-        let location = formatted
-            .lines()
-            .next()
-            .filter(|line| line.starts_with("TOML parse error at line "))
-            .unwrap_or("TOML parse error");
-        let message = error.message();
-        let reason = if let Some((prefix, variant)) = message.split_once("unknown variant `") {
-            let suffix = variant
-                .rsplit_once("`, expected ")
-                .map_or("", |(_, expected)| expected);
-            format!("{prefix}unknown variant [REDACTED], expected {suffix}")
-        } else if let Some((prefix, quoted)) = message.split_once('"') {
-            let suffix = quoted.rsplit_once('"').map_or("", |(_, suffix)| suffix);
-            format!("{prefix}[REDACTED]{suffix}")
-        } else {
-            message.to_owned()
-        };
-        serde::de::Error::custom(format!("{location}: {reason}"))
-    })
-}
-
 impl Config {
     pub fn load(path: &Path) -> Result<Self, Error> {
         let text = std::fs::read_to_string(path)?;
@@ -807,7 +781,7 @@ impl Config {
     }
 
     pub fn parse(text: &str) -> Result<Self, Error> {
-        Ok(parse_toml(text)?)
+        Ok(crate::infra::parse_toml(text)?)
     }
 
     /// 供无配置文件首次初始化使用的默认模板（OB11 四种传输方式默认全部禁用）。
@@ -859,25 +833,8 @@ impl Config {
 
     /// 原子写入配置文件（同目录临时文件 + rename）。
     pub fn save(&self, path: &Path) -> Result<(), Error> {
-        if let Some(parent) = path
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-        {
-            std::fs::create_dir_all(parent)?;
-        }
         let content = self.to_toml_string()?;
-        static NEXT_TMP: AtomicU64 = AtomicU64::new(1);
-        let id = NEXT_TMP.fetch_add(1, Ordering::Relaxed);
-        let file_name = path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or("qbridge.toml");
-        let tmp_path = path.with_file_name(format!(".{file_name}.{}.{id}.tmp", std::process::id()));
-        std::fs::write(&tmp_path, content)?;
-        if let Err(error) = std::fs::rename(&tmp_path, path) {
-            let _ = std::fs::remove_file(&tmp_path);
-            return Err(Error::Io(error));
-        }
+        crate::infra::atomic_write(path, "qbridge.toml", content)?;
         Ok(())
     }
 

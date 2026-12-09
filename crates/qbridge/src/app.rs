@@ -559,6 +559,10 @@ impl Handler for AppHandler {
         self.bridge.self_id()
     }
 
+    fn should_mention_sender(&self, reply: &qbridge_ob11::Message) -> bool {
+        crate::bridge::send::should_mention_sender(reply)
+    }
+
     async fn post_message_operation(
         &self,
         context: &serde_json::Map<String, Value>,
@@ -611,17 +615,12 @@ async fn run_once(
     web_manager: &WebManager,
     web_reload_rx: &mut mpsc::Receiver<u64>,
 ) -> Result<Outcome, AppError> {
-    let config_guard = web_manager.config_write.lock().await;
     let store = Store::open_with_identity(
         &config.storage_path,
         &config.qq.app_id,
         config.identity.clone(),
     )
     .inspect_err(|error| tracing::error!(path = %config.storage_path.display(), reason = %error, "could not open bridge database"))?;
-    let custom_mappings = CustomMappings::load(&config.mapping_file, config.self_id)?;
-    store
-        .apply_custom_mappings(&custom_mappings, config.self_id)
-        .await?;
     let qq = Arc::new(match (&endpoints.api_base, &endpoints.token_url) {
         (Some(api_base), Some(token_url)) => {
             Client::with_endpoints(&config.qq.app_id, &config.qq.secret, api_base, token_url)?
@@ -629,6 +628,25 @@ async fn run_once(
         (None, None) => Client::new(&config.qq.app_id, &config.qq.secret)?,
         _ => return Err(std::io::Error::other("both endpoint overrides are required").into()),
     });
+    let mut listener_configs = Vec::new();
+    match (config.http_bind, config.forward_ws_bind) {
+        (Some(http), Some(forward)) if http == forward => {
+            listener_configs.push((http, server::http::Routes::BOTH));
+        }
+        (Some(http), Some(forward)) => {
+            listener_configs.push((http, server::http::Routes::HTTP));
+            listener_configs.push((forward, server::http::Routes::FORWARD_WS));
+        }
+        (Some(http), None) => listener_configs.push((http, server::http::Routes::HTTP)),
+        (None, Some(forward)) => {
+            listener_configs.push((forward, server::http::Routes::FORWARD_WS));
+        }
+        (None, None) => {}
+    }
+    let mut listeners = Vec::new();
+    for (bind, routes) in listener_configs {
+        listeners.push((TcpListener::bind(bind).await?, routes));
+    }
     let source = create_source(&config.qq, &config.limits, qq.clone(), &store).await?;
     let online = source.online();
     let bridge = Arc::new(
@@ -681,26 +699,34 @@ async fn run_once(
                 .iter()
                 .any(|target| target.role.accepts_events()),
     );
+    // 仅在加载并应用映射表与切换 Web 运行态的短临界区内持有配置写锁，
+    // 避免端口绑定与事件源初始化阻塞 Web 面板写入操作，同时保证映射文件与数据库一致。
+    {
+        let _config_guard = web_manager.config_write.lock().await;
+        let apply_result: Result<(), AppError> = async {
+            let custom_mappings = CustomMappings::load(&config.mapping_file, config.self_id)?;
+            store
+                .apply_custom_mappings(&custom_mappings, config.self_id)
+                .await?;
+            Ok(())
+        }
+        .await;
+        if let Err(error) = apply_result {
+            hub.wait_stopped().await;
+            return Err(error);
+        }
+        if let Some(active) = &web_manager.active {
+            active
+                .state
+                .set_runtime(RuntimeState::Running {
+                    bridge: bridge.clone(),
+                    hub: hub.clone(),
+                    mapping_file: config.mapping_file.clone(),
+                })
+                .await;
+        }
+    }
     let cancel = CancellationToken::new();
-    let mut listener_configs = Vec::new();
-    match (config.http_bind, config.forward_ws_bind) {
-        (Some(http), Some(forward)) if http == forward => {
-            listener_configs.push((http, server::http::Routes::BOTH));
-        }
-        (Some(http), Some(forward)) => {
-            listener_configs.push((http, server::http::Routes::HTTP));
-            listener_configs.push((forward, server::http::Routes::FORWARD_WS));
-        }
-        (Some(http), None) => listener_configs.push((http, server::http::Routes::HTTP)),
-        (None, Some(forward)) => {
-            listener_configs.push((forward, server::http::Routes::FORWARD_WS));
-        }
-        (None, None) => {}
-    }
-    let mut listeners = Vec::new();
-    for (bind, routes) in listener_configs {
-        listeners.push((TcpListener::bind(bind).await?, routes));
-    }
     let (http_failure_tx, mut http_failure_rx) = mpsc::channel::<String>(1);
     let mut http_tasks = Vec::new();
     for (listener, routes) in listeners {
@@ -772,7 +798,7 @@ async fn run_once(
                 _ = cleanup_cancel.cancelled() => break,
                 _ = hub_cancel.cancelled() => break,
                 _ = ticker.tick() => {
-                    let now = crate::bridge::unix_now();
+                    let now = crate::infra::unix_now();
                     if let Err(error) = cleanup_store.clean_expired(now).await {
                         tracing::warn!(reason = %error, "expired message cleanup failed");
                     }
@@ -795,17 +821,6 @@ async fn run_once(
             }
         }
     });
-    if let Some(active) = &web_manager.active {
-        active
-            .state
-            .set_runtime(RuntimeState::Running {
-                bridge: bridge.clone(),
-                hub: hub.clone(),
-                mapping_file: config.mapping_file.clone(),
-            })
-            .await;
-    }
-    drop(config_guard);
     hub.publish_lifecycle(LifecycleType::Enable);
 
     let outcome = tokio::select! {

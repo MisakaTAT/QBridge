@@ -1,7 +1,7 @@
 //! 私聊与群成员资料，以及 QQ 请求期间的更新保护。
 
 use super::{Error, IdentityKind, Store, database, mapping::mapping_id};
-use crate::bridge::unix_now;
+use crate::infra::unix_now;
 use qbridge_qq::{GroupOpenId, MemberOpenId, Peer, UserOpenId};
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
 use std::{

@@ -28,8 +28,8 @@ pub fn spawn(
     let outbox = hub.outbox().cloned();
     let destination = outbox
         .as_ref()
-        .map(|outbox| outbox.destinations[index].clone());
-    let mut changed = outbox.as_ref().map(|outbox| outbox.changed.subscribe());
+        .and_then(|outbox| outbox.destination(index).map(str::to_owned));
+    let mut changed = outbox.as_ref().map(|outbox| outbox.subscribe());
     hub.spawn_background(async move {
         loop {
             if cancel.is_cancelled() { break; }

@@ -14,10 +14,12 @@ use crate::{
 };
 use axum::{
     Json, Router,
-    extract::{Query, State},
+    extract::{Query, Request, State},
+    handler::Handler as _,
     http::{HeaderMap, StatusCode, header},
+    middleware::{self, Next},
     response::{Html, IntoResponse, Response},
-    routing::{get, post},
+    routing::{get, post, put},
 };
 use dto::ConfigDto;
 use serde::{Deserialize, Serialize};
@@ -185,24 +187,40 @@ impl WebState {
 }
 
 pub fn router(state: WebState) -> Router {
-    Router::new()
+    let password_gate =
+        middleware::from_fn_with_state(state.clone(), require_changed_password);
+
+    let public = Router::new()
         .route("/", get(index))
         .route("/assets/app.css", get(app_css_asset))
         .route("/assets/app.js", get(app_js_asset))
-        .route("/api/health", get(health))
-        .route("/api/status", get(status))
-        .route("/api/auth/change-password", post(change_password))
-        .route("/api/config", get(get_config).put(save_config))
+        .route("/api/health", get(health));
+
+    let password_gated_routes = Router::new()
         .route("/api/config/validate", post(validate_config))
         .route("/api/logs", get(get_logs))
-        .route("/api/logs/level", axum::routing::put(save_log_level))
+        .route("/api/logs/level", put(save_log_level))
+        .route("/api/restart", post(restart))
+        .route_layer(password_gate.clone());
+
+    let authed = Router::new()
+        .route("/api/status", get(status))
+        .route("/api/auth/change-password", post(change_password))
+        .route(
+            "/api/config",
+            get(get_config).put(save_config.layer(password_gate.clone())),
+        )
         .route(
             "/api/mappings",
-            get(get_mappings).post(add_mapping).delete(delete_mapping),
+            get(get_mappings)
+                .post(add_mapping.layer(password_gate.clone()))
+                .delete(delete_mapping.layer(password_gate)),
         )
         .route("/api/mappings/identities", get(get_known_identities))
-        .route("/api/restart", post(restart))
-        .with_state(state)
+        .merge(password_gated_routes)
+        .route_layer(middleware::from_fn_with_state(state.clone(), require_auth));
+
+    public.merge(authed).with_state(state)
 }
 
 pub async fn serve(
@@ -237,7 +255,67 @@ fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
     diff == 0
 }
 
-async fn authorize(state: &WebState, headers: &HeaderMap) -> Option<Response> {
+struct WebError {
+    status: StatusCode,
+    body: Value,
+}
+
+impl WebError {
+    fn new(status: StatusCode, message: impl Into<String>) -> Self {
+        Self {
+            status,
+            body: json!({"error": message.into()}),
+        }
+    }
+
+    fn custom(status: StatusCode, body: Value) -> Self {
+        Self { status, body }
+    }
+
+    fn bad_request(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::BAD_REQUEST, message)
+    }
+
+    fn unauthorized() -> Self {
+        Self::new(StatusCode::UNAUTHORIZED, "管理密码无效或未登录")
+    }
+
+    fn password_change_required() -> Self {
+        Self::custom(
+            StatusCode::FORBIDDEN,
+            json!({
+                "error": "请先修改初始密码后再进行配置",
+                "code": "PASSWORD_CHANGE_REQUIRED",
+            }),
+        )
+    }
+
+    fn not_found(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::NOT_FOUND, message)
+    }
+
+    fn conflict(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::CONFLICT, message)
+    }
+
+    fn internal(error: impl std::fmt::Display) -> Self {
+        Self::new(StatusCode::INTERNAL_SERVER_ERROR, error.to_string())
+    }
+
+    fn service_unavailable(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::SERVICE_UNAVAILABLE, message)
+    }
+}
+
+impl IntoResponse for WebError {
+    fn into_response(self) -> Response {
+        (self.status, Json(self.body)).into_response()
+    }
+}
+
+type WebResult<T = Json<Value>> = Result<T, WebError>;
+
+async fn authorize(state: &WebState, headers: &HeaderMap) -> Result<(), WebError> {
     let expected = state.token.read().await;
     let provided = headers
         .get(header::AUTHORIZATION)
@@ -245,32 +323,35 @@ async fn authorize(state: &WebState, headers: &HeaderMap) -> Option<Response> {
         .and_then(|value| value.strip_prefix("Bearer "))
         .map(str::trim);
     match provided {
-        Some(token) if constant_time_eq(token.as_bytes(), expected.as_bytes()) => None,
-        _ => Some(
-            (
-                StatusCode::UNAUTHORIZED,
-                Json(json!({"error": "管理密码无效或未登录"})),
-            )
-                .into_response(),
-        ),
+        Some(token) if constant_time_eq(token.as_bytes(), expected.as_bytes()) => Ok(()),
+        _ => Err(WebError::unauthorized()),
     }
 }
 
-fn password_change_gate(state: &WebState) -> Option<Response> {
+fn password_change_gate(state: &WebState) -> Result<(), WebError> {
     if state.must_change_password() {
-        Some(
-            (
-                StatusCode::FORBIDDEN,
-                Json(json!({
-                    "error": "请先修改初始密码后再进行配置",
-                    "code": "PASSWORD_CHANGE_REQUIRED",
-                })),
-            )
-                .into_response(),
-        )
+        Err(WebError::password_change_required())
     } else {
-        None
+        Ok(())
     }
+}
+
+async fn require_auth(State(state): State<WebState>, request: Request, next: Next) -> Response {
+    if let Err(error) = authorize(&state, request.headers()).await {
+        return error.into_response();
+    }
+    next.run(request).await
+}
+
+async fn require_changed_password(
+    State(state): State<WebState>,
+    request: Request,
+    next: Next,
+) -> Response {
+    if let Err(error) = password_change_gate(&state) {
+        return error.into_response();
+    }
+    next.run(request).await
 }
 
 async fn index() -> Response {
@@ -335,10 +416,7 @@ async fn health(State(state): State<WebState>) -> Json<Value> {
     }))
 }
 
-async fn status(State(state): State<WebState>, headers: HeaderMap) -> Response {
-    if let Some(response) = authorize(&state, &headers).await {
-        return response;
-    }
+async fn status(State(state): State<WebState>) -> Json<Value> {
     let config_exists = state.config_path.exists();
     let must_change_password = state.must_change_password();
     let runtime = state.runtime.read().await.clone();
@@ -356,8 +434,7 @@ async fn status(State(state): State<WebState>, headers: HeaderMap) -> Response {
             "bot_nickname": Value::Null,
             "identity_stats": Value::Null,
             "event_delivery": Value::Null,
-        }))
-        .into_response(),
+        })),
         RuntimeState::Running { bridge, hub, .. } => {
             let nickname = bridge.state().nickname().await;
             Json(json!({
@@ -374,7 +451,6 @@ async fn status(State(state): State<WebState>, headers: HeaderMap) -> Response {
                 "identity_stats": bridge.store().identity_stats(),
                 "event_delivery": hub.delivery_stats(),
             }))
-            .into_response()
         }
     }
 }
@@ -388,7 +464,7 @@ async fn change_password(
     State(state): State<WebState>,
     headers: HeaderMap,
     Json(request): Json<ChangePasswordRequest>,
-) -> Response {
+) -> WebResult {
     config_mutation(state, headers, false, |state| {
         persist_password(state, request)
     })
@@ -400,59 +476,45 @@ async fn config_mutation<F, Fut>(
     headers: HeaderMap,
     require_changed_password: bool,
     operation: F,
-) -> Response
+) -> WebResult
 where
     F: FnOnce(WebState) -> Fut + Send + 'static,
-    Fut: Future<Output = Response> + Send + 'static,
+    Fut: Future<Output = WebResult> + Send + 'static,
 {
-    if let Some(response) = authorize(&state, &headers).await {
-        return response;
-    }
+    authorize(&state, &headers).await?;
     let guard = state.config_write.clone().lock_owned().await;
-    if let Some(response) = authorize(&state, &headers).await {
-        return response;
+    authorize(&state, &headers).await?;
+    if require_changed_password {
+        password_change_gate(&state)?;
     }
-    if require_changed_password && let Some(response) = password_change_gate(&state) {
-        return response;
-    }
-    match tokio::spawn(async move {
+    tokio::spawn(async move {
         let _guard = guard;
         operation(state).await
     })
     .await
-    {
-        Ok(response) => response,
-        Err(error) => internal_error(error),
-    }
+    .map_err(WebError::internal)?
 }
 
-async fn persist_password(state: WebState, request: ChangePasswordRequest) -> Response {
+async fn persist_password(state: WebState, request: ChangePasswordRequest) -> WebResult {
     let new_password = request.new_password.trim().to_owned();
     if new_password.len() < MIN_PASSWORD_LEN {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({"error": format!("新密码长度至少为 {MIN_PASSWORD_LEN} 位")})),
-        )
-            .into_response();
+        return Err(WebError::bad_request(format!(
+            "新密码长度至少为 {MIN_PASSWORD_LEN} 位"
+        )));
     }
     let current = state.token.read().await.clone();
     if state.must_change_password() && constant_time_eq(new_password.as_bytes(), current.as_bytes())
     {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({"error": "新密码不能与初始密码相同"})),
-        )
-            .into_response();
+        return Err(WebError::bad_request("新密码不能与初始密码相同"));
     }
 
     // 若配置文件已存在，同步持久化新密码到 [web].token。
     let path = state.config_path.clone();
     let web_bind = state.web_bind;
     let password_for_save = new_password.clone();
-    let persisted = match tokio::task::spawn_blocking(move || {
-        let Some(mut config) = load_existing_config(&path).map_err(|error| error.to_string())?
-        else {
-            return Ok::<bool, String>(false);
+    let persisted = tokio::task::spawn_blocking(move || -> Result<bool, ConfigError> {
+        let Some(mut config) = load_existing_config(&path)? else {
+            return Ok(false);
         };
         let web = config.web.get_or_insert(WebConfig {
             enabled: true,
@@ -460,38 +522,22 @@ async fn persist_password(state: WebState, request: ChangePasswordRequest) -> Re
             token: None,
         });
         web.token = Some(Secret::Literal(password_for_save));
-        config.save(&path).map_err(|error| error.to_string())?;
+        config.save(&path)?;
         Ok(true)
     })
     .await
-    {
-        Ok(Ok(saved)) => saved,
-        Ok(Err(error)) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({"error": error})),
-            )
-                .into_response();
-        }
-        Err(error) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({"error": error.to_string()})),
-            )
-                .into_response();
-        }
-    };
+    .map_err(WebError::internal)?
+    .map_err(WebError::internal)?;
 
     state.set_token(new_password).await;
     state.set_must_change_password(false);
     state.set_persist_session_token(true);
 
-    Json(json!({
+    Ok(Json(json!({
         "ok": true,
         "must_change_password": false,
         "persisted": persisted,
-    }))
-    .into_response()
+    })))
 }
 
 fn load_existing_config(path: &Path) -> Result<Option<Config>, ConfigError> {
@@ -502,18 +548,7 @@ fn load_existing_config(path: &Path) -> Result<Option<Config>, ConfigError> {
     }
 }
 
-fn internal_error(error: impl std::fmt::Display) -> Response {
-    (
-        StatusCode::INTERNAL_SERVER_ERROR,
-        Json(json!({"error": error.to_string()})),
-    )
-        .into_response()
-}
-
-async fn get_config(State(state): State<WebState>, headers: HeaderMap) -> Response {
-    if let Some(response) = authorize(&state, &headers).await {
-        return response;
-    }
+async fn get_config(State(state): State<WebState>) -> WebResult {
     let (config, is_default, parse_error) = match load_existing_config(&state.config_path) {
         Ok(Some(config)) => (config, false, None),
         Ok(None) => (Config::starter_template(state.web_bind), true, None),
@@ -526,16 +561,15 @@ async fn get_config(State(state): State<WebState>, headers: HeaderMap) -> Respon
                 Some(error.to_string()),
             )
         }
-        Err(error) => return internal_error(error),
+        Err(error) => return Err(WebError::internal(error)),
     };
     let dto = ConfigDto::from_config(&config, state.web_bind);
-    Json(json!({
+    Ok(Json(json!({
         "config_path": state.config_path.display().to_string(),
         "is_default": is_default,
         "parse_error": parse_error,
         "config": dto,
-    }))
-    .into_response()
+    })))
 }
 
 async fn build_and_validate_config(
@@ -568,23 +602,14 @@ async fn build_and_validate_config(
     Ok((config, resolved))
 }
 
-async fn validate_config(
-    State(state): State<WebState>,
-    headers: HeaderMap,
-    Json(dto): Json<ConfigDto>,
-) -> Response {
-    if let Some(response) = authorize(&state, &headers).await {
-        return response;
-    }
-    if let Some(response) = password_change_gate(&state) {
-        return response;
-    }
+async fn validate_config(State(state): State<WebState>, Json(dto): Json<ConfigDto>) -> WebResult {
     let current_token = state.token.read().await.clone();
     match build_and_validate_config(&state, dto, &current_token).await {
-        Ok(_) => Json(json!({"valid": true})).into_response(),
-        Err((status, error)) => {
-            (status, Json(json!({"valid": false, "error": error}))).into_response()
-        }
+        Ok(_) => Ok(Json(json!({"valid": true}))),
+        Err((status, error)) => Err(WebError::custom(
+            status,
+            json!({"valid": false, "error": error}),
+        )),
     }
 }
 
@@ -592,73 +617,51 @@ async fn save_config(
     State(state): State<WebState>,
     headers: HeaderMap,
     Json(dto): Json<ConfigDto>,
-) -> Response {
+) -> WebResult {
     config_mutation(state, headers, true, |state| persist_config(state, dto)).await
 }
 
-async fn persist_config(state: WebState, dto: ConfigDto) -> Response {
+async fn persist_config(state: WebState, dto: ConfigDto) -> WebResult {
     let current_token = state.token.read().await.clone();
-    let (config, resolved) = match build_and_validate_config(&state, dto, &current_token).await {
-        Ok(result) => result,
-        Err((status, error)) => {
-            return (status, Json(json!({"error": error}))).into_response();
-        }
-    };
+    let (config, resolved) = build_and_validate_config(&state, dto, &current_token)
+        .await
+        .map_err(|(status, error)| WebError::new(status, error))?;
     let path = state.config_path.clone();
-    let saved = tokio::task::spawn_blocking(move || config.save(&path)).await;
-    match saved {
-        Ok(Ok(())) => {}
-        Ok(Err(error)) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({"error": error.to_string()})),
-            )
-                .into_response();
-        }
-        Err(error) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({"error": error.to_string()})),
-            )
-                .into_response();
-        }
-    }
+    tokio::task::spawn_blocking(move || config.save(&path))
+        .await
+        .map_err(WebError::internal)?
+        .map_err(WebError::internal)?;
     if let Some(new_token) = resolved.web.token {
         state.set_token(new_token).await;
     }
     if !reload_pending(&state) {
-        return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({
-            "saved": true, "reloading": false, "error": "配置已保存，自动重载不可用。请手动重启 QBridge。",
-        }))).into_response();
+        return Err(WebError::custom(
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({
+                "saved": true,
+                "reloading": false,
+                "error": "配置已保存，自动重载不可用。请手动重启 QBridge。",
+            }),
+        ));
     }
-    Json(json!({
+    Ok(Json(json!({
         "saved": true,
         "reloading": true,
         "web_enabled": resolved.web.enabled,
         "web_bind": resolved.web.bind.to_string(),
-    }))
-    .into_response()
+    })))
 }
 
-async fn get_logs(State(state): State<WebState>, headers: HeaderMap) -> Response {
-    if let Some(response) = authorize(&state, &headers)
-        .await
-        .or_else(|| password_change_gate(&state))
-    {
-        return response;
-    }
-    let Some(logging) = &state.logging else {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({"error": "日志查看不可用"})),
-        )
-            .into_response();
-    };
-    (
+async fn get_logs(State(state): State<WebState>) -> WebResult<Response> {
+    let logging = state
+        .logging
+        .as_ref()
+        .ok_or_else(|| WebError::service_unavailable("日志查看不可用"))?;
+    Ok((
         [(header::CACHE_CONTROL, "no-store")],
         Json(logging.recent()),
     )
-        .into_response()
+        .into_response())
 }
 
 #[derive(Deserialize)]
@@ -671,35 +674,29 @@ async fn save_log_level(
     State(state): State<WebState>,
     headers: HeaderMap,
     Json(request): Json<LogLevelRequest>,
-) -> Response {
-    if let Some(response) = authorize(&state, &headers)
-        .await
-        .or_else(|| password_change_gate(&state))
-    {
-        return response;
-    }
-    let Some(logging) = state.logging else {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({"error": "日志级别切换不可用"})),
-        )
-            .into_response();
-    };
-    let guard = state.config_write.lock_owned().await;
-    let result = tokio::task::spawn_blocking(move || -> Result<(), crate::app::AppError> {
-        let _guard = guard;
-        let mut config = Config::load(&state.config_path)?;
-        config.logging.level = request.level;
-        config.save(&state.config_path)?;
-        logging.set_level(request.level)?;
+) -> WebResult {
+    config_mutation(state, headers, true, move |state| {
+        persist_log_level(state, request.level)
+    })
+    .await
+}
+
+async fn persist_log_level(state: WebState, level: LogLevel) -> WebResult {
+    let logging = state
+        .logging
+        .clone()
+        .ok_or_else(|| WebError::service_unavailable("日志级别切换不可用"))?;
+    let path = state.config_path.clone();
+    tokio::task::spawn_blocking(move || -> Result<(), WebError> {
+        let mut config = Config::load(&path).map_err(WebError::internal)?;
+        config.logging.level = level;
+        config.save(&path).map_err(WebError::internal)?;
+        logging.set_level(level).map_err(WebError::internal)?;
         Ok(())
     })
-    .await;
-    match result {
-        Ok(Ok(())) => Json(json!({"level": request.level})).into_response(),
-        Ok(Err(error)) => internal_error(error),
-        Err(error) => internal_error(error),
-    }
+    .await
+    .map_err(WebError::internal)??;
+    Ok(Json(json!({"level": level})))
 }
 
 #[derive(Debug, Serialize)]
@@ -754,23 +751,17 @@ fn resolve_mapping_context(
 
 async fn get_known_identities(
     State(state): State<WebState>,
-    headers: HeaderMap,
     Query(query): Query<IdentityPageQuery>,
-) -> Response {
-    if let Some(response) = authorize(&state, &headers).await {
-        return response;
-    }
+) -> WebResult {
     let limit = query.limit.unwrap_or(50);
     if !(1..=100).contains(&limit) || query.offset < 0 {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({"error": "limit 必须在 1 至 100 之间，offset 必须为非负整数"})),
-        )
-            .into_response();
+        return Err(WebError::bad_request(
+            "limit 必须在 1 至 100 之间，offset 必须为非负整数",
+        ));
     }
     let runtime = state.runtime.read().await.clone();
     let mut rows = match runtime {
-        RuntimeState::Running { bridge, .. } => match bridge
+        RuntimeState::Running { bridge, .. } => bridge
             .store()
             .known_identities(
                 query.q.trim().to_owned(),
@@ -778,41 +769,36 @@ async fn get_known_identities(
                 i64::from(limit) + 1,
             )
             .await
-        {
-            Ok(rows) => rows,
-            Err(error) => return internal_error(error),
-        },
+            .map_err(WebError::internal)?,
         RuntimeState::Setup { .. } => Vec::new(),
     };
     let has_more = rows.len() > limit as usize;
     rows.truncate(limit as usize);
-    Json(json!({"known_identities": rows, "has_more": has_more})).into_response()
+    Ok(Json(
+        json!({"known_identities": rows, "has_more": has_more}),
+    ))
 }
 
 async fn get_mappings(
     State(state): State<WebState>,
-    headers: HeaderMap,
     Query(query): Query<MappingListQuery>,
-) -> Response {
-    if let Some(response) = authorize(&state, &headers).await {
-        return response;
-    }
+) -> WebResult {
     let runtime = state.runtime.read().await.clone();
-    let (mapping_file, self_id) = match resolve_mapping_context(&state, &runtime) {
-        Ok(context) => context,
-        Err(error) => return internal_error(error),
-    };
+    let (mapping_file, self_id) =
+        resolve_mapping_context(&state, &runtime).map_err(WebError::internal)?;
     let (mappings, known_identities) = match runtime {
         RuntimeState::Running { bridge, .. } => {
-            let mappings = match bridge.store().custom_mappings().await {
-                Ok(mappings) => mappings,
-                Err(error) => return internal_error(error),
-            };
+            let mappings = bridge
+                .store()
+                .custom_mappings()
+                .await
+                .map_err(WebError::internal)?;
             let known = if query.include_known.unwrap_or(true) {
-                match bridge.store().known_identities(String::new(), 0, -1).await {
-                    Ok(rows) => rows,
-                    Err(error) => return internal_error(error),
-                }
+                bridge
+                    .store()
+                    .known_identities(String::new(), 0, -1)
+                    .await
+                    .map_err(WebError::internal)?
             } else {
                 Vec::new()
             };
@@ -820,11 +806,12 @@ async fn get_mappings(
         }
         RuntimeState::Setup { .. } => {
             let path = mapping_file.clone();
-            match tokio::task::spawn_blocking(move || CustomMappings::load(&path, self_id)).await {
-                Ok(Ok(mappings)) => (mappings, Vec::new()),
-                Ok(Err(error)) => return internal_error(error),
-                Err(error) => return internal_error(error),
-            }
+            let mappings =
+                tokio::task::spawn_blocking(move || CustomMappings::load(&path, self_id))
+                    .await
+                    .map_err(WebError::internal)?
+                    .map_err(WebError::internal)?;
+            (mappings, Vec::new())
         }
     };
     let groups: Vec<MappingEntry> = mappings
@@ -837,107 +824,71 @@ async fn get_mappings(
         .into_iter()
         .map(|(openid, id)| MappingEntry { openid, id })
         .collect();
-    Json(json!({
+    Ok(Json(json!({
         "mapping_file": mapping_file.display().to_string(),
         "groups": groups,
         "users": users,
         "known_identities": known_identities,
-    }))
-    .into_response()
+    })))
 }
 
-fn parse_mapping_kind(kind: &str) -> Option<IdentityKind> {
+fn parse_mapping_kind(kind: &str) -> Result<IdentityKind, WebError> {
     match kind {
-        "group" => Some(IdentityKind::Group),
-        "user" => Some(IdentityKind::User),
-        _ => None,
+        "group" => Ok(IdentityKind::Group),
+        "user" => Ok(IdentityKind::User),
+        _ => Err(WebError::bad_request("kind must be 'group' or 'user'")),
     }
-}
-
-fn invalid_kind_response() -> Response {
-    (
-        StatusCode::BAD_REQUEST,
-        Json(json!({"error": "kind must be 'group' or 'user'"})),
-    )
-        .into_response()
 }
 
 async fn add_mapping(
     State(state): State<WebState>,
     headers: HeaderMap,
     Json(request): Json<MappingUpsertRequest>,
-) -> Response {
+) -> WebResult {
     config_mutation(state, headers, true, |state| upsert_mapping(state, request)).await
 }
 
-async fn upsert_mapping(state: WebState, request: MappingUpsertRequest) -> Response {
-    let Some(kind) = parse_mapping_kind(&request.kind) else {
-        return invalid_kind_response();
-    };
+async fn upsert_mapping(state: WebState, request: MappingUpsertRequest) -> WebResult {
+    let kind = parse_mapping_kind(&request.kind)?;
     let openid = request.openid.trim().to_owned();
     let runtime = state.runtime.read().await.clone();
-    let (mapping_file, self_id) = match resolve_mapping_context(&state, &runtime) {
-        Ok(context) => context,
-        Err(error) => return internal_error(error),
-    };
+    let (mapping_file, self_id) =
+        resolve_mapping_context(&state, &runtime).map_err(WebError::internal)?;
     if request.id <= 0 || request.id == self_id {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({"error": format!("ID 必须是正整数且不能等于 self_id ({self_id})")})),
-        )
-            .into_response();
+        return Err(WebError::bad_request(format!(
+            "ID 必须是正整数且不能等于 self_id ({self_id})"
+        )));
     }
     match runtime {
-        RuntimeState::Running { bridge, .. } => match bridge
-            .store()
-            .register_custom_mapping(kind, &openid, request.id, Some(&mapping_file), self_id)
-            .await
-        {
-            Ok(change) => Json(json!({
+        RuntimeState::Running { bridge, .. } => {
+            let change = bridge
+                .store()
+                .register_custom_mapping(kind, &openid, request.id, Some(&mapping_file), self_id)
+                .await
+                .map_err(|error| match error {
+                    StoreError::MappingConflict => WebError::conflict("目标 ID 已被其他实体占用"),
+                    StoreError::InvalidConfig => WebError::bad_request("OpenID 或目标 ID 无效"),
+                    other => WebError::internal(other),
+                })?;
+            Ok(Json(json!({
                 "ok": true,
                 "entity_id": change.onebot_id,
                 "previous_id": change.previous_id,
                 "changed": change.changed,
-            }))
-            .into_response(),
-            Err(StoreError::MappingConflict) => (
-                StatusCode::CONFLICT,
-                Json(json!({"error": "目标 ID 已被其他实体占用"})),
-            )
-                .into_response(),
-            Err(StoreError::InvalidConfig) => (
-                StatusCode::BAD_REQUEST,
-                Json(json!({"error": "OpenID 或目标 ID 无效"})),
-            )
-                .into_response(),
-            Err(error) => (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({"error": error.to_string()})),
-            )
-                .into_response(),
-        },
+            })))
+        }
         RuntimeState::Setup { .. } => {
-            let result = tokio::task::spawn_blocking(move || {
+            tokio::task::spawn_blocking(move || {
                 let mut mappings = CustomMappings::load(&mapping_file, self_id)?;
                 mappings.entries_mut(kind).insert(openid, request.id);
                 mappings.validate(self_id)?;
                 mappings.save(&mapping_file)?;
                 Ok::<(), crate::store::MappingError>(())
             })
-            .await;
-            match result {
-                Ok(Ok(())) => Json(json!({"ok": true, "entity_id": request.id})).into_response(),
-                Ok(Err(error)) => (
-                    StatusCode::BAD_REQUEST,
-                    Json(json!({"error": error.to_string()})),
-                )
-                    .into_response(),
-                Err(error) => (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(json!({"error": error.to_string()})),
-                )
-                    .into_response(),
-            }
+            .await
+            .map_err(WebError::internal)?
+            .map_err(|error| WebError::bad_request(error.to_string()))?;
+            Ok(Json(json!({"ok": true, "entity_id": request.id})))
         }
     }
 }
@@ -946,58 +897,41 @@ async fn delete_mapping(
     State(state): State<WebState>,
     headers: HeaderMap,
     Json(request): Json<MappingDeleteRequest>,
-) -> Response {
+) -> WebResult {
     config_mutation(state, headers, true, |state| remove_mapping(state, request)).await
 }
 
-async fn remove_mapping(state: WebState, request: MappingDeleteRequest) -> Response {
-    let Some(kind) = parse_mapping_kind(&request.kind) else {
-        return invalid_kind_response();
-    };
+async fn remove_mapping(state: WebState, request: MappingDeleteRequest) -> WebResult {
+    let kind = parse_mapping_kind(&request.kind)?;
     let openid = request.openid.trim().to_owned();
     let runtime = state.runtime.read().await.clone();
-    let (mapping_file, self_id) = match resolve_mapping_context(&state, &runtime) {
-        Ok(context) => context,
-        Err(error) => return internal_error(error),
-    };
+    let (mapping_file, self_id) =
+        resolve_mapping_context(&state, &runtime).map_err(WebError::internal)?;
     match runtime {
-        RuntimeState::Running { bridge, .. } => match bridge
-            .store()
-            .unregister_custom_mapping(kind, &openid, Some(&mapping_file), self_id)
-            .await
-        {
-            Ok(UnregisterOutcome::NotMapped) => (
-                StatusCode::NOT_FOUND,
-                Json(json!({"error": "未找到对应的自定义映射"})),
-            )
-                .into_response(),
-            Ok(UnregisterOutcome::Unbound {
-                previous_id,
-                new_id,
-            }) => Json(json!({
-                "ok": true,
-                "previous_id": previous_id,
-                "new_id": new_id,
-            }))
-            .into_response(),
-            Err(StoreError::MappingConflict) => (
-                StatusCode::CONFLICT,
-                Json(json!({"error": "自动分配的号码已被占用"})),
-            )
-                .into_response(),
-            Err(StoreError::InvalidConfig) => (
-                StatusCode::BAD_REQUEST,
-                Json(json!({"error": "OpenID 无效"})),
-            )
-                .into_response(),
-            Err(error) => (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({"error": error.to_string()})),
-            )
-                .into_response(),
-        },
+        RuntimeState::Running { bridge, .. } => {
+            let outcome = bridge
+                .store()
+                .unregister_custom_mapping(kind, &openid, Some(&mapping_file), self_id)
+                .await
+                .map_err(|error| match error {
+                    StoreError::MappingConflict => WebError::conflict("自动分配的号码已被占用"),
+                    StoreError::InvalidConfig => WebError::bad_request("OpenID 无效"),
+                    other => WebError::internal(other),
+                })?;
+            match outcome {
+                UnregisterOutcome::NotMapped => Err(WebError::not_found("未找到对应的自定义映射")),
+                UnregisterOutcome::Unbound {
+                    previous_id,
+                    new_id,
+                } => Ok(Json(json!({
+                    "ok": true,
+                    "previous_id": previous_id,
+                    "new_id": new_id,
+                }))),
+            }
+        }
         RuntimeState::Setup { .. } => {
-            let result = tokio::task::spawn_blocking(move || {
+            let removed = tokio::task::spawn_blocking(move || {
                 let mut mappings = CustomMappings::load(&mapping_file, self_id)?;
                 kind.validate_openid(&openid)?;
                 let removed = mappings.entries_mut(kind).remove(&openid);
@@ -1007,26 +941,12 @@ async fn remove_mapping(state: WebState, request: MappingDeleteRequest) -> Respo
                 mappings.save(&mapping_file)?;
                 Ok(removed)
             })
-            .await;
-            match result {
-                Ok(Ok(Some(previous_id))) => {
-                    Json(json!({"ok": true, "previous_id": previous_id})).into_response()
-                }
-                Ok(Ok(None)) => (
-                    StatusCode::NOT_FOUND,
-                    Json(json!({"error": "未找到对应的自定义映射"})),
-                )
-                    .into_response(),
-                Ok(Err(error)) => (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(json!({"error": error.to_string()})),
-                )
-                    .into_response(),
-                Err(error) => (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(json!({"error": error.to_string()})),
-                )
-                    .into_response(),
+            .await
+            .map_err(WebError::internal)?
+            .map_err(WebError::internal)?;
+            match removed {
+                Some(previous_id) => Ok(Json(json!({"ok": true, "previous_id": previous_id}))),
+                None => Err(WebError::not_found("未找到对应的自定义映射")),
             }
         }
     }
@@ -1039,20 +959,13 @@ fn reload_pending(state: &WebState) -> bool {
     )
 }
 
-async fn restart(State(state): State<WebState>, headers: HeaderMap) -> Response {
-    if let Some(response) = authorize(&state, &headers).await {
-        return response;
-    }
-    if let Some(response) = password_change_gate(&state) {
-        return response;
-    }
+async fn restart(State(state): State<WebState>) -> WebResult {
     if reload_pending(&state) {
-        Json(json!({"restarting": true})).into_response()
+        Ok(Json(json!({"restarting": true})))
     } else {
-        (
+        Err(WebError::custom(
             StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({"restarting": false, "error": "重载服务不可用，请手动重启 QBridge。"})),
-        )
-            .into_response()
+            json!({"restarting": false, "error": "重载服务不可用，请手动重启 QBridge。"}),
+        ))
     }
 }
