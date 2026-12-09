@@ -18,6 +18,7 @@ base64.workspace = true
 bytes.workspace = true
 chrono = { workspace = true, features = ["clock"] }
 futures-util.workspace = true
+getrandom.workspace = true
 hmac.workspace = true
 imagesize.workspace = true
 linkify.workspace = true

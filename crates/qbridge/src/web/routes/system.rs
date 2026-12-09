@@ -30,7 +30,7 @@ pub(in crate::web) async fn health(State(state): State<WebState>) -> Json<Value>
 }
 
 pub(in crate::web) async fn status(State(state): State<WebState>) -> Json<Value> {
-    let config_exists = state.config_path.exists();
+    let config_exists = state.config.path().exists();
     let must_change_password = state.must_change_password();
     let runtime = state.runtime.read().await.clone();
     match runtime {
@@ -38,7 +38,7 @@ pub(in crate::web) async fn status(State(state): State<WebState>) -> Json<Value>
             "version": crate::VERSION,
             "mode": "setup",
             "web_bind": state.web_bind.to_string(),
-            "config_path": state.config_path.display().to_string(),
+            "config_path": state.config.path().display().to_string(),
             "config_exists": config_exists,
             "must_change_password": must_change_password,
             "last_error": last_error,
@@ -54,7 +54,7 @@ pub(in crate::web) async fn status(State(state): State<WebState>) -> Json<Value>
                 "version": crate::VERSION,
                 "mode": "running",
                 "web_bind": state.web_bind.to_string(),
-                "config_path": state.config_path.display().to_string(),
+                "config_path": state.config.path().display().to_string(),
                 "config_exists": config_exists,
                 "must_change_password": must_change_password,
                 "last_error": Value::Null,
@@ -102,11 +102,11 @@ async fn persist_log_level(state: WebState, level: LogLevel) -> WebResult {
         .logging
         .clone()
         .ok_or_else(|| WebError::service_unavailable("日志级别切换不可用"))?;
-    let path = state.config_path.clone();
+    let controller = state.config.clone();
     tokio::task::spawn_blocking(move || -> Result<(), WebError> {
-        let mut config = Config::load(&path).map_err(WebError::internal)?;
+        let mut config = Config::load(controller.path()).map_err(WebError::internal)?;
         config.logging.level = level;
-        config.save(&path).map_err(WebError::internal)?;
+        controller.save(&config).map_err(WebError::internal)?;
         logging.set_level(level).map_err(WebError::internal)?;
         Ok(())
     })

@@ -3,7 +3,6 @@
 use super::super::{
     RuntimeState, WebState,
     auth::{WebError, WebResult, config_mutation},
-    load_existing_config,
 };
 use crate::{
     config::{Config, Error as ConfigError},
@@ -61,7 +60,9 @@ fn resolve_mapping_context(
             ..
         } => Ok((mapping_file.clone(), bridge.self_id())),
         RuntimeState::Setup { .. } => {
-            let config = load_existing_config(&state.config_path)?
+            let config = state
+                .config
+                .load()?
                 .unwrap_or_else(|| Config::starter_template(state.web_bind));
             Ok((config.identity.mapping_file, config.self_id))
         }

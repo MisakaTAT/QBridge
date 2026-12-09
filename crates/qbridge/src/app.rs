@@ -2,7 +2,7 @@
 
 use crate::{
     bridge::Bridge,
-    config::{Config, ResolvedConfig, ResolvedWeb},
+    config::{ConfigController, ResolvedConfig, ResolvedWeb},
     error::ActionError,
     logging::Logging,
     server::{self, ActionOutcome, CallContext, Handler, Hub, HubOptions, reverse::ReverseConfig},
@@ -112,7 +112,7 @@ async fn run_inner(
         options.web_token_override,
         reload_tx,
         logging.clone(),
-    );
+    )?;
     let mut last_error: Option<String> = None;
 
     let result = loop {
@@ -279,19 +279,12 @@ enum ConfigLoadError {
 }
 
 fn load_resolved(config_path: &Path) -> Result<ResolvedConfig, ConfigLoadError> {
-    let config = match Config::load(config_path) {
-        Ok(config) => config,
-        Err(crate::config::Error::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Err(ConfigLoadError::Missing);
-        }
+    let config = match ConfigController::load_at(config_path) {
+        Ok(Some(config)) => config,
+        Ok(None) => return Err(ConfigLoadError::Missing),
         Err(error) => return Err(ConfigLoadError::Other(error.to_string())),
     };
-    let resolved = config
-        .resolve()
-        .map_err(|error| ConfigLoadError::Other(error.to_string()))?;
-    CustomMappings::load(&resolved.mapping_file, resolved.self_id)
-        .map_err(|error| ConfigLoadError::Other(error.to_string()))?;
-    Ok(resolved)
+    ConfigController::validate(&config).map_err(|error| ConfigLoadError::Other(error.to_string()))
 }
 
 async fn wait_for_setup_reload(

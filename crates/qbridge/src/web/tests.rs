@@ -1,4 +1,5 @@
 use super::*;
+use crate::config::Config;
 use std::time::Duration;
 
 #[tokio::test]
@@ -44,7 +45,7 @@ async fn cancelled_password_request_finishes_updating_memory_after_saving() {
     request.abort();
     let _ = request.await;
     drop(token_reader);
-    let _guard = tokio::time::timeout(Duration::from_secs(3), state.config_write.lock())
+    let _guard = tokio::time::timeout(Duration::from_secs(3), state.config.lock())
         .await
         .unwrap();
     assert_eq!(state.token().await, "updated-password");

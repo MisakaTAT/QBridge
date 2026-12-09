@@ -18,6 +18,9 @@ use std::{
 };
 use url::Url;
 
+mod controller;
+pub(crate) use controller::ConfigController;
+
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("cannot read configuration: {0}")]

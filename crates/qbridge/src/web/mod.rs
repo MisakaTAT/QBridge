@@ -9,13 +9,9 @@ mod routes;
 mod tests;
 
 pub use auth::generate_token;
+pub(crate) use auth::try_generate_token;
 
-use crate::{
-    bridge::Bridge,
-    config::{Config, Error as ConfigError},
-    logging::Logging,
-    server::Hub,
-};
+use crate::{bridge::Bridge, config::ConfigController, logging::Logging, server::Hub};
 use axum::{
     Router,
     handler::Handler as _,
@@ -24,7 +20,7 @@ use axum::{
 };
 use std::{
     net::SocketAddr,
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -32,7 +28,7 @@ use std::{
 };
 use tokio::{
     net::TcpListener,
-    sync::{Mutex, RwLock, mpsc},
+    sync::{RwLock, mpsc},
 };
 use tokio_util::sync::CancellationToken;
 
@@ -60,15 +56,13 @@ pub enum RuntimeState {
 
 #[derive(Clone)]
 pub struct WebState {
-    config_path: PathBuf,
+    config: ConfigController,
     web_bind: SocketAddr,
     token: Arc<RwLock<String>>,
     must_change_password: Arc<AtomicBool>,
     persist_session_token: Arc<AtomicBool>,
     runtime: Arc<RwLock<RuntimeState>>,
-    reload: mpsc::Sender<u64>,
     logging: Option<Logging>,
-    config_write: Arc<Mutex<()>>,
 }
 
 impl WebState {
@@ -81,26 +75,37 @@ impl WebState {
         runtime: RuntimeState,
         reload: mpsc::Sender<u64>,
     ) -> Self {
+        Self::with_controller(
+            ConfigController::new(config_path, reload),
+            web_bind,
+            token,
+            must_change_password,
+            persist_session_token,
+            runtime,
+        )
+    }
+
+    pub(crate) fn with_controller(
+        config: ConfigController,
+        web_bind: SocketAddr,
+        token: String,
+        must_change_password: bool,
+        persist_session_token: bool,
+        runtime: RuntimeState,
+    ) -> Self {
         Self {
-            config_path,
+            config,
             web_bind,
             token: Arc::new(RwLock::new(token)),
             must_change_password: Arc::new(AtomicBool::new(must_change_password)),
             persist_session_token: Arc::new(AtomicBool::new(persist_session_token)),
             runtime: Arc::new(RwLock::new(runtime)),
-            reload,
             logging: None,
-            config_write: Default::default(),
         }
     }
 
     pub fn with_logging(mut self, logging: Logging) -> Self {
         self.logging = Some(logging);
-        self
-    }
-
-    pub(crate) fn with_config_write(mut self, lock: Arc<Mutex<()>>) -> Self {
-        self.config_write = lock;
         self
     }
 
@@ -197,17 +202,6 @@ pub async fn serve_listener(
         .await
 }
 
-fn load_existing_config(path: &Path) -> Result<Option<Config>, ConfigError> {
-    match Config::load(path) {
-        Ok(config) => Ok(Some(config)),
-        Err(ConfigError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error),
-    }
-}
-
 fn reload_pending(state: &WebState) -> bool {
-    matches!(
-        state.reload.try_send(100),
-        Ok(()) | Err(mpsc::error::TrySendError::Full(_))
-    )
+    state.config.request_reload()
 }

@@ -17,6 +17,7 @@ chrono = { version = "0.4", default-features = false, features = ["std"] }
 ed25519-dalek = "3.0"
 hmac = "0.12"
 futures-util = "0.3"
+getrandom = "0.3"
 md-5 = "0.10"
 imagesize = "0.14"
 linkify = "0.12"

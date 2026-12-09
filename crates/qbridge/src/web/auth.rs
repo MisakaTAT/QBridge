@@ -1,6 +1,6 @@
 //! Web 面板鉴权、密码修改门禁、令牌生成与统一错误响应。
 
-use super::{WebState, load_existing_config};
+use super::WebState;
 use crate::config::{Error as ConfigError, Secret, WebConfig};
 use axum::{
     Json,
@@ -11,57 +11,24 @@ use axum::{
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
-use sha1::{Digest, Sha1};
-use std::{
-    future::Future,
-    time::{SystemTime, UNIX_EPOCH},
-};
+use std::future::Future;
 
 const MIN_PASSWORD_LEN: usize = 6;
 
-/// 生成随机初始密码（Unix 读取 `/dev/urandom`，其他平台使用高熵哈希回退）。
+/// 生成随机初始密码。
 pub fn generate_token() -> String {
-    let bytes = random_bytes();
+    try_generate_token().expect("operating system randomness is unavailable")
+}
+
+pub(crate) fn try_generate_token() -> Result<String, std::io::Error> {
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes).map_err(|error| std::io::Error::other(error.to_string()))?;
     let mut output = String::with_capacity(bytes.len() * 2);
     for byte in bytes {
         use std::fmt::Write;
         let _ = write!(&mut output, "{byte:02x}");
     }
-    output
-}
-
-#[cfg(unix)]
-fn random_bytes() -> [u8; 16] {
-    use std::io::Read;
-    let mut buf = [0u8; 16];
-    if let Ok(mut file) = std::fs::File::open("/dev/urandom")
-        && file.read_exact(&mut buf).is_ok()
-    {
-        return buf;
-    }
-    fallback_random_bytes()
-}
-
-#[cfg(not(unix))]
-fn random_bytes() -> [u8; 16] {
-    fallback_random_bytes()
-}
-
-fn fallback_random_bytes() -> [u8; 16] {
-    use std::collections::hash_map::RandomState;
-    use std::hash::{BuildHasher, Hasher};
-    let mut hash = Sha1::new();
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default();
-    hash.update(now.as_nanos().to_le_bytes());
-    hash.update(std::process::id().to_le_bytes());
-    let state = RandomState::new();
-    hash.update(state.build_hasher().finish().to_le_bytes());
-    let digest = hash.finalize();
-    let mut out = [0u8; 16];
-    out.copy_from_slice(&digest[..16]);
-    out
+    Ok(output)
 }
 
 fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
@@ -189,7 +156,7 @@ where
     Fut: Future<Output = WebResult> + Send + 'static,
 {
     authorize(&state, &headers).await?;
-    let guard = state.config_write.clone().lock_owned().await;
+    let guard = state.config.lock_owned().await;
     authorize(&state, &headers).await?;
     if require_changed_password {
         password_change_gate(&state)?;
@@ -232,11 +199,11 @@ async fn persist_password(state: WebState, request: ChangePasswordRequest) -> We
     }
 
     // 若配置文件已存在，同步持久化新密码到 [web].token。
-    let path = state.config_path.clone();
+    let controller = state.config.clone();
     let web_bind = state.web_bind;
     let password_for_save = new_password.clone();
     let persisted = tokio::task::spawn_blocking(move || -> Result<bool, ConfigError> {
-        let Some(mut config) = load_existing_config(&path)? else {
+        let Some(mut config) = controller.load()? else {
             return Ok(false);
         };
         let web = config.web.get_or_insert(WebConfig {
@@ -245,7 +212,7 @@ async fn persist_password(state: WebState, request: ChangePasswordRequest) -> We
             token: None,
         });
         web.token = Some(Secret::Literal(password_for_save));
-        config.save(&path)?;
+        controller.save(&config)?;
         Ok(true)
     })
     .await

@@ -4,12 +4,9 @@ use super::super::{
     RuntimeState, WebState,
     auth::{WebError, WebResult, config_mutation},
     dto::ConfigDto,
-    load_existing_config, reload_pending,
+    reload_pending,
 };
-use crate::{
-    config::{Config, Error as ConfigError, ResolvedConfig},
-    store::CustomMappings,
-};
+use crate::config::{Config, ConfigController, Error as ConfigError, ResolvedConfig};
 use axum::{
     Json,
     extract::State,
@@ -19,7 +16,7 @@ use serde_json::json;
 use std::sync::atomic::Ordering;
 
 pub(in crate::web) async fn get_config(State(state): State<WebState>) -> WebResult {
-    let (config, is_default, parse_error) = match load_existing_config(&state.config_path) {
+    let (config, is_default, parse_error) = match state.config.load() {
         Ok(Some(config)) => (config, false, None),
         Ok(None) => (Config::starter_template(state.web_bind), true, None),
         Err(error @ ConfigError::Toml(_))
@@ -35,7 +32,7 @@ pub(in crate::web) async fn get_config(State(state): State<WebState>) -> WebResu
     };
     let dto = ConfigDto::from_config(&config, state.web_bind);
     Ok(Json(json!({
-        "config_path": state.config_path.display().to_string(),
+        "config_path": state.config.path().display().to_string(),
         "is_default": is_default,
         "parse_error": parse_error,
         "config": dto,
@@ -47,7 +44,7 @@ async fn build_and_validate_config(
     dto: ConfigDto,
     current_token: &str,
 ) -> Result<(Config, ResolvedConfig), (StatusCode, String)> {
-    let existing = match load_existing_config(&state.config_path) {
+    let existing = match state.config.load() {
         Ok(existing) => existing,
         Err(ConfigError::Toml(_))
             if matches!(*state.runtime.read().await, RuntimeState::Setup { .. }) =>
@@ -64,11 +61,8 @@ async fn build_and_validate_config(
     let config = dto
         .into_config(existing.as_ref(), session_token)
         .map_err(invalid)?;
-    let resolved = config
-        .resolve()
-        .map_err(|error| invalid(error.to_string()))?;
-    CustomMappings::load(&resolved.mapping_file, resolved.self_id)
-        .map_err(|error| invalid(error.to_string()))?;
+    let resolved =
+        ConfigController::validate(&config).map_err(|error| invalid(error.to_string()))?;
     Ok((config, resolved))
 }
 
@@ -99,8 +93,8 @@ async fn persist_config(state: WebState, dto: ConfigDto) -> WebResult {
     let (config, resolved) = build_and_validate_config(&state, dto, &current_token)
         .await
         .map_err(|(status, error)| WebError::new(status, error))?;
-    let path = state.config_path.clone();
-    tokio::task::spawn_blocking(move || config.save(&path))
+    let controller = state.config.clone();
+    tokio::task::spawn_blocking(move || controller.save(&config))
         .await
         .map_err(WebError::internal)?
         .map_err(WebError::internal)?;

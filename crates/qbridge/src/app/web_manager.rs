@@ -2,14 +2,14 @@
 
 use super::AppError;
 use crate::{
-    config::ResolvedWeb,
+    config::{ConfigController, ResolvedWeb},
     logging::Logging,
     web::{self, RuntimeState, WebState},
 };
-use std::{net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
+use std::{net::SocketAddr, path::PathBuf, time::Duration};
 use tokio::{
     net::TcpListener,
-    sync::{Mutex, MutexGuard, mpsc},
+    sync::{MutexGuard, mpsc},
 };
 use tokio_util::sync::CancellationToken;
 
@@ -22,14 +22,12 @@ struct ActiveWeb {
 }
 
 pub(super) struct WebManager {
-    config_path: PathBuf,
+    config: ConfigController,
     fallback_token: String,
     bind_override: Option<SocketAddr>,
     token_override: Option<String>,
-    reload_tx: mpsc::Sender<u64>,
     active: Option<ActiveWeb>,
     logging: Option<Logging>,
-    config_write: Arc<Mutex<()>>,
 }
 
 impl WebManager {
@@ -39,17 +37,15 @@ impl WebManager {
         token_override: Option<String>,
         reload_tx: mpsc::Sender<u64>,
         logging: Option<Logging>,
-    ) -> Self {
-        Self {
-            config_path,
-            fallback_token: web::generate_token(),
+    ) -> Result<Self, AppError> {
+        Ok(Self {
+            config: ConfigController::new(config_path, reload_tx),
+            fallback_token: web::try_generate_token()?,
             bind_override,
             token_override,
-            reload_tx,
             active: None,
             logging,
-            config_write: Default::default(),
-        }
+        })
     }
 
     pub(super) fn bind_override(&self) -> Option<SocketAddr> {
@@ -57,7 +53,7 @@ impl WebManager {
     }
 
     pub(super) async fn lock_config_write(&self) -> MutexGuard<'_, ()> {
-        self.config_write.lock().await
+        self.config.lock().await
     }
 
     pub(super) async fn ensure(
@@ -83,7 +79,7 @@ impl WebManager {
         if let Some(active) = &self.active
             && active.bind == web_cfg.bind
         {
-            let _guard = self.config_write.lock().await;
+            let _guard = self.config.lock().await;
             if !init_mode && let Some(token) = configured_token {
                 active.state.set_token(token).await;
                 active.state.set_must_change_password(false);
@@ -155,16 +151,14 @@ impl WebManager {
             init_mode,
             auto_generated.then_some(token.as_str()),
         );
-        let mut state = WebState::new(
-            self.config_path.clone(),
+        let mut state = WebState::with_controller(
+            self.config.clone(),
             actual_bind,
             token,
             must_change_password,
             persist_session_token,
             runtime,
-            self.reload_tx.clone(),
-        )
-        .with_config_write(self.config_write.clone());
+        );
         if let Some(logging) = &self.logging {
             state = state.with_logging(logging.clone());
         }
@@ -203,7 +197,7 @@ impl WebManager {
     }
 
     pub(super) async fn set_runtime(&self, runtime: RuntimeState) {
-        let _guard = self.config_write.lock().await;
+        let _guard = self.config.lock().await;
         self.set_runtime_locked(runtime).await;
     }
 
@@ -259,7 +253,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let (reload, _receiver) = mpsc::channel(1);
         let mut manager =
-            WebManager::new(directory.path().join("test.toml"), None, None, reload, None);
+            WebManager::new(directory.path().join("test.toml"), None, None, reload, None).unwrap();
         let unassigned = "127.0.0.1:0".parse().unwrap();
         let occupied = TcpListener::bind(unassigned).await.unwrap();
         let blocked_address = occupied.local_addr().unwrap();
