@@ -5,7 +5,7 @@ use crate::{
         Bridge,
         events::{GroupMention, is_you, next_group_mention},
     },
-    store::{Error as StoreError, IdentityKind, UnregisterOutcome},
+    store::{IdentityError, IdentityKind, UnregisterOutcome},
 };
 use qbridge_qq::{
     GroupOpenId, MemberOpenId, OutgoingMessage, Peer, UserOpenId,
@@ -533,6 +533,7 @@ async fn custom_mapped_id(
 ) -> Result<Option<i64>, String> {
     bridge
         .store
+        .identities()
         .custom_number(kind, openid)
         .await
         .map_err(|error| error.to_string())
@@ -752,6 +753,7 @@ async fn execute_register(
     };
     match bridge
         .store
+        .identities()
         .register_custom_mapping(
             kind,
             openid,
@@ -770,10 +772,10 @@ async fn execute_register(
                 format!("已将{target_label}绑定到{id_label} {target_id}。")
             }
         }
-        Err(StoreError::MappingConflict) => {
+        Err(IdentityError::Conflict) => {
             format!("绑定失败，{id_label} {target_id} 已被{other_label}绑定。")
         }
-        Err(StoreError::MappingFile(reason)) => {
+        Err(IdentityError::MappingFile(reason)) => {
             tracing::warn!(reason = %reason, "failed to persist custom identity mapping");
             "绑定失败，无法写入映射文件。请检查服务日志和文件权限。".into()
         }
@@ -791,6 +793,7 @@ async fn execute_unregister(bridge: &Bridge, kind: IdentityKind, openid: &str) -
     };
     match bridge
         .store
+        .identities()
         .unregister_custom_mapping(kind, openid, bridge.mapping_file.as_deref(), bridge.self_id)
         .await
     {
@@ -801,8 +804,8 @@ async fn execute_unregister(bridge: &Bridge, kind: IdentityKind, openid: &str) -
         }) => format!(
             "已解除{target_label}的绑定。原绑定的{id_label}为 {previous_id}，当前映射号码为 {new_id}。"
         ),
-        Err(StoreError::MappingConflict) => format!("解绑失败，自动分配的{id_label}已被占用。"),
-        Err(StoreError::MappingFile(reason)) => {
+        Err(IdentityError::Conflict) => format!("解绑失败，自动分配的{id_label}已被占用。"),
+        Err(IdentityError::MappingFile(reason)) => {
             tracing::warn!(reason = %reason, "failed to persist custom identity mapping");
             "解绑失败，无法写入映射文件。请检查服务日志和文件权限。".into()
         }

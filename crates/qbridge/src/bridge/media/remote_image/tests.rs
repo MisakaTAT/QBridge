@@ -1,4 +1,5 @@
 use super::*;
+use crate::infra::unix_now;
 use axum::{
     Router,
     body::{Body, Bytes},
@@ -138,6 +139,7 @@ async fn enforces_download_limits_for_known_and_streamed_lengths() {
         assert!(
             images
                 .store
+                .images()
                 .image_md5(&url, unix_now())
                 .await
                 .unwrap()
@@ -146,6 +148,7 @@ async fn enforces_download_limits_for_known_and_streamed_lengths() {
         assert!(
             images
                 .store
+                .images()
                 .image_dimensions(&url, unix_now())
                 .await
                 .unwrap()
@@ -238,6 +241,7 @@ async fn reuses_the_complete_response_when_a_probe_needs_more_than_the_prefix() 
     assert!(
         images
             .store
+            .images()
             .image_md5(&url, unix_now())
             .await
             .unwrap()

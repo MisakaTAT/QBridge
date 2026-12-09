@@ -1,6 +1,6 @@
 //! SQLite 状态存储。
 //!
-//! 单个连接，所有操作经 `spawn_blocking` 执行。结构版本由 `PRAGMA user_version` 记录。
+//! 文件库使用独立的写线程和只读连接池。结构版本由 `PRAGMA user_version` 记录。
 
 use qbridge_qq::{GroupOpenId, MemberOpenId, Peer, UserOpenId};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
@@ -11,6 +11,7 @@ mod mapping;
 mod outbox;
 pub(crate) mod profile;
 mod schema;
+pub(crate) use mapping::IdentityError;
 pub use mapping::{
     CustomMappings, IdentityIdMode, IdentityKind, IdentityOptions, MappingChange, MappingError,
     UnregisterOutcome,
@@ -26,6 +27,7 @@ use std::{
     },
     time::Duration,
 };
+use tokio::sync::{Semaphore, mpsc, oneshot};
 
 /// 机器人发送消息的本地缓存时长。
 pub const SENT_CACHE_TTL: i64 = 3600;
@@ -73,6 +75,36 @@ pub enum Error {
     InvalidContent,
     #[error("cached message JSON: {0}")]
     Json(#[from] serde_json::Error),
+}
+
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum ReplyError {
+    #[error("reply context is unavailable")]
+    Unavailable,
+    #[error("reply limit exceeded")]
+    LimitExceeded,
+    #[error(transparent)]
+    Storage(Error),
+}
+
+impl From<Error> for ReplyError {
+    fn from(error: Error) -> Self {
+        match error {
+            Error::ReplyContextUnavailable => Self::Unavailable,
+            Error::ReplyLimitExceeded => Self::LimitExceeded,
+            error => Self::Storage(error),
+        }
+    }
+}
+
+impl From<ReplyError> for Error {
+    fn from(error: ReplyError) -> Self {
+        match error {
+            ReplyError::Unavailable => Self::ReplyContextUnavailable,
+            ReplyError::LimitExceeded => Self::ReplyLimitExceeded,
+            ReplyError::Storage(error) => error,
+        }
+    }
 }
 
 fn database(error: rusqlite::Error) -> Error {
@@ -329,7 +361,7 @@ impl MessageTransaction<'_> {
     }
 
     pub(crate) fn message(&self, id: i32) -> Result<Option<CachedMessage>, Error> {
-        Store::read_message(self.transaction, id, self.now)
+        Messages::read_message(self.transaction, id, self.now)
     }
 }
 
@@ -403,6 +435,47 @@ pub struct IdentityStats {
 }
 
 const READER_POOL_SIZE: usize = 4;
+const WRITER_QUEUE_SIZE: usize = 64;
+
+type WriteOperation = Box<dyn FnOnce(&mut Connection) + Send>;
+
+#[derive(Clone)]
+struct Writer(mpsc::Sender<WriteOperation>);
+
+impl Writer {
+    fn start(connection: Arc<Mutex<Connection>>) -> Result<Self, Error> {
+        let (sender, mut receiver) = mpsc::channel::<WriteOperation>(WRITER_QUEUE_SIZE);
+        std::thread::Builder::new()
+            .name("qbridge-sqlite-writer".into())
+            .spawn(move || {
+                while let Some(operation) = receiver.blocking_recv() {
+                    let Ok(mut connection) = connection.lock() else {
+                        break;
+                    };
+                    operation(&mut connection);
+                }
+            })
+            .map_err(|error| Error::Database(error.to_string()))?;
+        Ok(Self(sender))
+    }
+
+    async fn call<T, F>(&self, operation: F) -> Result<T, Error>
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut Connection) -> Result<T, Error> + Send + 'static,
+    {
+        let (response, result) = oneshot::channel();
+        self.0
+            .send(Box::new(move |connection| {
+                let _ = response.send(operation(connection));
+            }))
+            .await
+            .map_err(|_| Error::Database("SQLite writer stopped".into()))?;
+        result
+            .await
+            .map_err(|_| Error::Database("SQLite writer stopped".into()))?
+    }
+}
 
 fn supports_shared_readers(path: &Path) -> bool {
     let Some(raw) = path.to_str() else {
@@ -416,15 +489,16 @@ fn supports_shared_readers(path: &Path) -> bool {
 
 #[derive(Clone)]
 enum Readers {
-    Shared(Arc<Mutex<Connection>>),
+    Shared(Writer),
     Pool {
         connections: Arc<[Mutex<Connection>]>,
         next: Arc<AtomicUsize>,
+        available: Arc<Semaphore>,
     },
 }
 
 impl Readers {
-    fn open(path: &Path, writer: &Arc<Mutex<Connection>>) -> Result<Self, Error> {
+    fn open(path: &Path, writer: &Writer) -> Result<Self, Error> {
         if !supports_shared_readers(path) {
             return Ok(Self::Shared(writer.clone()));
         }
@@ -447,6 +521,7 @@ impl Readers {
         Ok(Self::Pool {
             connections: connections.into(),
             next: Arc::new(AtomicUsize::new(0)),
+            available: Arc::new(Semaphore::new(READER_POOL_SIZE)),
         })
     }
 
@@ -456,21 +531,21 @@ impl Readers {
         F: FnOnce(&Connection) -> Result<T, Error> + Send + 'static,
     {
         match self {
-            Self::Shared(connection) => {
-                let connection = connection.clone();
-                tokio::task::spawn_blocking(move || {
-                    let connection = connection
-                        .lock()
-                        .map_err(|_| Error::Database("connection lock poisoned".into()))?;
-                    operation(&connection)
-                })
-                .await
-                .map_err(|error| Error::Database(error.to_string()))?
-            }
-            Self::Pool { connections, next } => {
+            Self::Shared(writer) => writer.call(move |connection| operation(connection)).await,
+            Self::Pool {
+                connections,
+                next,
+                available,
+            } => {
+                let permit = available
+                    .clone()
+                    .acquire_owned()
+                    .await
+                    .map_err(|error| Error::Database(error.to_string()))?;
                 let connections = connections.clone();
                 let start = next.fetch_add(1, Ordering::Relaxed) % connections.len();
                 tokio::task::spawn_blocking(move || {
+                    let _permit = permit;
                     for offset in 0..connections.len() {
                         let slot = (start + offset) % connections.len();
                         match connections[slot].try_lock() {
@@ -497,7 +572,10 @@ impl Readers {
 
 #[derive(Clone)]
 pub struct Store {
+    #[cfg(test)]
     connection: Arc<Mutex<Connection>>,
+    writer: Writer,
+    clock: fn() -> i64,
     readers: Readers,
     app_id: Arc<str>,
     identity_cache: Arc<Mutex<mapping::IdentityCache>>,
@@ -507,6 +585,26 @@ pub struct Store {
 }
 
 impl Store {
+    pub(crate) fn now(&self) -> i64 {
+        (self.clock)()
+    }
+
+    pub(crate) fn images(&self) -> images::Images<'_> {
+        images::Images(self)
+    }
+
+    pub(crate) fn profiles(&self) -> profile::Profiles<'_> {
+        profile::Profiles(self)
+    }
+
+    pub(crate) fn messages(&self) -> Messages<'_> {
+        Messages(self)
+    }
+
+    pub(crate) fn identities(&self) -> mapping::Identities<'_> {
+        mapping::Identities(self)
+    }
+
     /// 打开数据库并检查结构版本与 app_id。默认使用确定性哈希 ID。
     pub fn open(path: &Path, app_id: &str) -> Result<Self, Error> {
         Self::open_with_identity(path, app_id, IdentityOptions::default())
@@ -517,6 +615,15 @@ impl Store {
         path: &Path,
         app_id: &str,
         identity_options: IdentityOptions,
+    ) -> Result<Self, Error> {
+        Self::open_with_clock(path, app_id, identity_options, crate::infra::unix_now)
+    }
+
+    fn open_with_clock(
+        path: &Path,
+        app_id: &str,
+        identity_options: IdentityOptions,
+        clock: fn() -> i64,
     ) -> Result<Self, Error> {
         if app_id.trim().is_empty()
             || identity_options.salt.is_empty()
@@ -559,9 +666,13 @@ impl Store {
             }
         }
         let connection = Arc::new(Mutex::new(connection));
-        let readers = Readers::open(path, &connection)?;
+        let writer = Writer::start(connection.clone())?;
+        let readers = Readers::open(path, &writer)?;
         Ok(Self {
+            #[cfg(test)]
             connection,
+            writer,
+            clock,
             readers,
             app_id: Arc::from(app_id),
             identity_cache: Arc::new(Mutex::new(mapping::IdentityCache::default())),
@@ -576,15 +687,7 @@ impl Store {
         T: Send + 'static,
         F: FnOnce(&mut Connection) -> Result<T, Error> + Send + 'static,
     {
-        let connection = self.connection.clone();
-        tokio::task::spawn_blocking(move || {
-            let mut connection = connection
-                .lock()
-                .map_err(|_| Error::Database("connection lock poisoned".into()))?;
-            operation(&mut connection)
-        })
-        .await
-        .map_err(|error| Error::Database(error.to_string()))?
+        self.writer.call(operation).await
     }
 
     async fn read<T, F>(&self, operation: F) -> Result<T, Error>
@@ -634,7 +737,11 @@ impl Store {
         })
         .await
     }
+}
 
+pub(crate) struct Messages<'a>(&'a Store);
+
+impl Messages<'_> {
     /// 缓存完整 QQ 事件体。重复的官方 ID 返回 None。
     pub async fn save_inbound(
         &self,
@@ -654,24 +761,25 @@ impl Store {
         let member = content.member.cloned();
         let bot_mention_id = content.bot_mention_id.map(str::to_owned);
         let segments = content.segments.clone();
-        self.with_message_transaction(false, created, move |messages| {
-            messages.save_inbound(
-                &peer,
-                &official_id,
-                created,
-                expires,
-                InboundBody {
-                    data: &data,
-                    event_type: &event_type,
-                    event_id: event_id.as_deref(),
-                    member: member.as_ref(),
-                    bot_mention_id: bot_mention_id.as_deref(),
-                    segments: &segments,
-                },
-                reference.as_deref(),
-            )
-        })
-        .await
+        self.0
+            .with_message_transaction(false, created, move |messages| {
+                messages.save_inbound(
+                    &peer,
+                    &official_id,
+                    created,
+                    expires,
+                    InboundBody {
+                        data: &data,
+                        event_type: &event_type,
+                        event_id: event_id.as_deref(),
+                        member: member.as_ref(),
+                        bot_mention_id: bot_mention_id.as_deref(),
+                        segments: &segments,
+                    },
+                    reference.as_deref(),
+                )
+            })
+            .await
     }
 
     /// 缓存机器人发出的消息段，返回本地消息 ID。
@@ -691,7 +799,7 @@ impl Store {
         let official_id = official_id.to_owned();
         let reference = reference.map(str::to_owned);
         let segments = serde_json::to_string(segments)?;
-        self.call(move |connection| {
+        self.0.call(move |connection| {
             let transaction = connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(database)?;
@@ -739,24 +847,26 @@ impl Store {
             .filter(|value| !value.is_empty())
             .map(str::to_owned);
         let segments = serde_json::to_string(segments)?;
-        self.call(move |connection| {
-            let updated = connection
-                .execute(
-                    "UPDATE message SET onebot_content=?1, created=?2, expires=?3,
+        self.0
+            .call(move |connection| {
+                let updated = connection
+                    .execute(
+                        "UPDATE message SET onebot_content=?1, created=?2, expires=?3,
                      reference=COALESCE(?4, reference) WHERE id=?5 AND source_type=1",
-                    params![segments, created, expires, reference, id],
-                )
-                .map_err(database)?;
-            if updated == 0 {
-                return Err(Error::MessageNotCached);
-            }
-            Ok(())
-        })
-        .await
+                        params![segments, created, expires, reference, id],
+                    )
+                    .map_err(database)?;
+                if updated == 0 {
+                    return Err(Error::MessageNotCached);
+                }
+                Ok(())
+            })
+            .await
     }
 
     pub async fn message(&self, id: i32, now: i64) -> Result<Option<CachedMessage>, Error> {
-        self.read(move |connection| Self::read_message(connection, id, now))
+        self.0
+            .read(move |connection| Self::read_message(connection, id, now))
             .await
     }
 
@@ -842,42 +952,44 @@ impl Store {
     }
 
     pub(crate) async fn is_snapshot(&self, id: i32) -> Result<bool, Error> {
-        self.read(move |connection| {
-            let mut statement = connection
-                .prepare_cached(
-                    "SELECT EXISTS(SELECT 1 FROM message WHERE id=?1 AND source_type=2)",
-                )
-                .map_err(database)?;
-            statement
-                .query_row([id], |row| row.get(0))
-                .map_err(database)
-        })
-        .await
+        self.0
+            .read(move |connection| {
+                let mut statement = connection
+                    .prepare_cached(
+                        "SELECT EXISTS(SELECT 1 FROM message WHERE id=?1 AND source_type=2)",
+                    )
+                    .map_err(database)?;
+                statement
+                    .query_row([id], |row| row.get(0))
+                    .map_err(database)
+            })
+            .await
     }
 
     /// 查询消息的引用信息。机器人消息缺少原生引用索引时报错。
     pub async fn quote(&self, peer: &Peer, id: i32, now: i64) -> Result<Quote, Error> {
         let sql = quote_sql(peer);
         let openid = peer.openid().to_owned();
-        self.read(move |connection| {
-            let mut statement = connection.prepare_cached(sql).map_err(database)?;
-            let row: Option<(Option<String>, i64)> = statement
-                .query_row(params![id, openid, now], |row| {
-                    Ok((row.get(0)?, row.get(1)?))
-                })
-                .optional()
-                .map_err(database)?;
-            let (reference, source_type) = row.ok_or(Error::ReplyContextUnavailable)?;
-            let reference = reference.filter(|reference| !reference.is_empty());
-            let inbound = match source_type {
-                0 => true,
-                1 if reference.is_some() => false,
-                1 | 2 => return Err(Error::QuoteReferenceUnavailable),
-                _ => return Err(Error::InvalidContent),
-            };
-            Ok(Quote { reference, inbound })
-        })
-        .await
+        self.0
+            .read(move |connection| {
+                let mut statement = connection.prepare_cached(sql).map_err(database)?;
+                let row: Option<(Option<String>, i64)> = statement
+                    .query_row(params![id, openid, now], |row| {
+                        Ok((row.get(0)?, row.get(1)?))
+                    })
+                    .optional()
+                    .map_err(database)?;
+                let (reference, source_type) = row.ok_or(Error::ReplyContextUnavailable)?;
+                let reference = reference.filter(|reference| !reference.is_empty());
+                let inbound = match source_type {
+                    0 => true,
+                    1 if reference.is_some() => false,
+                    1 | 2 => return Err(Error::QuoteReferenceUnavailable),
+                    _ => return Err(Error::InvalidContent),
+                };
+                Ok(Quote { reference, inbound })
+            })
+            .await
     }
 
     /// 原子预留一次被动回复上下文。
@@ -886,78 +998,82 @@ impl Store {
         peer: &Peer,
         reply: Option<i32>,
         now: i64,
-    ) -> Result<ReplyContext, Error> {
+    ) -> Result<ReplyContext, ReplyError> {
         let by_id_sql = reserve_reply_by_id_sql(peer);
         let fifo_sql = reply_fifo_sql(peer);
         let window_exists_sql = reply_window_exists_sql(peer);
         let openid = peer.openid().to_owned();
         let passive_cutoff = now.saturating_sub(passive_window(peer));
         let (limit, preferred_limit) = reply_limits(peer);
-        self.call(move |connection| {
-            let transaction = connection
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(database)?;
-            let (id, official_id, sequence) = match reply {
-                Some(id) => {
-                    let mut statement = transaction.prepare_cached(by_id_sql).map_err(database)?;
-                    let selected: Option<(i32, String, i64)> = statement
-                        .query_row(params![id, openid, now, passive_cutoff], |row| {
-                            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
-                        })
-                        .optional()
-                        .map_err(database)?;
-                    let (id, official_id, sequence) =
-                        selected.ok_or(Error::ReplyContextUnavailable)?;
-                    if sequence > limit {
-                        return Err(Error::ReplyLimitExceeded);
-                    }
-                    (id, official_id, sequence)
-                }
-                None => {
-                    let mut fifo = transaction.prepare_cached(fifo_sql).map_err(database)?;
-                    let mut select = |max_sequence| {
-                        fifo.query_row(params![openid, now, passive_cutoff, max_sequence], |row| {
-                            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
-                        })
-                        .optional()
-                        .map_err(database)
-                    };
-                    let mut selected = select(preferred_limit)?;
-                    if selected.is_none() && preferred_limit < limit {
-                        selected = select(limit)?;
-                    }
-                    if let Some(row) = selected {
-                        row
-                    } else {
-                        let mut exists = transaction
-                            .prepare_cached(window_exists_sql)
-                            .map_err(database)?;
-                        let has_any_in_window: Option<i64> = exists
-                            .query_row(params![openid, now, passive_cutoff], |row| row.get(0))
+        self.0
+            .call(move |connection| {
+                let transaction = connection
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
+                    .map_err(database)?;
+                let (id, official_id, sequence) = match reply {
+                    Some(id) => {
+                        let mut statement =
+                            transaction.prepare_cached(by_id_sql).map_err(database)?;
+                        let selected: Option<(i32, String, i64)> = statement
+                            .query_row(params![id, openid, now, passive_cutoff], |row| {
+                                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                            })
                             .optional()
                             .map_err(database)?;
-                        return Err(if has_any_in_window.is_some() {
-                            Error::ReplyLimitExceeded
-                        } else {
-                            Error::ReplyContextUnavailable
-                        });
+                        let (id, official_id, sequence) =
+                            selected.ok_or(Error::ReplyContextUnavailable)?;
+                        if sequence > limit {
+                            return Err(Error::ReplyLimitExceeded);
+                        }
+                        (id, official_id, sequence)
                     }
-                }
-            };
-            transaction
-                .execute(
-                    "UPDATE message SET next_seq=next_seq+1 WHERE id=?1",
-                    params![id],
-                )
-                .map_err(database)?;
-            transaction.commit().map_err(database)?;
-            Ok(ReplyContext {
-                message_id: id,
-                official_id,
-                sequence: u32::try_from(sequence).unwrap_or(u32::MAX),
+                    None => {
+                        let mut fifo = transaction.prepare_cached(fifo_sql).map_err(database)?;
+                        let mut select = |max_sequence| {
+                            fifo.query_row(
+                                params![openid, now, passive_cutoff, max_sequence],
+                                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                            )
+                            .optional()
+                            .map_err(database)
+                        };
+                        let mut selected = select(preferred_limit)?;
+                        if selected.is_none() && preferred_limit < limit {
+                            selected = select(limit)?;
+                        }
+                        if let Some(row) = selected {
+                            row
+                        } else {
+                            let mut exists = transaction
+                                .prepare_cached(window_exists_sql)
+                                .map_err(database)?;
+                            let has_any_in_window: Option<i64> = exists
+                                .query_row(params![openid, now, passive_cutoff], |row| row.get(0))
+                                .optional()
+                                .map_err(database)?;
+                            return Err(if has_any_in_window.is_some() {
+                                Error::ReplyLimitExceeded
+                            } else {
+                                Error::ReplyContextUnavailable
+                            });
+                        }
+                    }
+                };
+                transaction
+                    .execute(
+                        "UPDATE message SET next_seq=next_seq+1 WHERE id=?1",
+                        params![id],
+                    )
+                    .map_err(database)?;
+                transaction.commit().map_err(database)?;
+                Ok(ReplyContext {
+                    message_id: id,
+                    official_id,
+                    sequence: u32::try_from(sequence).unwrap_or(u32::MAX),
+                })
             })
-        })
-        .await
+            .await
+            .map_err(Into::into)
     }
 
     /// 将某条入站消息的被动回复额度标记为已耗尽，避免后续继续选中。
@@ -965,18 +1081,19 @@ impl Store {
         let exhausted = reply_limits(peer).0.saturating_add(1);
         let sql = mark_reply_exhausted_sql(peer);
         let openid = peer.openid().to_owned();
-        self.call(move |connection| {
-            let mut statement = connection.prepare_cached(sql).map_err(database)?;
-            statement
-                .execute(params![exhausted, message_id, openid])
-                .map_err(database)?;
-            Ok(())
-        })
-        .await
+        self.0
+            .call(move |connection| {
+                let mut statement = connection.prepare_cached(sql).map_err(database)?;
+                statement
+                    .execute(params![exhausted, message_id, openid])
+                    .map_err(database)?;
+                Ok(())
+            })
+            .await
     }
 
     pub async fn recall_target(&self, id: i32) -> Result<RecallTarget, Error> {
-        self.read(move |connection| {
+        self.0.read(move |connection| {
             let mut statement = connection
                 .prepare_cached(
                     "SELECT type, user_openid, group_openid, official_id, source_type FROM message WHERE id=?1",
@@ -1009,65 +1126,150 @@ impl Store {
 
     /// 删除机器人自己发出的缓存消息。
     pub async fn remove_outbound(&self, id: i32) -> Result<(), Error> {
-        self.call(move |connection| {
-            let source_type: Option<i64> = connection
-                .query_row(
-                    "SELECT source_type FROM message WHERE id=?1",
-                    params![id],
-                    |row| row.get(0),
-                )
-                .optional()
-                .map_err(database)?;
-            match source_type {
-                None => Err(Error::MessageNotCached),
-                Some(0 | 2) => Err(Error::NotOwned),
-                Some(1) => {
-                    connection
-                        .execute("DELETE FROM message WHERE id=?1", params![id])
-                        .map_err(database)?;
-                    Ok(())
+        self.0
+            .call(move |connection| {
+                let source_type: Option<i64> = connection
+                    .query_row(
+                        "SELECT source_type FROM message WHERE id=?1",
+                        params![id],
+                        |row| row.get(0),
+                    )
+                    .optional()
+                    .map_err(database)?;
+                match source_type {
+                    None => Err(Error::MessageNotCached),
+                    Some(0 | 2) => Err(Error::NotOwned),
+                    Some(1) => {
+                        connection
+                            .execute("DELETE FROM message WHERE id=?1", params![id])
+                            .map_err(database)?;
+                        Ok(())
+                    }
+                    Some(_) => Err(Error::InvalidContent),
                 }
-                Some(_) => Err(Error::InvalidContent),
-            }
-        })
-        .await
+            })
+            .await
     }
 
     /// 撤回成功后删除消息缓存，入站和机器人消息都适用。
     pub async fn remove_recalled(&self, id: i32) -> Result<(), Error> {
-        self.call(move |connection| {
-            let removed = connection
-                .execute(
-                    "DELETE FROM message WHERE id=?1 AND source_type IN (0,1)",
-                    params![id],
-                )
-                .map_err(database)?;
-            if removed == 0 {
-                return Err(Error::MessageNotCached);
-            }
-            Ok(())
-        })
-        .await
+        self.0
+            .call(move |connection| {
+                let removed = connection
+                    .execute(
+                        "DELETE FROM message WHERE id=?1 AND source_type IN (0,1)",
+                        params![id],
+                    )
+                    .map_err(database)?;
+                if removed == 0 {
+                    return Err(Error::MessageNotCached);
+                }
+                Ok(())
+            })
+            .await
     }
 
     /// 在入站消息及引用快照的图片索引中查找 URL。
     pub async fn image_url(&self, file: &str, now: i64) -> Result<Option<String>, Error> {
         let file = file.to_owned();
-        self.read(move |connection| {
-            let mut statement = connection
-                .prepare_cached(
-                    "SELECT i.url FROM message_image i JOIN message m ON m.id=i.message_id \
+        self.0
+            .read(move |connection| {
+                let mut statement = connection
+                    .prepare_cached(
+                        "SELECT i.url FROM message_image i JOIN message m ON m.id=i.message_id \
                      WHERE i.alias=?1 AND m.expires>?2 ORDER BY i.message_id DESC LIMIT 1",
-                )
-                .map_err(database)?;
-            statement
-                .query_row(params![file, now], |row| row.get(0))
-                .optional()
-                .map_err(database)
-        })
-        .await
+                    )
+                    .map_err(database)?;
+                statement
+                    .query_row(params![file, now], |row| row.get(0))
+                    .optional()
+                    .map_err(database)
+            })
+            .await
+    }
+}
+
+impl Store {
+    pub async fn save_inbound(
+        &self,
+        peer: &Peer,
+        official_id: &str,
+        created: i64,
+        expires: i64,
+        content: InboundBody<'_>,
+        reference: Option<&str>,
+    ) -> Result<Option<i32>, Error> {
+        self.messages()
+            .save_inbound(peer, official_id, created, expires, content, reference)
+            .await
     }
 
+    pub async fn save_outbound(
+        &self,
+        peer: &Peer,
+        official_id: &str,
+        created: i64,
+        expires: i64,
+        segments: &Value,
+        reference: Option<&str>,
+    ) -> Result<i32, Error> {
+        self.messages()
+            .save_outbound(peer, official_id, created, expires, segments, reference)
+            .await
+    }
+
+    pub async fn update_outbound(
+        &self,
+        id: i32,
+        created: i64,
+        expires: i64,
+        segments: &Value,
+        reference: Option<&str>,
+    ) -> Result<(), Error> {
+        self.messages()
+            .update_outbound(id, created, expires, segments, reference)
+            .await
+    }
+
+    pub async fn message(&self, id: i32, now: i64) -> Result<Option<CachedMessage>, Error> {
+        self.messages().message(id, now).await
+    }
+
+    pub async fn quote(&self, peer: &Peer, id: i32, now: i64) -> Result<Quote, Error> {
+        self.messages().quote(peer, id, now).await
+    }
+
+    pub async fn reserve_reply(
+        &self,
+        peer: &Peer,
+        reply: Option<i32>,
+        now: i64,
+    ) -> Result<ReplyContext, Error> {
+        Ok(self.messages().reserve_reply(peer, reply, now).await?)
+    }
+
+    pub async fn mark_reply_exhausted(&self, message_id: i32, peer: &Peer) -> Result<(), Error> {
+        self.messages().mark_reply_exhausted(message_id, peer).await
+    }
+
+    pub async fn recall_target(&self, id: i32) -> Result<RecallTarget, Error> {
+        self.messages().recall_target(id).await
+    }
+
+    pub async fn remove_outbound(&self, id: i32) -> Result<(), Error> {
+        self.messages().remove_outbound(id).await
+    }
+
+    pub async fn remove_recalled(&self, id: i32) -> Result<(), Error> {
+        self.messages().remove_recalled(id).await
+    }
+
+    pub async fn image_url(&self, file: &str, now: i64) -> Result<Option<String>, Error> {
+        self.messages().image_url(file, now).await
+    }
+}
+
+impl Store {
     /// 删除过期消息，返回删除条数。
     pub async fn clean_expired(&self, now: i64) -> Result<usize, Error> {
         self.call(move |connection| {

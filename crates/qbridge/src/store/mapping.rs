@@ -27,6 +27,40 @@ pub enum MappingError {
     Duplicate(&'static str, i64),
 }
 
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum IdentityError {
+    #[error("target id is already bound to another OpenID")]
+    Conflict,
+    #[error("invalid storage configuration")]
+    InvalidMapping,
+    #[error("mapping file error: {0}")]
+    MappingFile(String),
+    #[error(transparent)]
+    Storage(Error),
+}
+
+impl From<Error> for IdentityError {
+    fn from(error: Error) -> Self {
+        match error {
+            Error::MappingConflict => Self::Conflict,
+            Error::InvalidConfig => Self::InvalidMapping,
+            Error::MappingFile(reason) => Self::MappingFile(reason),
+            error => Self::Storage(error),
+        }
+    }
+}
+
+impl From<IdentityError> for Error {
+    fn from(error: IdentityError) -> Self {
+        match error {
+            IdentityError::Conflict => Self::MappingConflict,
+            IdentityError::InvalidMapping => Self::InvalidConfig,
+            IdentityError::MappingFile(reason) => Self::MappingFile(reason),
+            IdentityError::Storage(error) => error,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CustomMappings {
@@ -272,28 +306,47 @@ impl IdentityCache {
         if self.by_openid(kind).get(openid.as_str()) == Some(&id) {
             return;
         }
-        if let Some(old_id) = self.by_openid_mut(kind).insert(openid.clone(), id) {
-            self.by_id.remove(&(kind, old_id));
+        if self.remove(kind, &openid) {
+            self.order
+                .retain(|entry| entry.0 != kind || entry.1 != openid);
         }
-        if let Some(old_openid) = self.by_id.insert((kind, id), openid.clone())
-            && old_openid != openid
-        {
+        if let Some(old_openid) = self.by_id.remove(&(kind, id)) {
             self.by_openid_mut(kind).remove(&old_openid);
+            self.order
+                .retain(|entry| entry.0 != kind || entry.1 != old_openid);
         }
+        self.by_openid_mut(kind).insert(openid.clone(), id);
+        self.by_id.insert((kind, id), openid.clone());
         self.order.push_back((kind, openid));
         while self.len() > limit {
             let Some((oldest_kind, oldest_openid)) = self.order.pop_front() else {
                 break;
             };
-            if let Some(evicted_id) = self.by_openid_mut(oldest_kind).remove(&oldest_openid)
-                && self
-                    .by_id
-                    .get(&(oldest_kind, evicted_id))
-                    .map(String::as_str)
-                    == Some(oldest_openid.as_str())
-            {
-                self.by_id.remove(&(oldest_kind, evicted_id));
-            }
+            self.remove(oldest_kind, &oldest_openid);
+        }
+    }
+
+    fn remove(&mut self, kind: IdentityKind, openid: &str) -> bool {
+        let Some(id) = self.by_openid_mut(kind).remove(openid) else {
+            return false;
+        };
+        self.by_id.remove(&(kind, id));
+        true
+    }
+
+    fn invalidate(&mut self, changed: &[(IdentityKind, String)]) {
+        if changed.is_empty() {
+            return;
+        }
+        self.generation = self.generation.wrapping_add(1);
+        let cached: HashSet<_> = changed
+            .iter()
+            .filter(|(kind, openid)| self.remove(*kind, openid))
+            .map(|(kind, openid)| (*kind, openid.as_str()))
+            .collect();
+        if !cached.is_empty() {
+            self.order
+                .retain(|(kind, openid)| !cached.contains(&(*kind, openid.as_str())));
         }
     }
 
@@ -309,6 +362,7 @@ impl IdentityCache {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn clear(&mut self) {
         self.users_by_openid.clear();
         self.groups_by_openid.clear();
@@ -318,33 +372,375 @@ impl IdentityCache {
     }
 }
 
-impl Store {
+pub(crate) struct Identities<'a>(pub(super) &'a Store);
+
+impl Identities<'_> {
     /// 查询或分配号码。同一个用户 OpenID 在私聊和群聊中共用一行。
     pub async fn identity(&self, kind: IdentityKind, openid: &str) -> Result<i64, Error> {
-        self.metrics.lookups.fetch_add(1, Ordering::Relaxed);
+        self.0.metrics.lookups.fetch_add(1, Ordering::Relaxed);
         {
-            let cache = self.identity_cache.lock().unwrap();
+            let cache = self.0.identity_cache.lock().unwrap();
             if let Some(id) = cache.get_id(kind, openid) {
-                self.metrics.cache_hits.fetch_add(1, Ordering::Relaxed);
+                self.0.metrics.cache_hits.fetch_add(1, Ordering::Relaxed);
                 return Ok(id);
             }
         }
-        self.metrics.cache_misses.fetch_add(1, Ordering::Relaxed);
+        self.0.metrics.cache_misses.fetch_add(1, Ordering::Relaxed);
         kind.validate_openid(openid)
             .map_err(|_| Error::InvalidConfig)?;
         let openid = openid.to_owned();
-        let store = self.clone();
-        self.call(move |connection| {
-            let transaction = connection
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(database)?;
-            let id = store.ensure_mapping(&transaction, kind, &openid)?;
-            let mut cache = store.identity_cache.lock().unwrap();
-            transaction.commit().map_err(database)?;
-            cache.insert(kind, openid, id);
-            Ok(id)
+        let store = self.0.clone();
+        self.0
+            .call(move |connection| {
+                let transaction = connection
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
+                    .map_err(database)?;
+                let id = store.ensure_mapping(&transaction, kind, &openid)?;
+                let mut cache = store.identity_cache.lock().unwrap();
+                transaction.commit().map_err(database)?;
+                cache.insert(kind, openid, id);
+                Ok(id)
+            })
+            .await
+    }
+
+    pub async fn openid(&self, kind: IdentityKind, id: i64) -> Result<Option<String>, Error> {
+        self.0.metrics.lookups.fetch_add(1, Ordering::Relaxed);
+        let generation = {
+            let cache = self.0.identity_cache.lock().unwrap();
+            if let Some(openid) = cache.get_openid(kind, id) {
+                self.0.metrics.cache_hits.fetch_add(1, Ordering::Relaxed);
+                return Ok(Some(openid));
+            }
+            cache.generation()
+        };
+        self.0.metrics.cache_misses.fetch_add(1, Ordering::Relaxed);
+        let openid = self
+            .0
+            .read(move |connection| mapping_openid(connection, kind, id))
+            .await?;
+        if let Some(openid) = &openid {
+            self.0.identity_cache.lock().unwrap().insert_if_generation(
+                generation,
+                kind,
+                openid.clone(),
+                id,
+            );
+        }
+        Ok(openid)
+    }
+
+    pub(crate) async fn message_openids(
+        &self,
+        keys: HashSet<(IdentityKind, i64)>,
+    ) -> Result<HashMap<(IdentityKind, i64), String>, Error> {
+        let mut openids = HashMap::with_capacity(keys.len());
+        let mut missing = Vec::new();
+        let generation = {
+            let cache = self.0.identity_cache.lock().unwrap();
+            for (kind, id) in keys {
+                self.0.metrics.lookups.fetch_add(1, Ordering::Relaxed);
+                if let Some(openid) = cache.get_openid(kind, id) {
+                    self.0.metrics.cache_hits.fetch_add(1, Ordering::Relaxed);
+                    openids.insert((kind, id), openid);
+                } else {
+                    self.0.metrics.cache_misses.fetch_add(1, Ordering::Relaxed);
+                    missing.push((kind, id));
+                }
+            }
+            cache.generation()
+        };
+        if missing.is_empty() {
+            return Ok(openids);
+        }
+        let fetched = self
+            .0
+            .read(move |connection| {
+                let mut found = Vec::with_capacity(missing.len());
+                for (kind, id) in missing {
+                    if let Some(openid) = mapping_openid(connection, kind, id)? {
+                        found.push((kind, id, openid));
+                    }
+                }
+                Ok(found)
+            })
+            .await?;
+        if !fetched.is_empty() {
+            let mut cache = self.0.identity_cache.lock().unwrap();
+            for (kind, id, openid) in fetched {
+                cache.insert_if_generation(generation, kind, openid.clone(), id);
+                openids.insert((kind, id), openid);
+            }
+        }
+        Ok(openids)
+    }
+
+    pub(crate) async fn number(&self, peer: &Peer) -> Result<i64, Error> {
+        let kind = match peer {
+            Peer::User(_) => IdentityKind::User,
+            Peer::Group(_) => IdentityKind::Group,
+        };
+        self.0.metrics.lookups.fetch_add(1, Ordering::Relaxed);
+        let generation = {
+            let cache = self.0.identity_cache.lock().unwrap();
+            if let Some(id) = cache.get_id(kind, peer.openid()) {
+                self.0.metrics.cache_hits.fetch_add(1, Ordering::Relaxed);
+                return Ok(id);
+            }
+            cache.generation()
+        };
+        self.0.metrics.cache_misses.fetch_add(1, Ordering::Relaxed);
+        let openid = peer.openid().to_owned();
+        let openid_for_cache = openid.clone();
+        let id = self
+            .0
+            .read(move |connection| {
+                mapping_id(connection, kind, &openid).and_then(|id| id.ok_or(Error::UnknownTarget))
+            })
+            .await?;
+        self.0.identity_cache.lock().unwrap().insert_if_generation(
+            generation,
+            kind,
+            openid_for_cache,
+            id,
+        );
+        Ok(id)
+    }
+
+    pub(crate) async fn group_openids(&self) -> Result<Vec<GroupOpenId>, Error> {
+        self.0
+            .read(move |connection| {
+                let mut statement = connection
+                    .prepare_cached("SELECT openid FROM group_mapping ORDER BY onebot_id")
+                    .map_err(database)?;
+                let rows = statement
+                    .query_map([], |row| row.get::<_, String>(0))
+                    .map_err(database)?;
+                rows.map(|row| {
+                    GroupOpenId::new(row.map_err(database)?).map_err(|_| Error::InvalidConfig)
+                })
+                .collect()
+            })
+            .await
+    }
+
+    pub(crate) async fn known_identities(
+        &self,
+        search: String,
+        offset: i64,
+        limit: i64,
+    ) -> Result<Vec<KnownIdentity>, Error> {
+        self.0
+            .read(move |connection| {
+                let mut statement = connection
+                    .prepare_cached(
+                        "SELECT onebot_id, kind, openid FROM (
+                    SELECT onebot_id, 'group' AS kind, openid FROM group_mapping
+                    UNION ALL SELECT onebot_id, 'user', openid FROM user_mapping
+                 ) WHERE ?1='' OR instr(lower(openid), lower(?1)) > 0
+                              OR instr(CAST(onebot_id AS TEXT), ?1) > 0
+                 ORDER BY kind, onebot_id LIMIT ?2 OFFSET ?3",
+                    )
+                    .map_err(database)?;
+                let rows = statement
+                    .query_map(params![search, limit, offset], |row| {
+                        Ok(KnownIdentity {
+                            onebot_id: row.get(0)?,
+                            kind: row.get(1)?,
+                            openid: row.get(2)?,
+                        })
+                    })
+                    .map_err(database)?;
+                rows.collect::<Result<_, _>>().map_err(database)
+            })
+            .await
+    }
+
+    pub(crate) async fn custom_mappings(&self) -> Result<CustomMappings, Error> {
+        self.0.read(read_custom_mappings).await
+    }
+
+    pub(crate) async fn custom_number(
+        &self,
+        kind: IdentityKind,
+        openid: &str,
+    ) -> Result<Option<i64>, Error> {
+        let openid = openid.to_owned();
+        self.0
+            .read(move |connection| custom_id(connection, kind, &openid))
+            .await
+    }
+
+    pub async fn apply_custom_mappings(
+        &self,
+        mappings: &CustomMappings,
+        self_id: i64,
+    ) -> Result<(), Error> {
+        let store = self.0.clone();
+        let mappings = mappings.clone();
+        self.0
+            .call(move |connection| {
+                let transaction = connection
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
+                    .map_err(database)?;
+                let changed = store.reconcile_mappings(&transaction, &mappings, self_id)?;
+                store.commit_mapping_change(transaction, &changed)
+            })
+            .await
+    }
+
+    pub async fn register_custom_mapping(
+        &self,
+        kind: IdentityKind,
+        openid: &str,
+        target_id: i64,
+        mapping_file: Option<&Path>,
+        self_id: i64,
+    ) -> Result<MappingChange, IdentityError> {
+        let change = self
+            .edit_custom_mapping(kind, openid, Some(target_id), mapping_file, self_id)
+            .await?
+            .ok_or(Error::UnknownTarget)?;
+        self.0.metrics.binds.fetch_add(1, Ordering::Relaxed);
+        Ok(change)
+    }
+
+    pub async fn unregister_custom_mapping(
+        &self,
+        kind: IdentityKind,
+        openid: &str,
+        mapping_file: Option<&Path>,
+        self_id: i64,
+    ) -> Result<UnregisterOutcome, IdentityError> {
+        let Some(change) = self
+            .edit_custom_mapping(kind, openid, None, mapping_file, self_id)
+            .await?
+        else {
+            return Ok(UnregisterOutcome::NotMapped);
+        };
+        self.0.metrics.unbinds.fetch_add(1, Ordering::Relaxed);
+        Ok(UnregisterOutcome::Unbound {
+            previous_id: change.previous_id.ok_or(Error::UnknownTarget)?,
+            new_id: change.onebot_id,
         })
-        .await
+    }
+
+    async fn edit_custom_mapping(
+        &self,
+        kind: IdentityKind,
+        openid: &str,
+        custom: Option<i64>,
+        mapping_file: Option<&Path>,
+        self_id: i64,
+    ) -> Result<Option<MappingChange>, Error> {
+        kind.validate_openid(openid)
+            .map_err(|_| Error::InvalidConfig)?;
+        if let Some(id) = custom {
+            validate_target_id(kind.name(), id, self_id).map_err(|_| Error::InvalidConfig)?;
+        }
+        let store = self.0.clone();
+        let openid = openid.to_owned();
+        let mapping_file = mapping_file.map(Path::to_path_buf);
+        self.0
+            .call(move |connection| {
+                let transaction = connection
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
+                    .map_err(database)?;
+                let mut mappings = read_custom_mappings(&transaction)?;
+                let entries = mappings.entries_mut(kind);
+                let previous_custom_id = entries.get(&openid).copied();
+                if custom.is_none() && previous_custom_id.is_none() {
+                    return Ok(None);
+                }
+                let previous_id = mapping_id(&transaction, kind, &openid)?;
+                set_custom(entries, &openid, custom);
+                let changed = store.reconcile_mappings(&transaction, &mappings, self_id)?;
+                let onebot_id =
+                    mapping_id(&transaction, kind, &openid)?.ok_or(Error::UnknownTarget)?;
+                let previous_file = if let Some(path) = &mapping_file {
+                    let snapshot = match std::fs::read(path) {
+                        Ok(bytes) => Some(bytes),
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                        Err(error) => return Err(mapping_file_error(MappingError::Io(error))),
+                    };
+                    // 手工编辑的其他条目留待重启时统一生效。
+                    let mut file =
+                        CustomMappings::load(path, self_id).map_err(mapping_file_error)?;
+                    set_custom(file.entries_mut(kind), &openid, custom);
+                    validate_mappings(&file, self_id)?;
+                    file.save(path).map_err(mapping_file_error)?;
+                    Some((path.clone(), snapshot))
+                } else {
+                    None
+                };
+                if let Err(error) = store.commit_mapping_change(transaction, &changed) {
+                    if let Some((path, snapshot)) = previous_file {
+                        match snapshot {
+                            Some(bytes) => {
+                                let _ = std::fs::write(&path, bytes);
+                            }
+                            None => {
+                                let _ = std::fs::remove_file(&path);
+                            }
+                        }
+                    }
+                    return Err(error);
+                }
+                Ok(Some(MappingChange {
+                    previous_id,
+                    previous_custom_id,
+                    onebot_id,
+                    changed: previous_id != Some(onebot_id),
+                }))
+            })
+            .await
+    }
+}
+
+impl Store {
+    pub async fn identity(&self, kind: IdentityKind, openid: &str) -> Result<i64, Error> {
+        self.identities().identity(kind, openid).await
+    }
+
+    pub async fn openid(&self, kind: IdentityKind, id: i64) -> Result<Option<String>, Error> {
+        self.identities().openid(kind, id).await
+    }
+
+    pub async fn apply_custom_mappings(
+        &self,
+        mappings: &CustomMappings,
+        self_id: i64,
+    ) -> Result<(), Error> {
+        self.identities()
+            .apply_custom_mappings(mappings, self_id)
+            .await
+    }
+
+    pub async fn register_custom_mapping(
+        &self,
+        kind: IdentityKind,
+        openid: &str,
+        target_id: i64,
+        mapping_file: Option<&Path>,
+        self_id: i64,
+    ) -> Result<MappingChange, Error> {
+        Ok(self
+            .identities()
+            .register_custom_mapping(kind, openid, target_id, mapping_file, self_id)
+            .await?)
+    }
+
+    pub async fn unregister_custom_mapping(
+        &self,
+        kind: IdentityKind,
+        openid: &str,
+        mapping_file: Option<&Path>,
+        self_id: i64,
+    ) -> Result<UnregisterOutcome, Error> {
+        Ok(self
+            .identities()
+            .unregister_custom_mapping(kind, openid, mapping_file, self_id)
+            .await?)
     }
 
     pub(super) fn ensure_mapping(
@@ -393,292 +789,14 @@ impl Store {
         Ok(id)
     }
 
-    pub async fn openid(&self, kind: IdentityKind, id: i64) -> Result<Option<String>, Error> {
-        self.metrics.lookups.fetch_add(1, Ordering::Relaxed);
-        let generation = {
-            let cache = self.identity_cache.lock().unwrap();
-            if let Some(openid) = cache.get_openid(kind, id) {
-                self.metrics.cache_hits.fetch_add(1, Ordering::Relaxed);
-                return Ok(Some(openid));
-            }
-            cache.generation()
-        };
-        self.metrics.cache_misses.fetch_add(1, Ordering::Relaxed);
-        let openid = self
-            .read(move |connection| mapping_openid(connection, kind, id))
-            .await?;
-        if let Some(openid) = &openid {
-            self.identity_cache.lock().unwrap().insert_if_generation(
-                generation,
-                kind,
-                openid.clone(),
-                id,
-            );
-        }
-        Ok(openid)
-    }
-
-    pub(crate) async fn message_openids(
+    fn commit_mapping_change(
         &self,
-        keys: HashSet<(IdentityKind, i64)>,
-    ) -> Result<HashMap<(IdentityKind, i64), String>, Error> {
-        let mut openids = HashMap::with_capacity(keys.len());
-        let mut missing = Vec::new();
-        let generation = {
-            let cache = self.identity_cache.lock().unwrap();
-            for (kind, id) in keys {
-                self.metrics.lookups.fetch_add(1, Ordering::Relaxed);
-                if let Some(openid) = cache.get_openid(kind, id) {
-                    self.metrics.cache_hits.fetch_add(1, Ordering::Relaxed);
-                    openids.insert((kind, id), openid);
-                } else {
-                    self.metrics.cache_misses.fetch_add(1, Ordering::Relaxed);
-                    missing.push((kind, id));
-                }
-            }
-            cache.generation()
-        };
-        if missing.is_empty() {
-            return Ok(openids);
-        }
-        let fetched = self
-            .read(move |connection| {
-                let mut found = Vec::with_capacity(missing.len());
-                for (kind, id) in missing {
-                    if let Some(openid) = mapping_openid(connection, kind, id)? {
-                        found.push((kind, id, openid));
-                    }
-                }
-                Ok(found)
-            })
-            .await?;
-        if !fetched.is_empty() {
-            let mut cache = self.identity_cache.lock().unwrap();
-            for (kind, id, openid) in fetched {
-                cache.insert_if_generation(generation, kind, openid.clone(), id);
-                openids.insert((kind, id), openid);
-            }
-        }
-        Ok(openids)
-    }
-
-    pub(crate) async fn number(&self, peer: &Peer) -> Result<i64, Error> {
-        let kind = match peer {
-            Peer::User(_) => IdentityKind::User,
-            Peer::Group(_) => IdentityKind::Group,
-        };
-        self.metrics.lookups.fetch_add(1, Ordering::Relaxed);
-        let generation = {
-            let cache = self.identity_cache.lock().unwrap();
-            if let Some(id) = cache.get_id(kind, peer.openid()) {
-                self.metrics.cache_hits.fetch_add(1, Ordering::Relaxed);
-                return Ok(id);
-            }
-            cache.generation()
-        };
-        self.metrics.cache_misses.fetch_add(1, Ordering::Relaxed);
-        let openid = peer.openid().to_owned();
-        let openid_for_cache = openid.clone();
-        let id = self
-            .read(move |connection| {
-                mapping_id(connection, kind, &openid).and_then(|id| id.ok_or(Error::UnknownTarget))
-            })
-            .await?;
-        self.identity_cache.lock().unwrap().insert_if_generation(
-            generation,
-            kind,
-            openid_for_cache,
-            id,
-        );
-        Ok(id)
-    }
-
-    pub(crate) async fn group_openids(&self) -> Result<Vec<GroupOpenId>, Error> {
-        self.read(move |connection| {
-            let mut statement = connection
-                .prepare_cached("SELECT openid FROM group_mapping ORDER BY onebot_id")
-                .map_err(database)?;
-            let rows = statement
-                .query_map([], |row| row.get::<_, String>(0))
-                .map_err(database)?;
-            rows.map(|row| {
-                GroupOpenId::new(row.map_err(database)?).map_err(|_| Error::InvalidConfig)
-            })
-            .collect()
-        })
-        .await
-    }
-
-    pub(crate) async fn known_identities(
-        &self,
-        search: String,
-        offset: i64,
-        limit: i64,
-    ) -> Result<Vec<KnownIdentity>, Error> {
-        self.read(move |connection| {
-            let mut statement = connection
-                .prepare_cached(
-                    "SELECT onebot_id, kind, openid FROM (
-                    SELECT onebot_id, 'group' AS kind, openid FROM group_mapping
-                    UNION ALL SELECT onebot_id, 'user', openid FROM user_mapping
-                 ) WHERE ?1='' OR instr(lower(openid), lower(?1)) > 0
-                              OR instr(CAST(onebot_id AS TEXT), ?1) > 0
-                 ORDER BY kind, onebot_id LIMIT ?2 OFFSET ?3",
-                )
-                .map_err(database)?;
-            let rows = statement
-                .query_map(params![search, limit, offset], |row| {
-                    Ok(KnownIdentity {
-                        onebot_id: row.get(0)?,
-                        kind: row.get(1)?,
-                        openid: row.get(2)?,
-                    })
-                })
-                .map_err(database)?;
-            rows.collect::<Result<_, _>>().map_err(database)
-        })
-        .await
-    }
-
-    pub(crate) async fn custom_mappings(&self) -> Result<CustomMappings, Error> {
-        self.read(read_custom_mappings).await
-    }
-
-    pub(crate) async fn custom_number(
-        &self,
-        kind: IdentityKind,
-        openid: &str,
-    ) -> Result<Option<i64>, Error> {
-        let openid = openid.to_owned();
-        self.read(move |connection| custom_id(connection, kind, &openid))
-            .await
-    }
-
-    pub async fn apply_custom_mappings(
-        &self,
-        mappings: &CustomMappings,
-        self_id: i64,
+        transaction: Transaction<'_>,
+        changed: &[(IdentityKind, String)],
     ) -> Result<(), Error> {
-        let store = self.clone();
-        let mappings = mappings.clone();
-        self.call(move |connection| {
-            let transaction = connection
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(database)?;
-            store.reconcile_mappings(&transaction, &mappings, self_id)?;
-            store.commit_mapping_change(transaction)
-        })
-        .await
-    }
-
-    pub async fn register_custom_mapping(
-        &self,
-        kind: IdentityKind,
-        openid: &str,
-        target_id: i64,
-        mapping_file: Option<&Path>,
-        self_id: i64,
-    ) -> Result<MappingChange, Error> {
-        let change = self
-            .edit_custom_mapping(kind, openid, Some(target_id), mapping_file, self_id)
-            .await?
-            .ok_or(Error::UnknownTarget)?;
-        self.metrics.binds.fetch_add(1, Ordering::Relaxed);
-        Ok(change)
-    }
-
-    pub async fn unregister_custom_mapping(
-        &self,
-        kind: IdentityKind,
-        openid: &str,
-        mapping_file: Option<&Path>,
-        self_id: i64,
-    ) -> Result<UnregisterOutcome, Error> {
-        let Some(change) = self
-            .edit_custom_mapping(kind, openid, None, mapping_file, self_id)
-            .await?
-        else {
-            return Ok(UnregisterOutcome::NotMapped);
-        };
-        self.metrics.unbinds.fetch_add(1, Ordering::Relaxed);
-        Ok(UnregisterOutcome::Unbound {
-            previous_id: change.previous_id.ok_or(Error::UnknownTarget)?,
-            new_id: change.onebot_id,
-        })
-    }
-
-    async fn edit_custom_mapping(
-        &self,
-        kind: IdentityKind,
-        openid: &str,
-        custom: Option<i64>,
-        mapping_file: Option<&Path>,
-        self_id: i64,
-    ) -> Result<Option<MappingChange>, Error> {
-        kind.validate_openid(openid)
-            .map_err(|_| Error::InvalidConfig)?;
-        if let Some(id) = custom {
-            validate_target_id(kind.name(), id, self_id).map_err(|_| Error::InvalidConfig)?;
-        }
-        let store = self.clone();
-        let openid = openid.to_owned();
-        let mapping_file = mapping_file.map(Path::to_path_buf);
-        self.call(move |connection| {
-            let transaction = connection
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(database)?;
-            let mut mappings = read_custom_mappings(&transaction)?;
-            let entries = mappings.entries_mut(kind);
-            let previous_custom_id = entries.get(&openid).copied();
-            if custom.is_none() && previous_custom_id.is_none() {
-                return Ok(None);
-            }
-            let previous_id = mapping_id(&transaction, kind, &openid)?;
-            set_custom(entries, &openid, custom);
-            store.reconcile_mappings(&transaction, &mappings, self_id)?;
-            let onebot_id = mapping_id(&transaction, kind, &openid)?.ok_or(Error::UnknownTarget)?;
-            let previous_file = if let Some(path) = &mapping_file {
-                let snapshot = match std::fs::read(path) {
-                    Ok(bytes) => Some(bytes),
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-                    Err(error) => return Err(mapping_file_error(MappingError::Io(error))),
-                };
-                // 手工编辑的其他条目留待重启时统一生效。
-                let mut file = CustomMappings::load(path, self_id).map_err(mapping_file_error)?;
-                set_custom(file.entries_mut(kind), &openid, custom);
-                validate_mappings(&file, self_id)?;
-                file.save(path).map_err(mapping_file_error)?;
-                Some((path.clone(), snapshot))
-            } else {
-                None
-            };
-            if let Err(error) = store.commit_mapping_change(transaction) {
-                if let Some((path, snapshot)) = previous_file {
-                    match snapshot {
-                        Some(bytes) => {
-                            let _ = std::fs::write(&path, bytes);
-                        }
-                        None => {
-                            let _ = std::fs::remove_file(&path);
-                        }
-                    }
-                }
-                return Err(error);
-            }
-            Ok(Some(MappingChange {
-                previous_id,
-                previous_custom_id,
-                onebot_id,
-                changed: previous_id != Some(onebot_id),
-            }))
-        })
-        .await
-    }
-
-    fn commit_mapping_change(&self, transaction: Transaction<'_>) -> Result<(), Error> {
         let mut cache = self.identity_cache.lock().unwrap();
         transaction.commit().map_err(database)?;
-        cache.clear();
+        cache.invalidate(changed);
         Ok(())
     }
 
@@ -687,8 +805,9 @@ impl Store {
         transaction: &Transaction<'_>,
         mappings: &CustomMappings,
         self_id: i64,
-    ) -> Result<(), Error> {
+    ) -> Result<Vec<(IdentityKind, String)>, Error> {
         validate_mappings(mappings, self_id)?;
+        let mut changed = Vec::new();
         let groups = mapping_rows(transaction, IdentityKind::Group)?;
         let users = mapping_rows(transaction, IdentityKind::User)?;
         let mut reserved: HashSet<_> = groups
@@ -765,6 +884,9 @@ impl Store {
                  ON CONFLICT(openid) DO UPDATE SET auto_id=excluded.auto_id, custom_id=excluded.custom_id",
             )).map_err(database)?;
             for (openid, row) in final_rows {
+                if rows.get(openid).map(MappingRow::effective_id) != Some(row.effective_id()) {
+                    changed.push((kind, openid.clone()));
+                }
                 if rows.get(openid) != Some(&row) {
                     write
                         .execute(params![openid, row.auto_id, row.custom_id])
@@ -772,7 +894,7 @@ impl Store {
                 }
             }
         }
-        Ok(())
+        Ok(changed)
     }
 }
 
@@ -922,9 +1044,12 @@ mod tests {
             Some("G3")
         );
 
-        // clear 递增 generation，旧代并发回填不会污染缓存。
         let stale_gen = cache.generation();
-        cache.clear();
+        cache.invalidate(&[(IdentityKind::User, "U2".into())]);
+        assert_eq!(cache.get_id(IdentityKind::User, "U2"), None);
+        assert_eq!(cache.get_openid(IdentityKind::User, 2), None);
+        assert_eq!(cache.get_id(IdentityKind::Group, "G3"), Some(3));
+        assert_eq!(cache.order.len(), 1);
         cache.insert_if_generation(stale_gen, IdentityKind::User, "STALE".into(), 99);
         assert_eq!(cache.get_id(IdentityKind::User, "STALE"), None);
         assert_eq!(cache.get_openid(IdentityKind::User, 99), None);

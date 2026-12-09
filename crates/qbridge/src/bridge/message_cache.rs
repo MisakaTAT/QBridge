@@ -60,7 +60,7 @@ pub(super) async fn outbound_openids(
     let mut openids = if keys.is_empty() {
         SendOpenIds::new()
     } else {
-        bridge.store.message_openids(keys).await?
+        bridge.store.identities().message_openids(keys).await?
     };
     openids.insert(target, peer.openid().to_owned());
     if let Some((key, member)) = sender {

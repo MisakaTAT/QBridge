@@ -146,6 +146,7 @@ pub(super) async fn delete_group_msg(
     if let Some(expected) = expected_group
         && bridge
             .store
+            .identities()
             .openid(IdentityKind::Group, expected)
             .await?
             .as_deref()

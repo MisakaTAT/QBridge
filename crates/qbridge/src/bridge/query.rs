@@ -30,7 +30,11 @@ pub async fn get_msg(bridge: &Bridge, request: MessageRef, now: i64) -> Result<V
 }
 
 pub async fn delete_msg(bridge: &Bridge, request: MessageRef) -> Result<Value, ActionError> {
-    let target = bridge.store.recall_target(request.message_id).await?;
+    let target = bridge
+        .store
+        .messages()
+        .recall_target(request.message_id)
+        .await?;
     recall(bridge, request.message_id, target).await
 }
 
@@ -53,7 +57,7 @@ pub(super) async fn recall(
             bridge.qq.recall(&target.peer, &target.official_id).await?;
         }
     }
-    if let Err(error) = bridge.store.remove_recalled(message_id).await {
+    if let Err(error) = bridge.store.messages().remove_recalled(message_id).await {
         tracing::warn!(
             message_id,
             reason = %error,
@@ -66,6 +70,7 @@ pub(super) async fn recall(
 pub async fn get_image(bridge: &Bridge, file: &str, now: i64) -> Result<Value, ActionError> {
     let url = bridge
         .store
+        .messages()
         .image_url(file, now)
         .await?
         .ok_or(ActionError::NotFound(NotFoundKind::MediaNotFound))?;
@@ -91,6 +96,7 @@ pub async fn stranger_info(
 ) -> Result<Value, ActionError> {
     let openid = bridge
         .store
+        .identities()
         .openid(IdentityKind::User, request.user_id)
         .await?
         .ok_or(ActionError::NotFound(NotFoundKind::UnknownTarget))?;
@@ -99,13 +105,14 @@ pub async fn stranger_info(
     let cached = if request.no_cache {
         None
     } else {
-        bridge.store.private_nickname(&user, now).await?
+        bridge.store.profiles().private_nickname(&user, now).await?
     };
     let (user_id, nickname) = match cached {
         Some(profile) => profile,
         None => {
             let query = bridge
                 .store
+                .profiles()
                 .start_profile_query(qbridge_qq::Peer::User(user.clone()))
                 .await?;
             let info = bridge.qq.user_info(&user).await?;
@@ -118,6 +125,7 @@ pub async fn stranger_info(
             };
             bridge
                 .store
+                .profiles()
                 .finish_private_query(query, update, bridge.cache.profile_ttl_secs)
                 .await?
         }

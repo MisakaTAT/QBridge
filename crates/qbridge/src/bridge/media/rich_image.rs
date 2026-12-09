@@ -12,7 +12,6 @@ use crate::{
         send,
     },
     error::ActionError,
-    infra::unix_now,
     store::images::ImageScene,
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -90,9 +89,13 @@ impl RichImages {
         };
         let store = &bridge.store;
         if let MediaSource::Url(url) = &media.source
-            && let Some(md5) = store.image_md5(url, unix_now()).await?
+            && let Some(md5) = store.images().image_md5(url, store.now()).await?
         {
-            if let Some(info) = store.image_file_info(scene, &md5, unix_now()).await? {
+            if let Some(info) = store
+                .images()
+                .image_file_info(scene, &md5, store.now())
+                .await?
+            {
                 tracing::debug!(scene = scene_name, cache_hit = true, "rich image file_info");
                 return Ok(info);
             }
@@ -119,7 +122,11 @@ impl RichImages {
                 ),
             };
             let md5 = image.md5().to_owned();
-            if let Some(info) = store.image_file_info(scene, &md5, unix_now()).await? {
+            if let Some(info) = store
+                .images()
+                .image_file_info(scene, &md5, store.now())
+                .await?
+            {
                 tracing::debug!(scene = scene_name, cache_hit = true, "rich image file_info");
                 return Ok(info);
             }
@@ -128,15 +135,15 @@ impl RichImages {
             let peer = peer.clone();
             let name = media.file_name.clone();
             let result = flights.run(&bridge.media.tasks, scene_name, md5.clone(), false, move || async move {
-                if let Some(info) = store.image_file_info(scene, &md5, unix_now()).await? {
+                if let Some(info) = store.images().image_file_info(scene, &md5, store.now()).await? {
                     return Ok(info);
                 }
                 let uploaded = image.upload(&qq, &peer, &name).await?;
                 let ttl = uploaded.ttl;
                 let info = send::file_info(uploaded)?;
                 if let Some(ttl) = ttl {
-                    let expires_at = (ttl > 0).then(|| unix_now().saturating_add(i64::try_from(ttl).unwrap_or(i64::MAX)));
-                    if let Err(error) = store.save_image_file_info(scene, md5, info.clone(), expires_at).await {
+                    let expires_at = (ttl > 0).then(|| store.now().saturating_add(i64::try_from(ttl).unwrap_or(i64::MAX)));
+                    if let Err(error) = store.images().save_image_file_info(scene, md5, info.clone(), expires_at).await {
                         tracing::warn!(scene = scene_name, reason = %error, "could not cache rich image file_info");
                     }
                 } else {

@@ -338,7 +338,7 @@ impl Bridge {
     }
 
     async fn execute_action(&self, action: Action) -> Result<Value, ActionError> {
-        let now = unix_now();
+        let now = self.store.now();
         match action {
             Action::SendMsg(request) => send::send(self, request, now).await,
             Action::DeleteMsg(request) => query::delete_msg(self, request).await,
@@ -378,7 +378,7 @@ impl Bridge {
             && let Some(id) = context
                 .get("message_id")
                 .and_then(|id| qbridge_ob11::lenient::int32(id).ok())
-            && self.store.is_snapshot(id).await?
+            && self.store.messages().is_snapshot(id).await?
         {
             return Err(crate::store::Error::ReplyContextUnavailable.into());
         }
@@ -421,9 +421,10 @@ impl Bridge {
             .and_then(Value::as_i64)
             .and_then(|id| i32::try_from(id).ok())
             .ok_or(unavailable)?;
-        let now = unix_now();
+        let now = self.store.now();
         let message = self
             .store
+            .messages()
             .message(id, now)
             .await?
             .ok_or(crate::store::Error::ReplyContextUnavailable)?;
@@ -498,8 +499,6 @@ impl QuickMessage {
         }
     }
 }
-
-pub(crate) use crate::infra::unix_now;
 
 #[cfg(test)]
 mod tests {

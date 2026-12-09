@@ -61,7 +61,7 @@ pub(super) async fn send_bound(
     }
     for segment in &message.0 {
         if let Segment::Reply(id) = segment
-            && bridge.store.is_snapshot(*id).await?
+            && bridge.store.messages().is_snapshot(*id).await?
         {
             return Err(crate::store::Error::QuoteReferenceUnavailable.into());
         }
@@ -168,6 +168,7 @@ async fn resolve_peer(bridge: &Bridge, target: Target) -> Result<Peer, ActionErr
         Target::Private(id) => {
             let openid = bridge
                 .store
+                .identities()
                 .openid(IdentityKind::User, id)
                 .await?
                 .ok_or(ActionError::NotFound(NotFoundKind::UnknownTarget))?;
@@ -190,7 +191,7 @@ async fn resolve(
     let mut reference = None;
     let mut reply_inbound = None;
     if let Some(reply) = plan.reply {
-        let quote = bridge.store.quote(&peer, reply, now).await?;
+        let quote = bridge.store.messages().quote(&peer, reply, now).await?;
         if quote.inbound {
             reply_inbound = Some(reply);
             if quote.reference.is_none() {
@@ -510,6 +511,7 @@ async fn deliver(
                 Err(error) if error.is_passive_reply_rejected() => {
                     bridge
                         .store
+                        .messages()
                         .mark_reply_exhausted(context.message_id, &resolved.peer)
                         .await?;
                     let code = error.code();
@@ -568,20 +570,24 @@ async fn reserve_passive_context(
     now: i64,
 ) -> Result<Option<crate::store::ReplyContext>, ActionError> {
     if let Some(reply_id) = reply_inbound {
-        match bridge.store.reserve_reply(peer, Some(reply_id), now).await {
+        match bridge
+            .store
+            .messages()
+            .reserve_reply(peer, Some(reply_id), now)
+            .await
+        {
             Ok(context) => return Ok(Some(context)),
             Err(
-                crate::store::Error::ReplyContextUnavailable
-                | crate::store::Error::ReplyLimitExceeded,
+                crate::store::ReplyError::Unavailable | crate::store::ReplyError::LimitExceeded,
             ) => {}
             Err(error) => return Err(ActionError::from(error)),
         }
     }
-    match bridge.store.reserve_reply(peer, None, now).await {
+    match bridge.store.messages().reserve_reply(peer, None, now).await {
         Ok(context) => Ok(Some(context)),
-        Err(
-            crate::store::Error::ReplyContextUnavailable | crate::store::Error::ReplyLimitExceeded,
-        ) => Ok(None),
+        Err(crate::store::ReplyError::Unavailable | crate::store::ReplyError::LimitExceeded) => {
+            Ok(None)
+        }
         Err(error) => Err(ActionError::from(error)),
     }
 }
@@ -599,6 +605,7 @@ pub(super) async fn record(
         .and_then(|ext| ext.ref_idx.as_deref());
     match bridge
         .store
+        .messages()
         .save_outbound(
             peer,
             &sent.id,
@@ -633,6 +640,7 @@ pub(super) async fn update_record(
         .and_then(|ext| ext.ref_idx.as_deref());
     if let Err(error) = bridge
         .store
+        .messages()
         .update_outbound(
             local_id,
             now,

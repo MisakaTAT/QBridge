@@ -7,7 +7,7 @@ use super::super::{
 };
 use crate::{
     config::{Config, Error as ConfigError},
-    store::{CustomMappings, Error as StoreError, IdentityKind, UnregisterOutcome},
+    store::{CustomMappings, IdentityError, IdentityKind, UnregisterOutcome},
 };
 use axum::{
     Json,
@@ -82,6 +82,7 @@ pub(in crate::web) async fn get_known_identities(
     let mut rows = match runtime {
         RuntimeState::Running { bridge, .. } => bridge
             .store()
+            .identities()
             .known_identities(
                 query.q.trim().to_owned(),
                 query.offset,
@@ -109,12 +110,14 @@ pub(in crate::web) async fn get_mappings(
         RuntimeState::Running { bridge, .. } => {
             let mappings = bridge
                 .store()
+                .identities()
                 .custom_mappings()
                 .await
                 .map_err(WebError::internal)?;
             let known = if query.include_known.unwrap_or(true) {
                 bridge
                     .store()
+                    .identities()
                     .known_identities(String::new(), 0, -1)
                     .await
                     .map_err(WebError::internal)?
@@ -182,11 +185,12 @@ async fn upsert_mapping(state: WebState, request: MappingUpsertRequest) -> WebRe
         RuntimeState::Running { bridge, .. } => {
             let change = bridge
                 .store()
+                .identities()
                 .register_custom_mapping(kind, &openid, request.id, Some(&mapping_file), self_id)
                 .await
                 .map_err(|error| match error {
-                    StoreError::MappingConflict => WebError::conflict("目标 ID 已被其他实体占用"),
-                    StoreError::InvalidConfig => WebError::bad_request("OpenID 或目标 ID 无效"),
+                    IdentityError::Conflict => WebError::conflict("目标 ID 已被其他实体占用"),
+                    IdentityError::InvalidMapping => WebError::bad_request("OpenID 或目标 ID 无效"),
                     other => WebError::internal(other),
                 })?;
             Ok(Json(json!({
@@ -230,11 +234,12 @@ async fn remove_mapping(state: WebState, request: MappingDeleteRequest) -> WebRe
         RuntimeState::Running { bridge, .. } => {
             let outcome = bridge
                 .store()
+                .identities()
                 .unregister_custom_mapping(kind, &openid, Some(&mapping_file), self_id)
                 .await
                 .map_err(|error| match error {
-                    StoreError::MappingConflict => WebError::conflict("自动分配的号码已被占用"),
-                    StoreError::InvalidConfig => WebError::bad_request("OpenID 无效"),
+                    IdentityError::Conflict => WebError::conflict("自动分配的号码已被占用"),
+                    IdentityError::InvalidMapping => WebError::bad_request("OpenID 无效"),
                     other => WebError::internal(other),
                 })?;
             match outcome {

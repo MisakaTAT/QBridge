@@ -39,6 +39,7 @@ pub(super) async fn join_request_list(
             .ok_or_else(|| qbridge_qq::Error::decode("join request requires join_request_id"))?;
         let user_id = bridge
             .store
+            .identities()
             .identity(IdentityKind::User, openid.as_str())
             .await?;
         item["flag"] = join_flag(group_id, user_id, request_id).into();
@@ -83,6 +84,7 @@ pub(super) async fn member_blacklist(
         let openid = response_member_openid(user)?;
         user["user_id"] = bridge
             .store
+            .identities()
             .identity(IdentityKind::User, openid.as_str())
             .await?
             .into();
@@ -126,7 +128,7 @@ pub(super) async fn set_member_blacklist(
 
 pub(super) async fn group_list(bridge: &Bridge) -> Result<Value, ActionError> {
     const CONCURRENT_QUERIES: usize = 4;
-    let openids = bridge.store.group_openids().await?;
+    let openids = bridge.store.identities().group_openids().await?;
     let groups = stream::iter(openids)
         .map(|group| async move {
             let info = match bridge.qq.group_info(&group).await {
@@ -134,7 +136,11 @@ pub(super) async fn group_list(bridge: &Bridge) -> Result<Value, ActionError> {
                 Err(error) if error.is_group_unavailable() => return Ok(None),
                 Err(error) => return Err(ActionError::from(error)),
             };
-            let id = bridge.store.number(&qbridge_qq::Peer::Group(group)).await?;
+            let id = bridge
+                .store
+                .identities()
+                .number(&qbridge_qq::Peer::Group(group))
+                .await?;
             Ok(Some(serde_json::json!({
                 "group_id": id,
                 "group_name": info.group_name,
@@ -150,7 +156,7 @@ pub(super) async fn group_list(bridge: &Bridge) -> Result<Value, ActionError> {
 }
 
 pub(super) async fn friend_list(bridge: &Bridge, now: i64) -> Result<Value, ActionError> {
-    let friends = bridge.store.private_friends(now).await?;
+    let friends = bridge.store.profiles().private_friends(now).await?;
     Ok(Value::Array(
         friends
             .into_iter()
@@ -168,6 +174,7 @@ pub(super) async fn avatar(
     let user_id = integer(&params, "user_id")?;
     let openid = bridge
         .store
+        .identities()
         .openid(IdentityKind::User, user_id)
         .await?
         .ok_or(ActionError::NotFound(NotFoundKind::UnknownTarget))?;
@@ -204,7 +211,11 @@ pub(super) async fn group_ban(
                 .and_then(Value::as_str)
                 .map(str::to_owned)
             {
-                let user_id = bridge.store.identity(IdentityKind::User, &openid).await?;
+                let user_id = bridge
+                    .store
+                    .identities()
+                    .identity(IdentityKind::User, &openid)
+                    .await?;
                 if let Value::Object(object) = &mut member {
                     object.insert("user_id".into(), user_id.into());
                 }

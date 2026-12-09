@@ -465,6 +465,7 @@ async fn run_once(
         let apply_result: Result<(), AppError> = async {
             let custom_mappings = CustomMappings::load(&config.mapping_file, config.self_id)?;
             store
+                .identities()
                 .apply_custom_mappings(&custom_mappings, config.self_id)
                 .await?;
             Ok(())
@@ -535,7 +536,7 @@ async fn run_once(
                 _ = cleanup_cancel.cancelled() => break,
                 _ = hub_cancel.cancelled() => break,
                 _ = ticker.tick() => {
-                    let now = crate::infra::unix_now();
+                    let now = cleanup_store.now();
                     if let Err(error) = cleanup_store.clean_expired(now).await {
                         tracing::warn!(reason = %error, "expired message cleanup failed");
                     }

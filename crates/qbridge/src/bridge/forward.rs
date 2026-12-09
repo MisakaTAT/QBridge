@@ -227,6 +227,7 @@ impl Renderer<'_> {
                     {
                         self.bridge
                             .store
+                            .profiles()
                             .forward_mention_name(source.peer, openid)
                             .await?
                     } else {

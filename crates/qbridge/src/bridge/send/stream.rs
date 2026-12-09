@@ -34,6 +34,7 @@ pub(super) async fn deliver(
             }
             let context = bridge
                 .store
+                .messages()
                 .reserve_reply(peer, resolved.reply_inbound, now)
                 .await?;
             (

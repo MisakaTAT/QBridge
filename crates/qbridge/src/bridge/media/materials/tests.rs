@@ -1,4 +1,5 @@
 use super::*;
+use crate::infra::unix_now;
 use axum::{
     Json, Router,
     body::Body,
@@ -47,13 +48,14 @@ async fn replaces_only_a_complete_snapshot_and_preserves_known_duplicate_md5s() 
     for (id, ttl) in [("known-a", 30), ("known-b", 40), ("missing", 20)] {
         materials
             .store
+            .images()
             .save_material(material(id, now + ttl), "same".into())
             .await
             .unwrap();
     }
     assert!(materials.refresh_once().await.is_err());
     assert_eq!(
-        materials.store.oldest_materials().await.unwrap(),
+        materials.store.images().oldest_materials().await.unwrap(),
         ["missing", "known-a", "known-b"]
     );
     allow_last_page.store(true, Ordering::Relaxed);
@@ -65,12 +67,13 @@ async fn replaces_only_a_complete_snapshot_and_preserves_known_duplicate_md5s() 
     ];
     expected.sort_unstable();
     assert_eq!(
-        materials.store.oldest_materials().await.unwrap(),
+        materials.store.images().oldest_materials().await.unwrap(),
         expected.map(|(_, id)| id)
     );
     assert_eq!(
         materials
             .store
+            .images()
             .material_url("same", now)
             .await
             .unwrap()
@@ -83,6 +86,7 @@ async fn replaces_only_a_complete_snapshot_and_preserves_known_duplicate_md5s() 
     assert_eq!(
         materials
             .store
+            .images()
             .material_url("same", now)
             .await
             .unwrap()
@@ -143,7 +147,12 @@ async fn shares_full_library_cleanup_batches_and_retries_only_network_deletes() 
             (id.clone(), material(&id, n + 1))
         })
         .collect();
-    materials.store.sync_materials(images).await.unwrap();
+    materials
+        .store
+        .images()
+        .sync_materials(images)
+        .await
+        .unwrap();
     let first = ImageBytes::new(Bytes::from_static(b"first"));
     let second = ImageBytes::new(Bytes::from_static(b"second"));
     let (a, b) = tokio::time::timeout(Duration::from_secs(5), async {
@@ -157,7 +166,10 @@ async fn shares_full_library_cleanup_batches_and_retries_only_network_deletes() 
     for error in [a.unwrap_err(), b.unwrap_err()] {
         assert!(matches!(error, ActionError::Platform(qq) if qq.code() == Some(LIBRARY_FULL)));
     }
-    assert_eq!(materials.store.oldest_materials().await.unwrap(), ["31"]);
+    assert_eq!(
+        materials.store.images().oldest_materials().await.unwrap(),
+        ["31"]
+    );
     let deletes = deletes.lock().unwrap();
     assert_eq!(deletes.len(), 31);
     assert_eq!(deletes["00"], 3);
@@ -201,6 +213,7 @@ async fn keeps_material_records_when_remote_deletion_is_unconfirmed() {
     ];
     materials
         .store
+        .images()
         .sync_materials(
             order
                 .into_iter()
@@ -211,7 +224,7 @@ async fn keeps_material_records_when_remote_deletion_is_unconfirmed() {
         .await
         .unwrap();
     materials.delete_oldest().await.unwrap();
-    let mut kept = materials.store.oldest_materials().await.unwrap();
+    let mut kept = materials.store.images().oldest_materials().await.unwrap();
     kept.sort();
     assert_eq!(kept, remaining);
     server.abort();
@@ -242,9 +255,14 @@ async fn aborts_cleanup_early_on_systemic_or_all_transient_wave_errors() {
                 (id.clone(), material(&id, n + 1))
             })
             .collect();
-        materials.store.sync_materials(images).await.unwrap();
+        materials
+            .store
+            .images()
+            .sync_materials(images)
+            .await
+            .unwrap();
         materials.delete_oldest().await.unwrap();
-        assert_eq!(materials.store.material_count().await.unwrap(), 12);
+        assert_eq!(materials.store.images().material_count().await.unwrap(), 12);
         assert_eq!(calls.load(Ordering::SeqCst), DELETE_CONCURRENCY);
         server.abort();
     }
@@ -328,7 +346,12 @@ async fn syncs_remote_list_before_full_cleanup_and_frees_ten_real_materials() {
             (id.clone(), material(&id, n + 1))
         })
         .collect();
-    materials.store.sync_materials(stale).await.unwrap();
+    materials
+        .store
+        .images()
+        .sync_materials(stale)
+        .await
+        .unwrap();
 
     let image = ImageBytes::new(Bytes::from_static(b"new-image"));
     let uploaded = materials.upload_explicit(&image, "new.png").await.unwrap();
@@ -339,7 +362,7 @@ async fn syncs_remote_list_before_full_cleanup_and_frees_ten_real_materials() {
     let expected_deleted: Vec<String> = (0..10).map(|n| format!("remote-{n:02}")).collect();
     assert_eq!(deleted, expected_deleted);
     assert_eq!(
-        materials.store.oldest_materials().await.unwrap(),
+        materials.store.images().oldest_materials().await.unwrap(),
         [
             "remote-10",
             "remote-11",
@@ -391,13 +414,18 @@ async fn skips_unconfirmed_head_items_and_deletes_concurrently_until_ten_freed()
         let id = format!("ok-{n:02}");
         images.insert(id.clone(), material(&id, 10 + n));
     }
-    materials.store.sync_materials(images).await.unwrap();
+    materials
+        .store
+        .images()
+        .sync_materials(images)
+        .await
+        .unwrap();
 
     materials.delete_oldest().await.unwrap();
     let max = max_in_flight.load(Ordering::SeqCst);
     assert!(max > 1 && max <= DELETE_CONCURRENCY, "max_in_flight={max}");
     assert_eq!(
-        materials.store.oldest_materials().await.unwrap(),
+        materials.store.images().oldest_materials().await.unwrap(),
         ["stuck-0", "stuck-1", "ok-10", "ok-11"]
     );
     server.abort();
@@ -461,7 +489,12 @@ async fn proactively_evicts_oldest_materials_at_high_watermark() {
             (id.clone(), material(&id, n + 1))
         })
         .collect();
-    materials.store.sync_materials(images).await.unwrap();
+    materials
+        .store
+        .images()
+        .sync_materials(images)
+        .await
+        .unwrap();
 
     let image = ImageBytes::new(Bytes::from_static(b"watermark-trigger"));
     materials.upload_explicit(&image, "hw.png").await.unwrap();
@@ -476,9 +509,9 @@ async fn proactively_evicts_oldest_materials_at_high_watermark() {
     })
     .await
     .expect("proactive cleanup task should finish updating local cache");
-    assert_eq!(materials.store.material_count().await.unwrap(), 85);
+    assert_eq!(materials.store.images().material_count().await.unwrap(), 85);
     assert_eq!(
-        materials.store.oldest_materials().await.unwrap()[0],
+        materials.store.images().oldest_materials().await.unwrap()[0],
         "img-10"
     );
     materials.tasks.stop().await;
@@ -502,12 +535,17 @@ async fn delete_explicit_removes_local_row_only_when_deleted_or_missing() {
     let mut images = BTreeMap::new();
     images.insert("missing".into(), material("missing", 1));
     images.insert("forbidden".into(), material("forbidden", 2));
-    materials.store.sync_materials(images).await.unwrap();
+    materials
+        .store
+        .images()
+        .sync_materials(images)
+        .await
+        .unwrap();
 
     assert!(materials.delete_explicit("missing").await.is_err());
     assert!(materials.delete_explicit("forbidden").await.is_err());
     assert_eq!(
-        materials.store.oldest_materials().await.unwrap(),
+        materials.store.images().oldest_materials().await.unwrap(),
         ["forbidden"]
     );
     server.abort();

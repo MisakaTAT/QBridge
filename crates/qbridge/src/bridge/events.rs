@@ -8,7 +8,7 @@ use super::notices::{
     translate_interaction,
 };
 use crate::{
-    bridge::{Bridge, face, unix_now},
+    bridge::{Bridge, face},
     store::{
         Error as StoreError, IdentityKind, InboundBody, MessageTransaction, passive_window,
         profile::{GroupProfileUpdate, PrivateProfileUpdate},
@@ -250,7 +250,7 @@ async fn translate_message(
     let outbox = outbox.cloned();
     let event = bridge
         .store
-        .with_message_transaction(true, unix_now(), move |messages| {
+        .with_message_transaction(true, bridge.store.now(), move |messages| {
             let RenderedInbound {
                 peer,
                 member,
@@ -794,6 +794,7 @@ async fn observe_private_message(bridge: &Bridge, message: &C2cMessage) -> Resul
     };
     bridge
         .store
+        .profiles()
         .observe_private(user, update, bridge.cache.profile_ttl_secs, time)
         .await
         .map_err(|error| format!("cannot cache the C2C sender: {error}"))
@@ -840,6 +841,7 @@ async fn observe_group_message(bridge: &Bridge, message: &GroupMessage) -> Resul
     updates.push((member, group_profile(author, Some(time))));
     bridge
         .store
+        .profiles()
         .observe_group(group, updates, bridge.cache.profile_ttl_secs, time)
         .await
         .map_err(|error| format!("cannot cache the group profiles: {error}"))

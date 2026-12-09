@@ -206,6 +206,18 @@ impl From<store::Error> for ActionError {
     }
 }
 
+impl From<store::IdentityError> for ActionError {
+    fn from(error: store::IdentityError) -> Self {
+        store::Error::from(error).into()
+    }
+}
+
+impl From<store::ReplyError> for ActionError {
+    fn from(error: store::ReplyError) -> Self {
+        store::Error::from(error).into()
+    }
+}
+
 impl From<QqError> for ActionError {
     fn from(error: QqError) -> Self {
         Self::Platform(error)

@@ -1,7 +1,7 @@
 //! 图片图源选路、按 URL 合并的尺寸探测和内存下载
 
 use super::flight::{FlightValue, Flights, ImageTasks};
-use crate::{error::ActionError, infra::unix_now, store::Store};
+use crate::{error::ActionError, store::Store};
 use bytes::Bytes;
 use md5::{Digest, Md5};
 use qbridge_qq::limits::IMAGE_DOWNLOAD_MAX_BYTES;
@@ -284,8 +284,8 @@ impl RemoteImages {
                 elapsed_ms = started.elapsed().as_millis() as u64, "image download finished");
             let body = result?;
             let image = ImageBytes::new(body);
-            if let Err(error) = state.store.save_downloaded_image(
-                key, image.md5.clone(), image.dimensions, unix_now().saturating_add(state.ttl)
+            if let Err(error) = state.store.images().save_downloaded_image(
+                key, image.md5.clone(), image.dimensions, state.store.now().saturating_add(state.ttl)
             ).await {
                 tracing::warn!(host, reason = %error, "could not cache downloaded image metadata");
             }
@@ -376,7 +376,12 @@ impl RemoteImages {
     }
 
     pub(super) async fn probe(&self, url: &str) -> Result<Option<Dimensions>, ActionError> {
-        if let Some(dimensions) = self.store.image_dimensions(url, unix_now()).await? {
+        if let Some(dimensions) = self
+            .store
+            .images()
+            .image_dimensions(url, self.store.now())
+            .await?
+        {
             tracing::debug!(
                 host = host_for_log(url),
                 cache_hit = true,
@@ -394,7 +399,11 @@ impl RemoteImages {
                 key.clone(),
                 false,
                 move || async move {
-                    if let Some(dimensions) = state.store.image_dimensions(&key, unix_now()).await?
+                    if let Some(dimensions) = state
+                        .store
+                        .images()
+                        .image_dimensions(&key, state.store.now())
+                        .await?
                     {
                         return Ok(Some(dimensions));
                     }
@@ -459,9 +468,10 @@ impl RemoteImages {
             if let Some(size) = dimensions(&prefix) {
                 drop(response);
                 drop(slot);
-                let now = unix_now();
+                let now = self.store.now();
                 if let Err(error) = self
                     .store
+                    .images()
                     .save_probed_dimensions(url.to_owned(), size, now, now.saturating_add(self.ttl))
                     .await
                 {

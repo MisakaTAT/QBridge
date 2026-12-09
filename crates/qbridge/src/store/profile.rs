@@ -1,6 +1,7 @@
 //! 私聊与群成员资料，以及 QQ 请求期间的更新保护。
 
 use super::{Error, IdentityKind, Store, database, mapping::mapping_id};
+#[cfg(test)]
 use crate::infra::unix_now;
 use qbridge_qq::{GroupOpenId, MemberOpenId, Peer, UserOpenId};
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
@@ -149,7 +150,9 @@ impl ProfileQueries {
     }
 }
 
-impl Store {
+pub(crate) struct Profiles<'a>(pub(super) &'a Store);
+
+impl Profiles<'_> {
     pub(crate) async fn observe_private(
         &self,
         user: UserOpenId,
@@ -157,30 +160,39 @@ impl Store {
         ttl: i64,
         time: i64,
     ) -> Result<(), Error> {
-        let store = self.clone();
-        self.call(move |connection| {
-            let transaction = connection
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(database)?;
-            store.ensure_mapping(&transaction, IdentityKind::User, user.as_str())?;
-            transaction
-                .execute(
-                    "UPDATE user_mapping SET seen_private=1 WHERE openid=?1 AND seen_private=0",
-                    [user.as_str()],
-                )
-                .map_err(database)?;
-            let changed = write_private(&transaction, &store.app_id, &user, &update, time, ttl)?;
-            transaction.commit().map_err(database)?;
-            if changed {
-                store
-                    .profile_queries
-                    .lock()
-                    .unwrap()
-                    .private_change(&user, None, time);
-            }
-            Ok(())
-        })
-        .await
+        let store = self.0.clone();
+        self.0
+            .call(move |connection| {
+                let transaction = connection
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
+                    .map_err(database)?;
+                store.ensure_mapping(&transaction, IdentityKind::User, user.as_str())?;
+                transaction
+                    .execute(
+                        "UPDATE user_mapping SET seen_private=1 WHERE openid=?1 AND seen_private=0",
+                        [user.as_str()],
+                    )
+                    .map_err(database)?;
+                let changed = write_private(
+                    &transaction,
+                    &store.app_id,
+                    &user,
+                    &update,
+                    time,
+                    ttl,
+                    store.now(),
+                )?;
+                transaction.commit().map_err(database)?;
+                if changed {
+                    store
+                        .profile_queries
+                        .lock()
+                        .unwrap()
+                        .private_change(&user, None, time);
+                }
+                Ok(())
+            })
+            .await
     }
 
     pub(crate) async fn private_nickname(
@@ -188,9 +200,9 @@ impl Store {
         user: &UserOpenId,
         now: i64,
     ) -> Result<Option<(i64, String)>, Error> {
-        let app_id = self.app_id.clone();
+        let app_id = self.0.app_id.clone();
         let user = user.clone();
-        let profile = self.read(move |connection| {
+        let profile = self.0.read(move |connection| {
             connection.query_row(
                 "SELECT u.onebot_id, p.nickname FROM private_profile_cache p
                  JOIN user_mapping u ON u.openid=p.user_openid
@@ -198,7 +210,7 @@ impl Store {
                 params![&*app_id, user.as_str(), now], |row| Ok((row.get(0)?, row.get(1)?)),
             ).optional().map_err(database)
         }).await?;
-        self.count_profile_lookup(profile.is_some());
+        self.0.count_profile_lookup(profile.is_some());
         Ok(profile)
     }
 
@@ -207,45 +219,46 @@ impl Store {
         peer: &Peer,
         openid: &str,
     ) -> Result<Option<String>, Error> {
-        let app_id = self.app_id.clone();
+        let app_id = self.0.app_id.clone();
         let peer = peer.clone();
         let openid = openid.to_owned();
-        self.read(move |connection| {
-            let names = |row: &Row<'_>| {
-                Ok((
-                    row.get::<_, Option<String>>(0)?,
-                    row.get::<_, Option<String>>(1)?,
-                ))
-            };
-            let names = match &peer {
-                Peer::Group(group) => connection.query_row(
-                    "SELECT card, nickname FROM group_profile_cache
+        self.0
+            .read(move |connection| {
+                let names = |row: &Row<'_>| {
+                    Ok((
+                        row.get::<_, Option<String>>(0)?,
+                        row.get::<_, Option<String>>(1)?,
+                    ))
+                };
+                let names = match &peer {
+                    Peer::Group(group) => connection.query_row(
+                        "SELECT card, nickname FROM group_profile_cache
                      WHERE app_id=?1 AND group_openid=?2 AND user_openid=?3",
-                    params![&*app_id, group.as_str(), openid],
-                    names,
-                ),
-                Peer::User(_) => connection.query_row(
-                    "SELECT NULL, nickname FROM private_profile_cache
+                        params![&*app_id, group.as_str(), openid],
+                        names,
+                    ),
+                    Peer::User(_) => connection.query_row(
+                        "SELECT NULL, nickname FROM private_profile_cache
                      WHERE app_id=?1 AND user_openid=?2",
-                    params![&*app_id, openid],
-                    names,
-                ),
-            }
-            .optional()
-            .map_err(database)?;
-            Ok(names.and_then(|(card, nickname)| {
-                [card, nickname]
-                    .into_iter()
-                    .flatten()
-                    .find(|name| !name.trim().is_empty())
-            }))
-        })
-        .await
+                        params![&*app_id, openid],
+                        names,
+                    ),
+                }
+                .optional()
+                .map_err(database)?;
+                Ok(names.and_then(|(card, nickname)| {
+                    [card, nickname]
+                        .into_iter()
+                        .flatten()
+                        .find(|name| !name.trim().is_empty())
+                }))
+            })
+            .await
     }
 
     pub(crate) async fn private_friends(&self, now: i64) -> Result<Vec<(i64, String)>, Error> {
-        let app_id = self.app_id.clone();
-        self.read(move |connection| {
+        let app_id = self.0.app_id.clone();
+        self.0.read(move |connection| {
             let mut statement = connection.prepare_cached(
                 "SELECT u.onebot_id, COALESCE(p.nickname, '') FROM user_mapping u
                  LEFT JOIN private_profile_cache p ON p.app_id=?1 AND p.user_openid=u.openid AND p.expires_at>?2
@@ -257,8 +270,10 @@ impl Store {
     }
 
     pub(crate) async fn start_profile_query(&self, peer: Peer) -> Result<ProfileQuery, Error> {
-        let store = self.clone();
-        self.call(move |_| Ok(store.track_query(peer, None))).await
+        let store = self.0.clone();
+        self.0
+            .call(move |_| Ok(store.track_query(peer, None)))
+            .await
     }
 
     pub(crate) async fn finish_private_query(
@@ -267,45 +282,47 @@ impl Store {
         update: PrivateProfileUpdate,
         ttl: i64,
     ) -> Result<(i64, String), Error> {
-        let store = self.clone();
-        self.call(move |connection| {
-            let pending = query.take();
-            let Peer::User(user) = pending.peer else {
-                return Err(Error::InvalidConfig);
-            };
-            let transaction = connection
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(database)?;
-            let changed = !pending.superseded
-                && write_private(
-                    &transaction,
-                    &store.app_id,
-                    &user,
-                    &update,
-                    query.started_at,
-                    ttl,
-                )?;
-            let profile = transaction
-                .query_row(
-                    "SELECT u.onebot_id, COALESCE(p.nickname, '') FROM user_mapping u
+        let store = self.0.clone();
+        self.0
+            .call(move |connection| {
+                let pending = query.take();
+                let Peer::User(user) = pending.peer else {
+                    return Err(Error::InvalidConfig);
+                };
+                let transaction = connection
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
+                    .map_err(database)?;
+                let changed = !pending.superseded
+                    && write_private(
+                        &transaction,
+                        &store.app_id,
+                        &user,
+                        &update,
+                        query.started_at,
+                        ttl,
+                        store.now(),
+                    )?;
+                let profile = transaction
+                    .query_row(
+                        "SELECT u.onebot_id, COALESCE(p.nickname, '') FROM user_mapping u
                  LEFT JOIN private_profile_cache p ON p.app_id=?1 AND p.user_openid=u.openid
                    AND (p.expires_at>?3 OR ?4)
                  WHERE u.openid=?2",
-                    params![&*store.app_id, user.as_str(), unix_now(), changed],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
-                )
-                .map_err(database)?;
-            transaction.commit().map_err(database)?;
-            if changed {
-                store.profile_queries.lock().unwrap().private_change(
-                    &user,
-                    Some(query.id),
-                    query.started_at,
-                );
-            }
-            Ok(profile)
-        })
-        .await
+                        params![&*store.app_id, user.as_str(), store.now(), changed],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )
+                    .map_err(database)?;
+                transaction.commit().map_err(database)?;
+                if changed {
+                    store.profile_queries.lock().unwrap().private_change(
+                        &user,
+                        Some(query.id),
+                        query.started_at,
+                    );
+                }
+                Ok(profile)
+            })
+            .await
     }
 
     pub(crate) async fn observe_group(
@@ -315,36 +332,39 @@ impl Store {
         ttl: i64,
         time: i64,
     ) -> Result<(), Error> {
-        let store = self.clone();
-        self.call(move |connection| {
-            let transaction = connection
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(database)?;
-            store.ensure_mapping(&transaction, IdentityKind::Group, group.as_str())?;
-            let mut changed = Vec::new();
-            for (member, update) in updates {
-                store.ensure_mapping(&transaction, IdentityKind::User, member.as_str())?;
-                if write_group(
-                    &transaction,
-                    &store.app_id,
-                    &group,
-                    &member,
-                    &update,
-                    time,
-                    ttl,
-                )? {
-                    changed.push(String::from(member));
+        let store = self.0.clone();
+        self.0
+            .call(move |connection| {
+                let transaction = connection
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
+                    .map_err(database)?;
+                store.ensure_mapping(&transaction, IdentityKind::Group, group.as_str())?;
+                let mut changed = Vec::new();
+                for (member, update) in updates {
+                    store.ensure_mapping(&transaction, IdentityKind::User, member.as_str())?;
+                    if write_group(
+                        &transaction,
+                        &store.app_id,
+                        &group,
+                        &member,
+                        &update,
+                        time,
+                        ttl,
+                    )? {
+                        changed.push(String::from(member));
+                    }
                 }
-            }
-            transaction.commit().map_err(database)?;
-            store
-                .profile_queries
-                .lock()
-                .unwrap()
-                .group_changes(&group, None, &changed, &[], false);
-            Ok(())
-        })
-        .await
+                transaction.commit().map_err(database)?;
+                store.profile_queries.lock().unwrap().group_changes(
+                    &group,
+                    None,
+                    &changed,
+                    &[],
+                    false,
+                );
+                Ok(())
+            })
+            .await
     }
 
     pub(crate) async fn remove_group_profiles(
@@ -352,33 +372,34 @@ impl Store {
         group: GroupOpenId,
         member: Option<MemberOpenId>,
     ) -> Result<(), Error> {
-        let store = self.clone();
-        self.call(move |connection| {
-            if let Some(member) = member {
-                delete_group_member(connection, &store.app_id, &group, member.as_str())?;
-                store.profile_queries.lock().unwrap().group_changes(
-                    &group,
-                    None,
-                    &[],
-                    &[member.into()],
-                    false,
-                );
-            } else {
-                connection
-                    .execute(
-                        "DELETE FROM group_profile_cache WHERE app_id=?1 AND group_openid=?2",
-                        params![&*store.app_id, group.as_str()],
-                    )
-                    .map_err(database)?;
-                for pending in store.profile_queries.lock().unwrap().active.values_mut() {
-                    if matches!(&pending.peer, Peer::Group(peer) if peer == &group) {
-                        pending.group_left = true;
+        let store = self.0.clone();
+        self.0
+            .call(move |connection| {
+                if let Some(member) = member {
+                    delete_group_member(connection, &store.app_id, &group, member.as_str())?;
+                    store.profile_queries.lock().unwrap().group_changes(
+                        &group,
+                        None,
+                        &[],
+                        &[member.into()],
+                        false,
+                    );
+                } else {
+                    connection
+                        .execute(
+                            "DELETE FROM group_profile_cache WHERE app_id=?1 AND group_openid=?2",
+                            params![&*store.app_id, group.as_str()],
+                        )
+                        .map_err(database)?;
+                    for pending in store.profile_queries.lock().unwrap().active.values_mut() {
+                        if matches!(&pending.peer, Peer::Group(peer) if peer == &group) {
+                            pending.group_left = true;
+                        }
                     }
                 }
-            }
-            Ok(())
-        })
-        .await
+                Ok(())
+            })
+            .await
     }
 
     pub(crate) async fn start_group_member_query(
@@ -387,24 +408,25 @@ impl Store {
         member: MemberOpenId,
         read_cache: bool,
     ) -> Result<(ProfileQuery, Option<GroupMemberProfile>), Error> {
-        let store = self.clone();
-        self.call(move |connection| {
-            let cached = if read_cache {
-                read_group_member(connection, &store.app_id, &group, &member)?
-            } else {
-                None
-            };
-            let query = store.track_query(Peer::Group(group), Some(member));
-            if read_cache {
-                store.count_profile_lookup(
-                    cached
-                        .as_ref()
-                        .is_some_and(|row| row.expires_at > query.started_at),
-                );
-            }
-            Ok((query, cached))
-        })
-        .await
+        let store = self.0.clone();
+        self.0
+            .call(move |connection| {
+                let cached = if read_cache {
+                    read_group_member(connection, &store.app_id, &group, &member)?
+                } else {
+                    None
+                };
+                let query = store.track_query(Peer::Group(group), Some(member));
+                if read_cache {
+                    store.count_profile_lookup(
+                        cached
+                            .as_ref()
+                            .is_some_and(|row| row.expires_at > query.started_at),
+                    );
+                }
+                Ok((query, cached))
+            })
+            .await
     }
 
     pub(crate) async fn group_member_fallback(
@@ -413,31 +435,32 @@ impl Store {
         cached: Option<GroupMemberProfile>,
         no_cache: bool,
     ) -> Result<Option<GroupMemberProfile>, Error> {
-        let app_id = self.app_id.clone();
-        self.call(move |connection| {
-            let pending = query.take();
-            let (Peer::Group(group), Some(member)) = (pending.peer, pending.member) else {
-                return Err(Error::InvalidConfig);
-            };
-            if pending.group_left {
-                return Ok(None);
-            }
-            if no_cache {
-                return read_group_member(connection, &app_id, &group, &member);
-            }
-            if pending.removed {
-                return Ok(None);
-            }
-            if let Some(mut row) = cached {
-                row.group_id = mapping_id(connection, IdentityKind::Group, group.as_str())?
-                    .ok_or(Error::UnknownTarget)?;
-                row.user_id = mapping_id(connection, IdentityKind::User, member.as_str())?
-                    .ok_or(Error::UnknownTarget)?;
-                return Ok(Some(row));
-            }
-            Ok(None)
-        })
-        .await
+        let app_id = self.0.app_id.clone();
+        self.0
+            .call(move |connection| {
+                let pending = query.take();
+                let (Peer::Group(group), Some(member)) = (pending.peer, pending.member) else {
+                    return Err(Error::InvalidConfig);
+                };
+                if pending.group_left {
+                    return Ok(None);
+                }
+                if no_cache {
+                    return read_group_member(connection, &app_id, &group, &member);
+                }
+                if pending.removed {
+                    return Ok(None);
+                }
+                if let Some(mut row) = cached {
+                    row.group_id = mapping_id(connection, IdentityKind::Group, group.as_str())?
+                        .ok_or(Error::UnknownTarget)?;
+                    row.user_id = mapping_id(connection, IdentityKind::User, member.as_str())?
+                        .ok_or(Error::UnknownTarget)?;
+                    return Ok(Some(row));
+                }
+                Ok(None)
+            })
+            .await
     }
 
     pub(crate) async fn finish_group_member_query(
@@ -446,43 +469,44 @@ impl Store {
         update: GroupProfileUpdate,
         ttl: i64,
     ) -> Result<GroupMemberProfile, Error> {
-        let store = self.clone();
-        self.call(move |connection| {
-            let pending = query.take();
-            let (Peer::Group(group), Some(member)) = (pending.peer, pending.member) else {
-                return Err(Error::InvalidConfig);
-            };
-            if pending.group_left {
-                return Err(Error::UnknownTarget);
-            }
-            let transaction = connection
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(database)?;
-            let changed = !pending.superseded
-                && !pending.protected.contains(member.as_str())
-                && write_group(
-                    &transaction,
-                    &store.app_id,
-                    &group,
-                    &member,
-                    &update,
-                    query.started_at,
-                    ttl,
-                )?;
-            let row = read_group_member(&transaction, &store.app_id, &group, &member)?;
-            transaction.commit().map_err(database)?;
-            if changed {
-                store.profile_queries.lock().unwrap().group_changes(
-                    &group,
-                    Some(query.id),
-                    &[member.into()],
-                    &[],
-                    false,
-                );
-            }
-            row.ok_or(Error::UnknownTarget)
-        })
-        .await
+        let store = self.0.clone();
+        self.0
+            .call(move |connection| {
+                let pending = query.take();
+                let (Peer::Group(group), Some(member)) = (pending.peer, pending.member) else {
+                    return Err(Error::InvalidConfig);
+                };
+                if pending.group_left {
+                    return Err(Error::UnknownTarget);
+                }
+                let transaction = connection
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
+                    .map_err(database)?;
+                let changed = !pending.superseded
+                    && !pending.protected.contains(member.as_str())
+                    && write_group(
+                        &transaction,
+                        &store.app_id,
+                        &group,
+                        &member,
+                        &update,
+                        query.started_at,
+                        ttl,
+                    )?;
+                let row = read_group_member(&transaction, &store.app_id, &group, &member)?;
+                transaction.commit().map_err(database)?;
+                if changed {
+                    store.profile_queries.lock().unwrap().group_changes(
+                        &group,
+                        Some(query.id),
+                        &[member.into()],
+                        &[],
+                        false,
+                    );
+                }
+                row.ok_or(Error::UnknownTarget)
+            })
+            .await
     }
 
     pub(crate) async fn finish_group_members_query(
@@ -492,85 +516,88 @@ impl Store {
         ttl: i64,
         complete: bool,
     ) -> Result<Vec<GroupMemberProfile>, Error> {
-        let store = self.clone();
-        self.call(move |connection| {
-            let pending = query.take();
-            let Peer::Group(group) = pending.peer else {
-                return Err(Error::InvalidConfig);
-            };
-            if pending.group_left {
-                return Ok(Vec::new());
-            }
-            if !complete && (updates.is_empty() || pending.superseded) {
-                return read_group_members(connection, &store.app_id, &group);
-            }
+        let store = self.0.clone();
+        self.0
+            .call(move |connection| {
+                let pending = query.take();
+                let Peer::Group(group) = pending.peer else {
+                    return Err(Error::InvalidConfig);
+                };
+                if pending.group_left {
+                    return Ok(Vec::new());
+                }
+                if !complete && (updates.is_empty() || pending.superseded) {
+                    return read_group_members(connection, &store.app_id, &group);
+                }
 
-            let transaction = connection
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(database)?;
-            let mut changed = Vec::new();
-            if !pending.superseded {
-                for (member, update) in &updates {
-                    if pending.protected.contains(member.as_str()) {
-                        continue;
-                    }
-                    store.ensure_mapping(&transaction, IdentityKind::User, member.as_str())?;
-                    if write_group(
-                        &transaction,
-                        &store.app_id,
-                        &group,
-                        member,
-                        update,
-                        query.started_at,
-                        ttl,
-                    )? {
-                        changed.push(member.as_str().to_owned());
-                    }
-                }
-            }
-            let mut rows = read_group_members(&transaction, &store.app_id, &group)?;
-            let mut removed = Vec::new();
-            if complete && !pending.superseded {
-                let present: HashSet<_> =
-                    updates.iter().map(|(member, _)| member.as_str()).collect();
-                for row in &rows {
-                    if !present.contains(row.openid.as_str())
-                        && !pending.protected.contains(&row.openid)
-                        && row.updated_at <= query.started_at
-                    {
-                        delete_group_member(&transaction, &store.app_id, &group, &row.openid)?;
-                        removed.push(row.openid.clone());
+                let transaction = connection
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
+                    .map_err(database)?;
+                let mut changed = Vec::new();
+                if !pending.superseded {
+                    for (member, update) in &updates {
+                        if pending.protected.contains(member.as_str()) {
+                            continue;
+                        }
+                        store.ensure_mapping(&transaction, IdentityKind::User, member.as_str())?;
+                        if write_group(
+                            &transaction,
+                            &store.app_id,
+                            &group,
+                            member,
+                            update,
+                            query.started_at,
+                            ttl,
+                        )? {
+                            changed.push(member.as_str().to_owned());
+                        }
                     }
                 }
-            }
-            transaction.commit().map_err(database)?;
-            store.profile_queries.lock().unwrap().group_changes(
-                &group,
-                Some(query.id),
-                &changed,
-                &removed,
-                complete && !pending.superseded,
-            );
-            if complete {
-                let mut by_openid: HashMap<_, _> = rows
-                    .drain(..)
-                    .map(|row| (row.openid.clone(), row))
-                    .collect();
-                rows.extend(
-                    updates
-                        .into_iter()
-                        .filter_map(|(member, _)| by_openid.remove(member.as_str())),
+                let mut rows = read_group_members(&transaction, &store.app_id, &group)?;
+                let mut removed = Vec::new();
+                if complete && !pending.superseded {
+                    let present: HashSet<_> =
+                        updates.iter().map(|(member, _)| member.as_str()).collect();
+                    for row in &rows {
+                        if !present.contains(row.openid.as_str())
+                            && !pending.protected.contains(&row.openid)
+                            && row.updated_at <= query.started_at
+                        {
+                            delete_group_member(&transaction, &store.app_id, &group, &row.openid)?;
+                            removed.push(row.openid.clone());
+                        }
+                    }
+                }
+                transaction.commit().map_err(database)?;
+                store.profile_queries.lock().unwrap().group_changes(
+                    &group,
+                    Some(query.id),
+                    &changed,
+                    &removed,
+                    complete && !pending.superseded,
                 );
-            }
-            Ok(rows)
-        })
-        .await
+                if complete {
+                    let mut by_openid: HashMap<_, _> = rows
+                        .drain(..)
+                        .map(|row| (row.openid.clone(), row))
+                        .collect();
+                    rows.extend(
+                        updates
+                            .into_iter()
+                            .filter_map(|(member, _)| by_openid.remove(member.as_str())),
+                    );
+                }
+                Ok(rows)
+            })
+            .await
     }
+}
 
+impl Store {
     fn track_query(&self, peer: Peer, member: Option<MemberOpenId>) -> ProfileQuery {
         let mut queries = self.profile_queries.lock().unwrap();
         let id = queries.next_id;
-        let started_at = unix_now();
+        let started_at = self.now();
         queries.next_id += 1;
         queries.active.insert(
             id,
@@ -618,6 +645,7 @@ fn write_private(
     update: &PrivateProfileUpdate,
     time: i64,
     ttl: i64,
+    now: i64,
 ) -> Result<bool, Error> {
     let nickname = nonempty(&update.nickname);
     let avatar = nonempty(&update.avatar_url);
@@ -643,7 +671,7 @@ fn write_private(
            updated_at=excluded.updated_at, expires_at=excluded.expires_at
          WHERE excluded.updated_at>=private_profile_cache.updated_at",
     ).map_err(database)?.execute(params![app_id, user.as_str(), nickname, avatar, union, update.is_bot,
-        update.allow_proactive_msg, time, time.saturating_add(ttl), unix_now()]).map_err(database)?;
+        update.allow_proactive_msg, time, time.saturating_add(ttl), now]).map_err(database)?;
     Ok(changed != 0)
 }
 

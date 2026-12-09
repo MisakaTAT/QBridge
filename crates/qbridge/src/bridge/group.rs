@@ -21,7 +21,11 @@ pub async fn info(bridge: &Bridge, request: GetGroupInfo) -> Result<Value, Actio
     let openid = group_openid(bridge, request.group_id).await?;
     let info = bridge.qq.group_info(&openid).await?;
     let count = info.group_member_num;
-    let group_id = bridge.store.number(&Peer::Group(openid)).await?;
+    let group_id = bridge
+        .store
+        .identities()
+        .number(&Peer::Group(openid))
+        .await?;
     let mut result = json!({
         "group_id": group_id,
         "group_name": info.group_name,
@@ -38,6 +42,7 @@ pub async fn member(bridge: &Bridge, request: GetGroupMemberInfo) -> Result<Valu
     let member = member_openid(bridge, request.user_id).await?;
     let (query, cached) = bridge
         .store
+        .profiles()
         .start_group_member_query(group.clone(), member.clone(), !request.no_cache)
         .await?;
     let cached = match cached {
@@ -48,6 +53,7 @@ pub async fn member(bridge: &Bridge, request: GetGroupMemberInfo) -> Result<Valu
         Ok(info) => {
             bridge
                 .store
+                .profiles()
                 .finish_group_member_query(
                     query,
                     member_update(info),
@@ -57,6 +63,7 @@ pub async fn member(bridge: &Bridge, request: GetGroupMemberInfo) -> Result<Valu
         }
         Err(error) => bridge
             .store
+            .profiles()
             .group_member_fallback(query, cached, request.no_cache)
             .await?
             .ok_or(error)?,
@@ -68,6 +75,7 @@ pub async fn members(bridge: &Bridge, request: GetGroupMemberList) -> Result<Val
     let group = group_openid(bridge, request.group_id).await?;
     let query = bridge
         .store
+        .profiles()
         .start_profile_query(Peer::Group(group.clone()))
         .await?;
     let mut updates = Vec::new();
@@ -99,6 +107,7 @@ pub async fn members(bridge: &Bridge, request: GetGroupMemberList) -> Result<Val
     };
     let profiles = bridge
         .store
+        .profiles()
         .finish_group_members_query(query, updates, bridge.cache.profile_ttl_secs, complete)
         .await?;
     Ok(Value::Array(
@@ -231,6 +240,7 @@ pub(super) async fn group_openid(
 ) -> Result<GroupOpenId, ActionError> {
     let openid = bridge
         .store
+        .identities()
         .openid(IdentityKind::Group, group_id)
         .await?
         .ok_or(ActionError::NotFound(NotFoundKind::UnknownTarget))?;
@@ -243,6 +253,7 @@ pub(super) async fn member_openid(
 ) -> Result<MemberOpenId, ActionError> {
     let openid = bridge
         .store
+        .identities()
         .openid(IdentityKind::User, user_id)
         .await?
         .ok_or(ActionError::NotFound(NotFoundKind::UnknownTarget))?;

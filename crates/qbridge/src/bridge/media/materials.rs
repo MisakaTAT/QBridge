@@ -6,7 +6,6 @@ use super::{
 };
 use crate::{
     error::ActionError,
-    infra::unix_now,
     store::{Store, images::MaterialImage},
 };
 use bytes::Bytes;
@@ -129,7 +128,7 @@ impl Materials {
             cursor = Some(result.next_cursor);
         }
         let count = images.len();
-        self.store.sync_materials(images).await?;
+        self.store.images().sync_materials(images).await?;
         Ok(count)
     }
 
@@ -139,7 +138,12 @@ impl Materials {
         file_name: &str,
     ) -> Result<String, ActionError> {
         check_size(&image.bytes)?;
-        if let Some(url) = self.store.material_url(&image.md5, unix_now()).await? {
+        if let Some(url) = self
+            .store
+            .images()
+            .material_url(&image.md5, self.store.now())
+            .await?
+        {
             tracing::debug!(cache_hit = true, "material image");
             return Ok(url);
         }
@@ -156,7 +160,12 @@ impl Materials {
                 false,
                 move || async move {
                     let permit = state.maintenance.read().await;
-                    if let Some(url) = state.store.material_url(&md5, unix_now()).await? {
+                    if let Some(url) = state
+                        .store
+                        .images()
+                        .material_url(&md5, state.store.now())
+                        .await?
+                    {
                         return Ok(url);
                     }
                     Ok(state.upload(permit, &bytes, &md5, &file_name).await?.url)
@@ -246,13 +255,18 @@ impl Materials {
         let image = MaterialImage {
             image_id: uploaded.image_id.clone(),
             url: uploaded.url.clone(),
-            expires_at: unix_now().saturating_add(ttl),
+            expires_at: self.store.now().saturating_add(ttl),
         };
-        if let Err(error) = self.store.save_material(image, md5.to_owned()).await {
+        if let Err(error) = self
+            .store
+            .images()
+            .save_material(image, md5.to_owned())
+            .await
+        {
             tracing::warn!(image_id = uploaded.image_id, reason = %error, "could not cache uploaded material");
             return false;
         }
-        match self.store.material_count().await {
+        match self.store.images().material_count().await {
             Ok(count) => count >= PROACTIVE_EVICT_THRESHOLD,
             Err(error) => {
                 tracing::warn!(reason = %error, "could not count cached materials after upload");
@@ -290,7 +304,7 @@ impl Materials {
 
     async fn run_proactive_cleanup(&self) {
         let _maintenance = self.maintenance.write().await;
-        let count = match self.store.material_count().await {
+        let count = match self.store.images().material_count().await {
             Ok(count) => count,
             Err(error) => {
                 tracing::warn!(
@@ -369,6 +383,7 @@ impl Materials {
             let wave_size = remaining.min(DELETE_CONCURRENCY);
             let candidates = self
                 .store
+                .images()
                 .oldest_materials_after(cursor.clone(), wave_size)
                 .await?;
             if candidates.is_empty() {
@@ -398,7 +413,7 @@ impl Materials {
                     Err(error) => error.is_media_image_missing(),
                 };
                 if remove_local {
-                    self.store.delete_material(id.clone()).await?;
+                    self.store.images().delete_material(id.clone()).await?;
                     wave_progress = true;
                 }
                 match result {
@@ -472,12 +487,13 @@ impl Materials {
         let _permit = self.maintenance.write().await;
         match self.delete_remote(id).await {
             Ok(()) => {
-                self.store.delete_material(id.to_owned()).await?;
+                self.store.images().delete_material(id.to_owned()).await?;
                 Ok(())
             }
             Err(error) => {
                 if error.is_media_image_missing()
-                    && let Err(store_error) = self.store.delete_material(id.to_owned()).await
+                    && let Err(store_error) =
+                        self.store.images().delete_material(id.to_owned()).await
                 {
                     tracing::warn!(
                         image_id = id,
@@ -494,10 +510,11 @@ impl Materials {
         if urls.is_empty() {
             return;
         }
-        let used_at = unix_now();
+        let used_at = self.store.now();
         let _permit = self.maintenance.read().await;
         if let Err(error) = self
             .store
+            .images()
             .extend_materials(urls, used_at.saturating_add(MATERIAL_TTL))
             .await
         {
