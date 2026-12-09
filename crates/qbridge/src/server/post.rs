@@ -1,6 +1,6 @@
 //! HTTP POST 上报：每个目标一个有界队列，失败最多重试 3 次。
 
-use super::{Hub, OUTBOX_POLL, PostTargetConfig};
+use super::{Hub, OUTBOX_BATCH, OUTBOX_POLL, PostTargetConfig};
 use hmac::{Hmac, Mac};
 use serde_json::Value;
 use sha1::Sha1;
@@ -40,27 +40,18 @@ pub fn spawn(
             }
             let mut retry_poll = false;
             let pending = if let (Some(outbox), Some(destination)) = (&outbox, &destination) {
-                match outbox.next(destination.clone()).await {
+                match outbox.pending(destination.clone(), OUTBOX_BATCH).await {
                     Ok(pending) => pending,
                     Err(error) => {
                         retry_poll = true;
                         tracing::warn!(target = index, reason = %error, "could not read POST message outbox");
-                        None
+                        Vec::new()
                     }
                 }
             } else {
-                None
+                Vec::new()
             };
-            let (delivery, id) = if let Some((id, payload)) = pending {
-                let value = match serde_json::from_str(&payload) {
-                    Ok(value) => value,
-                    Err(error) => {
-                        tracing::error!(message_id = id, reason = %error, "invalid POST message outbox record");
-                        Value::Null
-                    }
-                };
-                (Delivery { text: payload.into(), value: Arc::new(value) }, Some(id))
-            } else {
+            if pending.is_empty() {
                 let delivery = tokio::select! {
                     _ = cancel.cancelled() => break,
                     delivery = receiver.recv() => {
@@ -73,68 +64,111 @@ pub fn spawn(
                     }, if changed.is_some() => continue,
                     _ = tokio::time::sleep(OUTBOX_POLL), if retry_poll => continue,
                 };
-                (delivery, None)
-            };
-            let Some(hub) = weak.upgrade() else { break };
-
-            let mut operation = None;
-            for attempt in 0..MAX_ATTEMPTS {
-                if attempt > 0 {
-                    let delay = Duration::from_secs(1 << (attempt - 1));
+                let Some(hub) = weak.upgrade() else { break };
+                if let Ok(Some(operation)) = send_with_retry(&hub, &config, &delivery, index).await {
                     tokio::select! {
-                        _ = cancel.cancelled() => return,
-                        _ = tokio::time::sleep(delay) => {}
+                        _ = cancel.cancelled() => break,
+                        () = hub.quick_operation(&delivery.value, &operation) => {}
                     }
                 }
-                let result = tokio::select! {
-                    _ = cancel.cancelled() => return,
-                    result = deliver(&hub, &config, &delivery) => result,
+                continue;
+            }
+
+            let Some(hub) = weak.upgrade() else { break };
+            let Some((outbox, destination)) = outbox.as_ref().zip(destination.as_ref()) else { break };
+            let mut completed = Vec::with_capacity(pending.len());
+            for (id, payload) in pending {
+                let value = serde_json::from_str(&payload).unwrap_or_else(|error| {
+                    tracing::error!(message_id = id, reason = %error, "invalid POST message outbox record");
+                    Value::Null
+                });
+                let delivery = Delivery { text: payload.into(), value: Arc::new(value) };
+                let Ok(operation) = send_with_retry(&hub, &config, &delivery, index).await else {
+                    break;
                 };
-                match result {
-                    Ok(value) => {
-                        operation = value;
-                        break;
+                completed.push(id);
+                if let Some(operation) = operation {
+                    if !complete(outbox.as_ref(), destination, &mut completed, &cancel).await {
+                        return;
                     }
-                    Err(reason) if attempt + 1 == MAX_ATTEMPTS => {
-                        hub.post_retry_exhausted.fetch_add(1, Ordering::Relaxed);
-                        tracing::warn!(
-                            target = index,
-                            attempts = MAX_ATTEMPTS,
-                            reason,
-                            "HTTP POST delivery failed and was dropped"
-                        );
-                    }
-                    Err(reason) => {
-                        tracing::debug!(
-                            target = index,
-                            attempt = attempt + 1,
-                            reason,
-                            "HTTP POST delivery attempt failed"
-                        );
+                    tokio::select! {
+                        _ = cancel.cancelled() => break,
+                        () = hub.quick_operation(&delivery.value, &operation) => {}
                     }
                 }
             }
-            if let (Some(outbox), Some(destination), Some(id)) = (&outbox, &destination, id)
-                && let Err(error) = outbox.complete(destination.clone(), id).await
-            {
-                tracing::warn!(target = index, message_id = id, reason = %error, "could not complete POST message delivery");
-                tokio::select! {
-                    _ = cancel.cancelled() => break,
-                    _ = tokio::time::sleep(OUTBOX_POLL) => continue,
-                }
-            }
-            if let Some(operation) = operation {
-                tokio::select! {
-                    _ = cancel.cancelled() => return,
-                    () = hub.quick_operation(&delivery.value, &operation) => {}
-                }
+            if !complete(outbox.as_ref(), destination, &mut completed, &cancel).await {
+                break;
             }
         }
     });
 }
 
+async fn complete(
+    outbox: &dyn crate::infra::OutboxStore,
+    destination: &str,
+    completed: &mut Vec<i32>,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> bool {
+    while !completed.is_empty() {
+        match outbox.complete(destination.to_owned(), completed).await {
+            Ok(()) => completed.clear(),
+            Err(error) => {
+                tracing::warn!(reason = %error, "could not complete POST message delivery");
+                tokio::select! {
+                    _ = cancel.cancelled() => return false,
+                    _ = tokio::time::sleep(OUTBOX_POLL) => {}
+                }
+            }
+        }
+    }
+    true
+}
+
+async fn send_with_retry(
+    hub: &Hub,
+    config: &PostTargetConfig,
+    delivery: &Delivery,
+    index: usize,
+) -> Result<Option<Value>, ()> {
+    let cancel = hub.cancellation();
+    for attempt in 0..MAX_ATTEMPTS {
+        if attempt > 0 {
+            let delay = Duration::from_secs(1 << (attempt - 1));
+            tokio::select! {
+                _ = cancel.cancelled() => return Err(()),
+                _ = tokio::time::sleep(delay) => {}
+            }
+        }
+        let result = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(()),
+            result = deliver(hub, config, delivery) => result,
+        };
+        match result {
+            Ok(value) => return Ok(value),
+            Err(reason) if attempt + 1 == MAX_ATTEMPTS => {
+                hub.post_retry_exhausted.fetch_add(1, Ordering::Relaxed);
+                tracing::warn!(
+                    target = index,
+                    attempts = MAX_ATTEMPTS,
+                    reason,
+                    "HTTP POST delivery failed and was dropped"
+                );
+            }
+            Err(reason) => tracing::debug!(
+                target = index,
+                attempt = attempt + 1,
+                reason,
+                "HTTP POST delivery attempt failed"
+            ),
+        }
+    }
+    Ok(None)
+}
+
 async fn deliver(
-    hub: &Arc<Hub>,
+    hub: &Hub,
     config: &PostTargetConfig,
     delivery: &Delivery,
 ) -> Result<Option<Value>, String> {

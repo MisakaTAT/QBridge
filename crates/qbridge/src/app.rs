@@ -6,7 +6,7 @@ use crate::{
     error::ActionError,
     logging::Logging,
     server::{self, ActionOutcome, CallContext, Handler, Hub, HubOptions, reverse::ReverseConfig},
-    store::{CustomMappings, Store},
+    store::{CustomMappings, Outbox, Store},
     web::RuntimeState,
 };
 use async_trait::async_trait;
@@ -332,8 +332,13 @@ impl Handler for AppHandler {
         self.bridge.self_id()
     }
 
-    fn should_mention_sender(&self, reply: &qbridge_ob11::Message) -> bool {
-        crate::bridge::send::should_mention_sender(reply)
+    fn expand_quick_operation(
+        &self,
+        context: &serde_json::Map<String, Value>,
+        operation: &serde_json::Map<String, Value>,
+    ) -> Result<Vec<qbridge_ob11::quick_operation::ExpandedAction>, qbridge_ob11::action::ParseError>
+    {
+        self.bridge.expand_quick_operation(context, operation)
     }
 
     async fn post_message_operation(
@@ -434,29 +439,40 @@ async fn run_once(
         bridge: bridge.clone(),
         restart: restart_tx,
     });
-    let hub = Hub::with_store(
-        handler,
-        HubOptions {
-            message_format: config.message_format,
-            access_token: config.access_token.clone(),
-            max_body_bytes: config.limits.max_body_bytes,
-            max_ws_bytes: config.limits.max_ws_bytes,
-            queue_capacity: config.limits.queue_capacity,
-            rate_limit: config.limits.rate_limit,
-            heartbeat_ms: config.heartbeat_ms,
-            online: online.clone(),
-            http_posts: config
-                .http_post
-                .iter()
-                .map(|target| target.target())
-                .collect(),
-        },
+    let options = HubOptions {
+        message_format: config.message_format,
+        access_token: config.access_token.clone(),
+        max_body_bytes: config.limits.max_body_bytes,
+        max_ws_bytes: config.limits.max_ws_bytes,
+        queue_capacity: config.limits.queue_capacity,
+        rate_limit: config.limits.rate_limit,
+        heartbeat_ms: config.heartbeat_ms,
+        online: online.clone(),
+        http_posts: config
+            .http_post
+            .iter()
+            .map(|target| target.target())
+            .collect(),
+    };
+    let websocket = config.forward_ws_bind.is_some()
+        || config
+            .reverse_ws
+            .iter()
+            .any(|target| target.role.accepts_events());
+    let outbox = Outbox::for_delivery(
         store.clone(),
-        config.forward_ws_bind.is_some()
-            || config
-                .reverse_ws
-                .iter()
-                .any(|target| target.role.accepts_events()),
+        options.message_format,
+        options.http_posts.iter().map(|target| &target.url),
+        websocket,
+    )
+    .map(Arc::new);
+    let hub = Hub::with_outbox(
+        handler,
+        options,
+        outbox
+            .clone()
+            .map(|outbox| outbox as Arc<dyn crate::infra::OutboxStore>),
+        websocket,
     );
     // 仅在加载并应用映射表与切换 Web 运行态的短临界区内持有配置写锁，
     // 避免端口绑定与事件源初始化阻塞 Web 面板写入操作，同时保证映射文件与数据库一致。
@@ -515,7 +531,7 @@ async fn run_once(
     let capacity = config.limits.queue_capacity;
     let source_task = tokio::spawn(async move {
         let hub_cancel = pump_hub.cancellation();
-        let pump = pump::pump(source, pump_bridge, &pump_hub, capacity);
+        let pump = pump::pump(source, pump_bridge, &pump_hub, outbox.as_deref(), capacity);
         tokio::select! {
             _ = pump_cancel.cancelled() => {},
             _ = hub_cancel.cancelled() => {},

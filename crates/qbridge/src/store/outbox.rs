@@ -1,10 +1,10 @@
 use super::{Error, MessageTransaction, Store, database};
+use crate::infra::{OutboxStore, WEBSOCKET_OUTBOX};
 use qbridge_ob11::{Event, MessageFormat};
-use rusqlite::{OptionalExtension, params};
+use rusqlite::params;
+use sha1::{Digest, Sha1};
 use std::sync::Arc;
 use tokio::sync::watch;
-
-pub(crate) const WEBSOCKET: &str = "ws";
 
 #[derive(Clone)]
 pub(crate) struct Outbox {
@@ -24,16 +24,25 @@ impl Outbox {
         }
     }
 
-    pub(crate) fn notify(&self) {
-        self.changed.send_replace(());
-    }
-
-    pub(crate) fn subscribe(&self) -> watch::Receiver<()> {
-        self.changed.subscribe()
-    }
-
-    pub(crate) fn destination(&self, index: usize) -> Option<&str> {
-        self.destinations.get(index).map(String::as_str)
+    pub(crate) fn for_delivery<'a>(
+        store: Store,
+        format: MessageFormat,
+        targets: impl Iterator<Item = &'a url::Url>,
+        websocket: bool,
+    ) -> Option<Self> {
+        let mut destinations = Vec::new();
+        for url in targets {
+            let digest = format!("post:{:x}:", Sha1::digest(url.as_str()));
+            let number = destinations
+                .iter()
+                .filter(|key: &&String| key.starts_with(&digest))
+                .count();
+            destinations.push(format!("{digest}{number}"));
+        }
+        if websocket {
+            destinations.push(WEBSOCKET_OUTBOX.into());
+        }
+        (!destinations.is_empty()).then(|| Self::new(store, format, destinations))
     }
 }
 
@@ -67,36 +76,60 @@ impl MessageTransaction<'_> {
     }
 }
 
-impl Outbox {
-    pub(crate) async fn next(&self, destination: String) -> Result<Option<(i32, String)>, Error> {
-        self.store.read(move |db| {
-            db.prepare_cached(
-                "SELECT message_id, payload FROM message_destination JOIN message_delivery USING(message_id)
-                 WHERE destination=?1 ORDER BY message_id LIMIT 1",
-            ).map_err(database)?.query_row([destination], |row| Ok((row.get(0)?, row.get(1)?)))
-                .optional().map_err(database)
-        }).await
+#[async_trait::async_trait]
+impl OutboxStore for Outbox {
+    fn notify(&self) {
+        self.changed.send_replace(());
     }
 
-    pub(crate) async fn complete(&self, destination: String, id: i32) -> Result<(), Error> {
+    fn subscribe(&self) -> watch::Receiver<()> {
+        self.changed.subscribe()
+    }
+
+    fn destination(&self, index: usize) -> Option<&str> {
+        self.destinations.get(index).map(String::as_str)
+    }
+
+    async fn pending(
+        &self,
+        destination: String,
+        limit: usize,
+    ) -> Result<Vec<(i32, String)>, String> {
+        self.store.read(move |db| {
+            let mut select = db.prepare_cached(
+                "SELECT message_id, payload FROM message_destination JOIN message_delivery USING(message_id)
+                 WHERE destination=?1 ORDER BY message_id LIMIT ?2",
+            ).map_err(database)?;
+            select.query_map(params![destination, i64::try_from(limit).unwrap_or(i64::MAX)], |row| Ok((row.get(0)?, row.get(1)?)))
+                .map_err(database)?.collect::<Result<_, _>>().map_err(database)
+        }).await.map_err(|error| error.to_string())
+    }
+
+    async fn complete(&self, destination: String, ids: &[i32]) -> Result<(), String> {
+        let ids = ids.to_vec();
         self.store
             .call(move |db| {
                 let transaction = db.transaction().map_err(database)?;
-                transaction
-                    .execute(
+                {
+                    let mut finish_destination = transaction.prepare_cached(
                         "DELETE FROM message_destination WHERE destination=?1 AND message_id=?2",
-                        params![destination, id],
-                    )
-                    .map_err(database)?;
-                transaction
-                    .execute(
-                        "DELETE FROM message_delivery WHERE message_id=?1 AND NOT EXISTS
+                    ).map_err(database)?;
+                    let mut finish_message = transaction
+                        .prepare_cached(
+                            "DELETE FROM message_delivery WHERE message_id=?1 AND NOT EXISTS
                     (SELECT 1 FROM message_destination WHERE message_id=?1)",
-                        [id],
-                    )
-                    .map_err(database)?;
+                        )
+                        .map_err(database)?;
+                    for id in ids {
+                        finish_destination
+                            .execute(params![destination, id])
+                            .map_err(database)?;
+                        finish_message.execute([id]).map_err(database)?;
+                    }
+                }
                 transaction.commit().map_err(database)
             })
             .await
+            .map_err(|error| error.to_string())
     }
 }

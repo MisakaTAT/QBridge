@@ -73,3 +73,17 @@ pub(crate) fn atomic_write(
     }
     Ok(())
 }
+#[async_trait::async_trait]
+pub(crate) trait OutboxStore: Send + Sync {
+    fn notify(&self);
+    fn subscribe(&self) -> tokio::sync::watch::Receiver<()>;
+    fn destination(&self, index: usize) -> Option<&str>;
+    async fn pending(
+        &self,
+        destination: String,
+        limit: usize,
+    ) -> Result<Vec<(i32, String)>, String>;
+    async fn complete(&self, destination: String, ids: &[i32]) -> Result<(), String>;
+}
+
+pub(crate) const WEBSOCKET_OUTBOX: &str = "ws";

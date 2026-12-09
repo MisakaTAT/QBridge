@@ -382,12 +382,7 @@ impl Bridge {
         {
             return Err(crate::store::Error::ReplyContextUnavailable.into());
         }
-        let expanded = quick_operation::expand_with_sender_mention(
-            self.self_id,
-            &operation.context,
-            &operation.operation,
-            send::should_mention_sender,
-        )?;
+        let expanded = self.expand_quick_operation(&operation.context, &operation.operation)?;
         let mut calls = Vec::with_capacity(expanded.len());
         for (name, params) in expanded {
             calls.push(Call::parse(name, params)?);
@@ -398,20 +393,29 @@ impl Bridge {
         Ok(Value::Null)
     }
 
+    pub(crate) fn expand_quick_operation(
+        &self,
+        context: &Map<String, Value>,
+        operation: &Map<String, Value>,
+    ) -> Result<Vec<quick_operation::ExpandedAction>, qbridge_ob11::action::ParseError> {
+        quick_operation::expand_with_sender_mention(
+            self.self_id,
+            context,
+            operation,
+            send::should_mention_sender,
+        )
+    }
+
     pub(crate) async fn post_message_operation(
         &self,
         context: &Map<String, Value>,
         operation: &Map<String, Value>,
     ) -> Result<(), ActionError> {
-        let calls = quick_operation::expand_with_sender_mention(
-            self.self_id,
-            context,
-            operation,
-            send::should_mention_sender,
-        )?
-        .into_iter()
-        .map(|(name, params)| Call::parse(name, params))
-        .collect::<Result<Vec<_>, _>>()?;
+        let calls = self
+            .expand_quick_operation(context, operation)?
+            .into_iter()
+            .map(|(name, params)| Call::parse(name, params))
+            .collect::<Result<Vec<_>, _>>()?;
         if calls.is_empty() {
             return Ok(());
         }

@@ -16,7 +16,7 @@ pub use mapping::{
     CustomMappings, IdentityIdMode, IdentityKind, IdentityOptions, MappingChange, MappingError,
     UnregisterOutcome,
 };
-pub(crate) use outbox::{Outbox, WEBSOCKET};
+pub(crate) use outbox::Outbox;
 use serde::Serialize;
 use serde_json::Value;
 use std::{

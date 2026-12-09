@@ -8,8 +8,7 @@ pub mod ws;
 
 use crate::{
     error::ActionError,
-    infra::unix_now,
-    store::{Outbox, Store, WEBSOCKET},
+    infra::{OutboxStore, WEBSOCKET_OUTBOX, unix_now},
 };
 use async_trait::async_trait;
 use qbridge_ob11::{
@@ -19,7 +18,6 @@ use qbridge_ob11::{
 };
 use serde::Serialize;
 use serde_json::Value;
-use sha1::{Digest, Sha1};
 use std::{
     sync::{
         Arc,
@@ -34,6 +32,7 @@ use url::Url;
 
 const ASYNC_CONCURRENCY: usize = 16;
 const OUTBOX_POLL: Duration = Duration::from_secs(1);
+const OUTBOX_BATCH: usize = 8;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum ActionOutcome {
@@ -76,6 +75,16 @@ pub trait Handler: Send + Sync + 'static {
     /// 判断快速操作里的文本/表情回复是否需要自动附加发送者 `@`。
     fn should_mention_sender(&self, _reply: &qbridge_ob11::Message) -> bool {
         true
+    }
+
+    fn expand_quick_operation(
+        &self,
+        context: &serde_json::Map<String, Value>,
+        operation: &serde_json::Map<String, Value>,
+    ) -> Result<Vec<quick_operation::ExpandedAction>, qbridge_ob11::action::ParseError> {
+        quick_operation::expand_with_sender_mention(self.self_id(), context, operation, |reply| {
+            self.should_mention_sender(reply)
+        })
     }
 
     async fn post_message_operation(
@@ -131,7 +140,7 @@ pub struct Hub {
     max_ws_bytes: usize,
     events: broadcast::Sender<Arc<str>>,
     post_targets: Vec<mpsc::Sender<post::Delivery>>,
-    outbox: Option<Outbox>,
+    outbox: Option<Arc<dyn OutboxStore>>,
     async_tx: mpsc::Sender<Queued>,
     rate_tx: mpsc::Sender<Queued>,
     cancel: CancellationToken,
@@ -156,26 +165,12 @@ impl Hub {
         Self::build(handler, options, None)
     }
 
-    pub(crate) fn with_store(
+    pub(crate) fn with_outbox(
         handler: Arc<dyn Handler>,
         options: HubOptions,
-        store: Store,
+        outbox: Option<Arc<dyn OutboxStore>>,
         websocket: bool,
     ) -> Arc<Self> {
-        let mut destinations = Vec::new();
-        for config in &options.http_posts {
-            let digest = format!("post:{:x}:", Sha1::digest(config.url.as_str()));
-            let number = destinations
-                .iter()
-                .filter(|key: &&String| key.starts_with(&digest))
-                .count();
-            destinations.push(format!("{digest}{number}"));
-        }
-        if websocket {
-            destinations.push(WEBSOCKET.into());
-        }
-        let outbox = (!destinations.is_empty())
-            .then(|| Outbox::new(store, options.message_format, destinations));
         let hub = Self::build(handler, options, outbox);
         if websocket {
             hub.spawn_websocket_delivery();
@@ -183,7 +178,11 @@ impl Hub {
         hub
     }
 
-    fn build(handler: Arc<dyn Handler>, options: HubOptions, outbox: Option<Outbox>) -> Arc<Self> {
+    fn build(
+        handler: Arc<dyn Handler>,
+        options: HubOptions,
+        outbox: Option<Arc<dyn OutboxStore>>,
+    ) -> Arc<Self> {
         let capacity = options.queue_capacity.max(1);
         let (events, _) = broadcast::channel(capacity.max(16));
         let (async_tx, async_rx) = mpsc::channel(capacity);
@@ -260,7 +259,7 @@ impl Hub {
         receiver
     }
 
-    pub(crate) fn outbox(&self) -> Option<&Outbox> {
+    pub(crate) fn outbox(&self) -> Option<&Arc<dyn OutboxStore>> {
         self.outbox.as_ref()
     }
 
@@ -286,22 +285,30 @@ impl Hub {
         let events = self.events.clone();
         let cancel = self.cancellation();
         self.spawn_background(async move {
+            let mut completed = Vec::with_capacity(OUTBOX_BATCH);
             loop {
                 if cancel.is_cancelled() {
                     break;
                 }
                 let _ = changed.borrow_and_update();
                 let mut retry_poll = false;
-                if events.receiver_count() > 0 {
+                if !completed.is_empty() || events.receiver_count() > 0 {
                     let result = async {
-                        let Some((id, payload)) = outbox.next(WEBSOCKET.into()).await? else {
-                            return Ok(false);
-                        };
-                        if events.send(payload.into()).is_err() {
+                        if completed.is_empty() {
+                            for (id, payload) in outbox.pending(WEBSOCKET_OUTBOX.into(), OUTBOX_BATCH).await? {
+                                if cancel.is_cancelled() || events.send(payload.into()).is_err() {
+                                    break;
+                                }
+                                completed.push(id);
+                                tokio::task::yield_now().await;
+                            }
+                        }
+                        if completed.is_empty() {
                             return Ok(false);
                         }
-                        outbox.complete(WEBSOCKET.into(), id).await?;
-                        Ok::<_, crate::store::Error>(true)
+                        outbox.complete(WEBSOCKET_OUTBOX.into(), &completed).await?;
+                        completed.clear();
+                        Ok::<_, String>(true)
                     }
                     .await;
                     match result {
@@ -535,12 +542,7 @@ impl Hub {
             }
             return;
         }
-        let expanded = match quick_operation::expand_with_sender_mention(
-            self.self_id(),
-            context,
-            operation,
-            |reply| self.handler.should_mention_sender(reply),
-        ) {
+        let expanded = match self.handler.expand_quick_operation(context, operation) {
             Ok(expanded) => expanded,
             Err(error) => {
                 tracing::debug!(
@@ -753,7 +755,117 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn websocket_outbox_observes_an_enqueue_during_the_empty_read() {
+        use std::sync::Mutex;
+        use tokio::sync::watch;
+
+        struct TestOutbox {
+            changed: watch::Sender<()>,
+            pending: Mutex<Vec<(i32, String)>>,
+            read_empty: Notify,
+            finish_read: Notify,
+            completed: Mutex<Vec<i32>>,
+            confirmed: Notify,
+        }
+
+        #[async_trait]
+        impl OutboxStore for TestOutbox {
+            fn notify(&self) {
+                self.changed.send_replace(());
+            }
+
+            fn subscribe(&self) -> watch::Receiver<()> {
+                self.changed.subscribe()
+            }
+
+            fn destination(&self, _index: usize) -> Option<&str> {
+                None
+            }
+
+            async fn pending(
+                &self,
+                _destination: String,
+                limit: usize,
+            ) -> Result<Vec<(i32, String)>, String> {
+                let snapshot: Vec<_> = self
+                    .pending
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .take(limit)
+                    .cloned()
+                    .collect();
+                if snapshot.is_empty() {
+                    self.read_empty.notify_one();
+                    self.finish_read.notified().await;
+                }
+                Ok(snapshot)
+            }
+
+            async fn complete(&self, _destination: String, ids: &[i32]) -> Result<(), String> {
+                self.pending
+                    .lock()
+                    .unwrap()
+                    .retain(|(id, _)| !ids.contains(id));
+                self.completed.lock().unwrap().extend_from_slice(ids);
+                self.confirmed.notify_one();
+                Ok(())
+            }
+        }
+
+        let deadline = Duration::from_secs(3);
+        let outbox = Arc::new(TestOutbox {
+            changed: watch::channel(()).0,
+            pending: Mutex::default(),
+            read_empty: Notify::new(),
+            finish_read: Notify::new(),
+            completed: Mutex::default(),
+            confirmed: Notify::new(),
+        });
+        let hub = Hub::with_outbox(
+            Arc::new(BlockingHandler {
+                started: Arc::default(),
+                dropped: Arc::default(),
+            }),
+            HubOptions {
+                heartbeat_ms: 0,
+                ..HubOptions::default()
+            },
+            Some(outbox.clone()),
+            true,
+        );
+        let mut events = hub.subscribe();
+        tokio::time::timeout(deadline, outbox.read_empty.notified())
+            .await
+            .unwrap();
+        outbox
+            .pending
+            .lock()
+            .unwrap()
+            .extend([(1, "first".into()), (2, "second".into())]);
+        outbox.notify();
+        outbox.finish_read.notify_one();
+        for expected in ["first", "second"] {
+            assert_eq!(
+                &*tokio::time::timeout(deadline, events.recv())
+                    .await
+                    .unwrap()
+                    .unwrap(),
+                expected
+            );
+        }
+        tokio::time::timeout(deadline, outbox.confirmed.notified())
+            .await
+            .unwrap();
+        assert_eq!(*outbox.completed.lock().unwrap(), [1, 2]);
+        hub.shutdown();
+        outbox.finish_read.notify_one();
+        hub.wait_stopped().await;
+    }
+
+    #[tokio::test]
     async fn websocket_delivers_a_message_committed_before_the_publisher_stopped() {
+        use crate::store::{Outbox, Store};
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("messages.sqlite");
         let now = unix_now();
@@ -781,7 +893,7 @@ mod tests {
         let outbox = Outbox::new(
             store.clone(),
             MessageFormat::String,
-            vec![WEBSOCKET.to_owned(), "other".to_owned()],
+            vec![WEBSOCKET_OUTBOX.to_owned(), "other".to_owned()],
         );
         let expected = crate::bridge::events::translate_with_outbox(
             &make_bridge(store),
@@ -794,7 +906,16 @@ mod tests {
         drop(outbox);
 
         let store = open();
-        let hub = Hub::with_store(
+        let outbox = Arc::new(
+            Outbox::for_delivery(
+                store.clone(),
+                MessageFormat::String,
+                std::iter::empty(),
+                true,
+            )
+            .unwrap(),
+        );
+        let hub = Hub::with_outbox(
             Arc::new(BlockingHandler {
                 started: Arc::new(Notify::new()),
                 dropped: Arc::default(),
@@ -803,15 +924,14 @@ mod tests {
                 heartbeat_ms: 0,
                 ..HubOptions::default()
             },
-            store.clone(),
+            Some(outbox.clone()),
             true,
         );
-        let outbox = hub.outbox().unwrap();
         assert!(
             crate::bridge::events::translate_with_outbox(
                 &make_bridge(store),
                 envelope(),
-                Some(outbox),
+                Some(&outbox),
             )
             .await
             .is_none()
@@ -824,8 +944,14 @@ mod tests {
             .unwrap();
         assert_eq!(serde_json::from_str::<Value>(&payload).unwrap(), expected);
         hub.wait_stopped().await;
-        assert!(outbox.next(WEBSOCKET.into()).await.unwrap().is_none());
-        assert!(outbox.next("other".into()).await.unwrap().is_some());
+        assert!(
+            outbox
+                .pending(WEBSOCKET_OUTBOX.into(), 1)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(!outbox.pending("other".into(), 1).await.unwrap().is_empty());
     }
 
     #[tokio::test]
