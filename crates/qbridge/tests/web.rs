@@ -125,7 +125,7 @@ async fn free_addr() -> SocketAddr {
 
 #[test]
 fn html_uses_offline_static_assets_and_supported_intents() {
-    let html = include_str!("../src/web/index.html");
+    let html = include_str!("../src/web/assets/index.html");
     assert!(html.contains("/assets/app.css"));
     assert!(html.contains("/assets/app.js"));
     assert!(!html.contains("/assets/tailwindcss.min.js"));
@@ -149,7 +149,7 @@ fn html_uses_offline_static_assets_and_supported_intents() {
 
 #[test]
 fn places_image_download_proxy_in_system_settings() {
-    let html = include_str!("../src/web/index.html");
+    let html = include_str!("../src/web/assets/index.html");
     let proxy_control = r#"data-secret="image-download-proxy""#;
     let (_, system) = html.split_once(r#"<section data-page="system""#).unwrap();
     let (system, _) = system.split_once("</section>").unwrap();
@@ -235,7 +235,28 @@ async fn serves_offline_tailwind_and_enforces_initial_password_change() {
             .unwrap()
             .contains("javascript")
     );
-    assert!(js.text().await.unwrap().len() > 10_000);
+    let js = js.text().await.unwrap();
+    for name in ["api", "config", "logs", "mappings"] {
+        let prefix = format!("./{name}.js?v=");
+        let import = js
+            .split('"')
+            .find(|part| part.starts_with(&prefix))
+            .unwrap();
+        let module = client
+            .get(server.url(&format!("/assets/{}", &import[2..])))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        assert_eq!(
+            module.headers()["cache-control"],
+            "public, max-age=31536000, immutable"
+        );
+        let body = module.bytes().await.unwrap();
+        use sha1::{Digest, Sha1};
+        assert_eq!(import, format!("{prefix}{:x}", Sha1::digest(body)));
+    }
 
     // Health reports must_change_password without auth.
     let health: Value = client

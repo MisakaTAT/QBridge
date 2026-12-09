@@ -141,7 +141,7 @@ pub fn router(state: WebState) -> Router {
     let public = Router::new()
         .route("/", get(assets::index))
         .route("/assets/app.css", get(assets::app_css_asset))
-        .route("/assets/app.js", get(assets::app_js_asset))
+        .route("/assets/{name}", get(assets::script_asset))
         .route("/api/health", get(routes::system::health));
 
     let password_gated_routes = Router::new()

@@ -1,0 +1,43 @@
+/* QBridge Web UI custom styles */
+[hidden] {
+  display: none !important;
+}
+body {
+  font-family:
+    -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC",
+    "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+}
+#view-app:has([data-page="logs"]:not([hidden])) {
+  height: 100dvh;
+  min-height: 0;
+}
+#view-app:has([data-page="logs"]:not([hidden])) > aside {
+  flex-shrink: 0;
+}
+#view-app:has([data-page="logs"]:not([hidden])) > main {
+  display: flex;
+  min-height: 0;
+  max-width: none;
+  padding: clamp(0.5rem, 2vw, 1rem);
+}
+#view-app:has([data-page="logs"]:not([hidden])) #savebar {
+  display: none;
+}
+#log-lines .log-level {
+  font-weight: 600;
+}
+#log-lines .log-error {
+  color: #fca5a5;
+}
+#log-lines .log-warn {
+  color: #fcd34d;
+}
+#log-lines .log-info {
+  color: #86efac;
+}
+#log-lines .log-debug {
+  color: #93c5fd;
+}
+#log-lines .log-trace {
+  color: #d8b4fe;
+}
