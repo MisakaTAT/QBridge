@@ -114,6 +114,26 @@ async fn database_is_bound_to_its_app_id_and_schema_version() {
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
     assert_eq!(version, 99);
+    connection
+        .execute_batch("PRAGMA user_version=20261207;")
+        .unwrap();
+    drop(connection);
+    let Err(error) = Store::open(&path, "app") else {
+        panic!("a newer schema must be rejected");
+    };
+    assert!(matches!(
+        error,
+        Error::SchemaVersionTooNew {
+            found: 20261207,
+            supported: 20261206
+        }
+    ));
+    assert!(error.to_string().contains("upgrade QBridge"));
+    let connection = rusqlite::Connection::open(&path).unwrap();
+    let version: i64 = connection
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(version, 20261207);
     drop(connection);
     let _ = std::fs::remove_dir_all(path.parent().unwrap());
 }

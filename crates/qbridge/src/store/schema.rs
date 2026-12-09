@@ -1,46 +1,325 @@
-//! 数据库结构与内容写入辅助。
+//! 数据库结构、自动迁移与内容写入辅助。
 
 use super::{Error, database};
-use rusqlite::{Connection, Transaction, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde_json::Value;
+use std::path::{Path, PathBuf};
 
-const SCHEMA_VERSION: i64 = 20261206;
+/// 正式版自动迁移基线结构版本（v0.1.0）。早于该版本的旧 Beta 数据库不支持自动迁移。
+const BASELINE_SCHEMA_VERSION: i64 = 20261206;
 
-pub(super) fn prepare(connection: &mut Connection) -> Result<(), Error> {
-    let version: i64 = connection
-        .query_row("PRAGMA user_version", [], |row| row.get(0))
-        .map_err(database)?;
+/// 当前程序支持的最新结构版本。
+#[cfg(test)]
+const SCHEMA_VERSION: i64 = latest_schema_version(MIGRATIONS);
+
+/// 单步有序数据库迁移定义。
+#[derive(Clone, Copy)]
+struct Migration {
+    from_version: i64,
+    to_version: i64,
+    /// SQLite 表重建需要在事务外临时关闭外键检查，提交前通过 `PRAGMA foreign_key_check` 校验完整性。
+    disable_foreign_keys: bool,
+    apply: fn(&Transaction<'_>) -> Result<(), Error>,
+}
+
+/// 从 `BASELINE_SCHEMA_VERSION` 起的有序迁移表。
+/// 新增结构变更时在此追加一步，并保证 `from_version` 衔接上一步的 `to_version` 且严格递增。
+const MIGRATIONS: &[Migration] = &[];
+
+const BASELINE_20261206_PATCH: &str =
+    "CREATE INDEX IF NOT EXISTS message_reference ON message(reference)
+  WHERE reference IS NOT NULL;
+ CREATE INDEX IF NOT EXISTS image_url_dimensions_expiry
+  ON image_url_dimensions(expires_at);
+ CREATE INDEX IF NOT EXISTS image_url_md5_expiry
+  ON image_url_md5(expires_at);
+ CREATE INDEX IF NOT EXISTS media_image_url
+  ON media_image_cache(url);
+ CREATE INDEX IF NOT EXISTS private_image_file_info_expiry
+  ON private_image_file_info(expires_at);
+ CREATE INDEX IF NOT EXISTS group_image_file_info_expiry
+  ON group_image_file_info(expires_at);
+ CREATE TABLE IF NOT EXISTS message_delivery (
+    message_id INTEGER PRIMARY KEY REFERENCES message(id) ON DELETE CASCADE,
+    payload TEXT NOT NULL
+ );
+ CREATE TABLE IF NOT EXISTS message_destination (
+    destination TEXT NOT NULL,
+    message_id INTEGER NOT NULL REFERENCES message_delivery(message_id) ON DELETE CASCADE,
+    PRIMARY KEY(destination, message_id)
+ ) WITHOUT ROWID;
+ CREATE INDEX IF NOT EXISTS message_destination_message ON message_destination(message_id);";
+
+const fn latest_schema_version(migrations: &[Migration]) -> i64 {
+    if migrations.is_empty() {
+        BASELINE_SCHEMA_VERSION
+    } else {
+        migrations[migrations.len() - 1].to_version
+    }
+}
+
+/// 准备数据库结构：新建库执行初始化并运行全部迁移；已有库在校验 `app_id` 后按需备份并自动迁移。
+pub(super) fn prepare(
+    connection: &mut Connection,
+    db_path: Option<&Path>,
+    app_id: Option<&str>,
+) -> Result<(), Error> {
+    prepare_with_migrations(connection, db_path, app_id, MIGRATIONS)
+}
+
+fn prepare_with_migrations(
+    connection: &mut Connection,
+    db_path: Option<&Path>,
+    app_id: Option<&str>,
+    migrations: &[Migration],
+) -> Result<(), Error> {
+    let target_version = latest_schema_version(migrations);
+    let version = read_user_version(connection)?;
+
     if version == 0 {
         initialize(connection)?;
-    } else if version != SCHEMA_VERSION {
+        apply_migrations(
+            connection,
+            BASELINE_SCHEMA_VERSION,
+            target_version,
+            migrations,
+        )?;
+        return Ok(());
+    }
+
+    if version < BASELINE_SCHEMA_VERSION {
         return Err(Error::SchemaVersion(version));
     }
+    if version > target_version {
+        return Err(Error::SchemaVersionTooNew {
+            found: version,
+            supported: target_version,
+        });
+    }
+
+    // 对已有库先校验 app_id，避免拿错配置时改动其他应用的数据库。
+    if let Some(expected_app_id) = app_id {
+        verify_existing_app_id(connection, expected_app_id)?;
+    }
+
+    if version == BASELINE_SCHEMA_VERSION {
+        ensure_baseline_20261206(connection)?;
+    }
+
+    if version == target_version {
+        return Ok(());
+    }
+
+    let plan = plan_migrations(version, target_version, migrations)?;
+    if let Some(path) = db_path.filter(|path| is_backupable_file(path)) {
+        let backup = backup_before_migration(connection, path, version)?;
+        tracing::info!(
+            from = version,
+            to = target_version,
+            backup = %backup.display(),
+            "created pre-migration database backup"
+        );
+    }
+
+    tracing::info!(
+        from = version,
+        to = target_version,
+        steps = plan.len(),
+        "migrating database schema"
+    );
+    for migration in plan {
+        run_migration(connection, migration)?;
+    }
+    tracing::info!(
+        from = version,
+        to = target_version,
+        "database schema migration completed"
+    );
+    Ok(())
+}
+
+fn read_user_version(connection: &Connection) -> Result<i64, Error> {
     connection
-        .execute_batch(
-            "CREATE INDEX IF NOT EXISTS message_reference ON message(reference)
-              WHERE reference IS NOT NULL;
-             CREATE INDEX IF NOT EXISTS image_url_dimensions_expiry
-              ON image_url_dimensions(expires_at);
-             CREATE INDEX IF NOT EXISTS image_url_md5_expiry
-              ON image_url_md5(expires_at);
-             CREATE INDEX IF NOT EXISTS media_image_url
-              ON media_image_cache(url);
-             CREATE INDEX IF NOT EXISTS private_image_file_info_expiry
-              ON private_image_file_info(expires_at);
-             CREATE INDEX IF NOT EXISTS group_image_file_info_expiry
-              ON group_image_file_info(expires_at);
-             CREATE TABLE IF NOT EXISTS message_delivery (
-                message_id INTEGER PRIMARY KEY REFERENCES message(id) ON DELETE CASCADE,
-                payload TEXT NOT NULL
-             );
-             CREATE TABLE IF NOT EXISTS message_destination (
-                destination TEXT NOT NULL,
-                message_id INTEGER NOT NULL REFERENCES message_delivery(message_id) ON DELETE CASCADE,
-                PRIMARY KEY(destination, message_id)
-             ) WITHOUT ROWID;
-             CREATE INDEX IF NOT EXISTS message_destination_message ON message_destination(message_id);",
-        )
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
         .map_err(database)
+}
+
+fn verify_existing_app_id(connection: &Connection, expected_app_id: &str) -> Result<(), Error> {
+    let stored: Option<String> = connection
+        .query_row("SELECT app_id FROM meta WHERE id=1", [], |row| row.get(0))
+        .optional()
+        .map_err(database)?;
+    if let Some(stored) = stored
+        && stored != expected_app_id
+    {
+        return Err(Error::AppMismatch);
+    }
+    Ok(())
+}
+
+fn ensure_baseline_20261206(connection: &mut Connection) -> Result<(), Error> {
+    let existing: i64 = connection
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master
+             WHERE (type='index' AND name IN (
+                 'message_reference',
+                 'image_url_dimensions_expiry',
+                 'image_url_md5_expiry',
+                 'media_image_url',
+                 'private_image_file_info_expiry',
+                 'group_image_file_info_expiry',
+                 'message_destination_message'
+             )) OR (type='table' AND name IN (
+                 'message_delivery',
+                 'message_destination'
+             ))",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(database)?;
+    if existing == 9 {
+        return Ok(());
+    }
+    let transaction = connection
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(database)?;
+    transaction
+        .execute_batch(BASELINE_20261206_PATCH)
+        .map_err(database)?;
+    transaction.commit().map_err(database)
+}
+
+fn plan_migrations(
+    from_version: i64,
+    target_version: i64,
+    migrations: &[Migration],
+) -> Result<Vec<&Migration>, Error> {
+    let mut plan = Vec::new();
+    let mut current = from_version;
+    while current < target_version {
+        let Some(next) = migrations.iter().find(|step| step.from_version == current) else {
+            return Err(Error::MigrationPathMissing {
+                from: current,
+                target: target_version,
+            });
+        };
+        if next.to_version <= current || next.to_version > target_version {
+            return Err(Error::MigrationPathMissing {
+                from: current,
+                target: target_version,
+            });
+        }
+        plan.push(next);
+        current = next.to_version;
+    }
+    Ok(plan)
+}
+
+fn apply_migrations(
+    connection: &mut Connection,
+    from_version: i64,
+    target_version: i64,
+    migrations: &[Migration],
+) -> Result<(), Error> {
+    if from_version == target_version {
+        return Ok(());
+    }
+    let plan = plan_migrations(from_version, target_version, migrations)?;
+    for migration in plan {
+        run_migration(connection, migration)?;
+    }
+    Ok(())
+}
+
+fn run_migration(connection: &mut Connection, migration: &Migration) -> Result<(), Error> {
+    if migration.disable_foreign_keys {
+        connection
+            .execute_batch("PRAGMA foreign_keys=OFF;")
+            .map_err(database)?;
+    }
+    let result = apply_migration_transaction(connection, migration);
+    if migration.disable_foreign_keys {
+        let restore = connection
+            .execute_batch("PRAGMA foreign_keys=ON;")
+            .map_err(database);
+        if result.is_ok() {
+            restore?;
+        }
+    }
+    result
+}
+
+fn apply_migration_transaction(
+    connection: &mut Connection,
+    migration: &Migration,
+) -> Result<(), Error> {
+    let transaction = connection
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(database)?;
+    (migration.apply)(&transaction)?;
+    if migration.disable_foreign_keys {
+        check_foreign_keys(&transaction)?;
+    }
+    transaction
+        .execute_batch(&format!("PRAGMA user_version={};", migration.to_version))
+        .map_err(database)?;
+    transaction.commit().map_err(database)
+}
+
+fn check_foreign_keys(transaction: &Transaction<'_>) -> Result<(), Error> {
+    let violation: Option<(String, Option<i64>, String)> = transaction
+        .query_row("PRAGMA foreign_key_check", [], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })
+        .optional()
+        .map_err(database)?;
+    if let Some((table, rowid, parent)) = violation {
+        return Err(Error::Database(format!(
+            "foreign key check failed after migration on table {table} (rowid {rowid:?} -> {parent})"
+        )));
+    }
+    Ok(())
+}
+
+fn is_backupable_file(path: &Path) -> bool {
+    path != Path::new(":memory:") && !path.as_os_str().is_empty() && path.is_file()
+}
+
+fn backup_before_migration(
+    connection: &Connection,
+    db_path: &Path,
+    from_version: i64,
+) -> Result<PathBuf, Error> {
+    let target = next_backup_path(db_path, from_version)?;
+    let target_str = target.to_str().ok_or_else(|| {
+        Error::Database("database backup path contains non-UTF-8 characters".into())
+    })?;
+    connection
+        .execute("VACUUM INTO ?1", params![target_str])
+        .map_err(database)?;
+    Ok(target)
+}
+
+fn next_backup_path(db_path: &Path, from_version: i64) -> Result<PathBuf, Error> {
+    let file_name = db_path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| Error::Database("invalid database file path for backup".into()))?;
+    let parent = db_path.parent().unwrap_or_else(|| Path::new("."));
+    let base = format!("{file_name}.bak-{from_version}");
+    let candidate = parent.join(&base);
+    if !candidate.exists() {
+        return Ok(candidate);
+    }
+    for suffix in 1_u32..=1000 {
+        let candidate = parent.join(format!("{base}.{suffix}"));
+        if !candidate.exists() {
+            return Ok(candidate);
+        }
+    }
+    Err(Error::Database(format!(
+        "too many existing migration backups for schema version {from_version}"
+    )))
 }
 
 fn initialize(connection: &mut Connection) -> Result<(), Error> {
@@ -178,7 +457,10 @@ fn initialize(connection: &mut Connection) -> Result<(), Error> {
         )
         .map_err(database)?;
     transaction
-        .execute_batch(&format!("PRAGMA user_version={SCHEMA_VERSION};"))
+        .execute_batch(BASELINE_20261206_PATCH)
+        .map_err(database)?;
+    transaction
+        .execute_batch(&format!("PRAGMA user_version={BASELINE_SCHEMA_VERSION};"))
         .map_err(database)?;
     transaction.commit().map_err(database)
 }
@@ -246,23 +528,45 @@ fn is_http(value: &str) -> bool {
 mod tests {
     use super::*;
 
+    fn temp_db_path() -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("qbridge.sqlite");
+        (dir, path)
+    }
+
+    #[test]
+    fn migrations_table_is_contiguous_and_monotonic() {
+        let mut expected = BASELINE_SCHEMA_VERSION;
+        for migration in MIGRATIONS {
+            assert_eq!(migration.from_version, expected);
+            assert!(migration.to_version > migration.from_version);
+            expected = migration.to_version;
+        }
+        assert_eq!(SCHEMA_VERSION, expected);
+    }
+
     #[test]
     fn initializes_fresh_database_at_current_schema_version() {
         let mut connection = Connection::open_in_memory().unwrap();
-        prepare(&mut connection).unwrap();
-        let version: i64 = connection
-            .query_row("PRAGMA user_version", [], |row| row.get(0))
-            .unwrap();
-        assert_eq!(version, SCHEMA_VERSION);
-        prepare(&mut connection).unwrap();
+        prepare(&mut connection, None, None).unwrap();
+        assert_eq!(read_user_version(&connection).unwrap(), SCHEMA_VERSION);
+        prepare(&mut connection, None, None).unwrap();
     }
 
     #[test]
     fn adds_a_non_unique_reference_index_to_an_existing_database() {
         let mut connection = Connection::open_in_memory().unwrap();
         initialize(&mut connection).unwrap();
-        prepare(&mut connection).unwrap();
-        prepare(&mut connection).unwrap();
+        // 模拟 beta.9~beta.11 的 20261206 旧库，缺少后来补齐的索引和投递表。
+        connection
+            .execute_batch(
+                "DROP INDEX message_reference;
+                 DROP TABLE message_destination;
+                 DROP TABLE message_delivery;",
+            )
+            .unwrap();
+        prepare(&mut connection, None, None).unwrap();
+        prepare(&mut connection, None, None).unwrap();
         let unique: bool = connection
             .query_row(
                 r#"SELECT "unique" FROM pragma_index_list('message') WHERE name='message_reference'"#,
@@ -271,14 +575,31 @@ mod tests {
             )
             .unwrap();
         assert!(!unique);
+        let delivery_tables: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('message_delivery', 'message_destination')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(delivery_tables, 2);
     }
 
     #[test]
     fn adds_image_cache_indexes_and_uses_them_in_query_plans() {
         let mut connection = Connection::open_in_memory().unwrap();
         initialize(&mut connection).unwrap();
-        prepare(&mut connection).unwrap();
-        prepare(&mut connection).unwrap();
+        connection
+            .execute_batch(
+                "DROP INDEX image_url_dimensions_expiry;
+                 DROP INDEX image_url_md5_expiry;
+                 DROP INDEX media_image_url;
+                 DROP INDEX private_image_file_info_expiry;
+                 DROP INDEX group_image_file_info_expiry;",
+            )
+            .unwrap();
+        prepare(&mut connection, None, None).unwrap();
+        prepare(&mut connection, None, None).unwrap();
 
         let queries = [
             (
@@ -323,7 +644,7 @@ mod tests {
     fn enforces_message_identity_and_body_shapes() {
         let mut connection = Connection::open_in_memory().unwrap();
         connection.execute_batch("PRAGMA foreign_keys=ON").unwrap();
-        prepare(&mut connection).unwrap();
+        prepare(&mut connection, None, None).unwrap();
         connection
             .execute_batch(
                 "INSERT INTO user_mapping(openid, auto_id) VALUES ('U', 1);
@@ -415,24 +736,337 @@ mod tests {
     }
 
     #[test]
-    fn rejects_mismatched_schema_versions() {
-        for unsupported in [
-            1_i64,
-            3,
-            4,
-            20261203,
-            20261204,
-            20261205,
-            SCHEMA_VERSION + 1,
-        ] {
+    fn rejects_unsupported_old_and_newer_schema_versions() {
+        for unsupported in [1_i64, 3, 4, 20261203, 20261204, 20261205] {
             let mut connection = Connection::open_in_memory().unwrap();
             connection
                 .execute_batch(&format!("PRAGMA user_version={unsupported};"))
                 .unwrap();
             assert!(matches!(
-                prepare(&mut connection),
+                prepare(&mut connection, None, None),
                 Err(Error::SchemaVersion(version)) if version == unsupported
             ));
         }
+
+        let future = SCHEMA_VERSION + 1;
+        let mut connection = Connection::open_in_memory().unwrap();
+        connection
+            .execute_batch(&format!("PRAGMA user_version={future};"))
+            .unwrap();
+        assert!(matches!(
+            prepare(&mut connection, None, None),
+            Err(Error::SchemaVersionTooNew {
+                found,
+                supported,
+            }) if found == future && supported == SCHEMA_VERSION
+        ));
+    }
+
+    #[test]
+    fn migrates_incrementally_and_backs_up_existing_file_database() {
+        let (_dir, path) = temp_db_path();
+        let mut connection = Connection::open(&path).unwrap();
+        connection
+            .execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;")
+            .unwrap();
+        prepare(&mut connection, Some(&path), Some("app-1")).unwrap();
+        connection
+            .execute("INSERT INTO meta(id, app_id) VALUES (1, 'app-1')", [])
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO user_mapping(openid, auto_id) VALUES ('U1', 42)",
+                [],
+            )
+            .unwrap();
+
+        let migrations = [
+            Migration {
+                from_version: BASELINE_SCHEMA_VERSION,
+                to_version: BASELINE_SCHEMA_VERSION + 1,
+                disable_foreign_keys: false,
+                apply: |tx| {
+                    tx.execute_batch(
+                        "CREATE TABLE migration_v1 (k TEXT PRIMARY KEY, v TEXT NOT NULL);",
+                    )
+                    .map_err(database)
+                },
+            },
+            Migration {
+                from_version: BASELINE_SCHEMA_VERSION + 1,
+                to_version: BASELINE_SCHEMA_VERSION + 2,
+                disable_foreign_keys: false,
+                apply: |tx| {
+                    tx.execute("INSERT INTO migration_v1(k, v) VALUES ('step', 'two')", [])
+                        .map_err(database)?;
+                    Ok(())
+                },
+            },
+        ];
+
+        prepare_with_migrations(&mut connection, Some(&path), Some("app-1"), &migrations).unwrap();
+        assert_eq!(
+            read_user_version(&connection).unwrap(),
+            BASELINE_SCHEMA_VERSION + 2
+        );
+        let value: String = connection
+            .query_row("SELECT v FROM migration_v1 WHERE k='step'", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(value, "two");
+
+        // 备份文件存在、版本仍为旧基线且包含原数据。
+        let backup_path = path
+            .parent()
+            .unwrap()
+            .join(format!("qbridge.sqlite.bak-{BASELINE_SCHEMA_VERSION}"));
+        assert!(backup_path.is_file());
+        let backup = Connection::open(&backup_path).unwrap();
+        assert_eq!(read_user_version(&backup).unwrap(), BASELINE_SCHEMA_VERSION);
+        let backed_up_id: i64 = backup
+            .query_row(
+                "SELECT auto_id FROM user_mapping WHERE openid='U1'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(backed_up_id, 42);
+        drop(backup);
+
+        // 再次运行应幂等，不重复创建第二个备份。
+        prepare_with_migrations(&mut connection, Some(&path), Some("app-1"), &migrations).unwrap();
+        let second_backup = path
+            .parent()
+            .unwrap()
+            .join(format!("qbridge.sqlite.bak-{BASELINE_SCHEMA_VERSION}.1"));
+        assert!(!second_backup.exists());
+    }
+
+    #[test]
+    fn rolls_back_failed_migration_without_advancing_user_version() {
+        let mut connection = Connection::open_in_memory().unwrap();
+        connection.execute_batch("PRAGMA foreign_keys=ON;").unwrap();
+        prepare(&mut connection, None, None).unwrap();
+
+        let migrations = [
+            Migration {
+                from_version: BASELINE_SCHEMA_VERSION,
+                to_version: BASELINE_SCHEMA_VERSION + 1,
+                disable_foreign_keys: false,
+                apply: |tx| {
+                    tx.execute_batch("CREATE TABLE step_one (id INTEGER PRIMARY KEY);")
+                        .map_err(database)
+                },
+            },
+            Migration {
+                from_version: BASELINE_SCHEMA_VERSION + 1,
+                to_version: BASELINE_SCHEMA_VERSION + 2,
+                disable_foreign_keys: false,
+                apply: |tx| {
+                    tx.execute_batch("CREATE TABLE step_two (id INTEGER PRIMARY KEY);")
+                        .map_err(database)?;
+                    Err(Error::Database("simulated migration failure".into()))
+                },
+            },
+        ];
+
+        let error = prepare_with_migrations(&mut connection, None, None, &migrations).unwrap_err();
+        assert!(matches!(error, Error::Database(_)));
+        assert_eq!(
+            read_user_version(&connection).unwrap(),
+            BASELINE_SCHEMA_VERSION + 1
+        );
+        let step_one_exists: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='step_one'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let step_two_exists: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='step_two'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(step_one_exists, 1);
+        assert_eq!(step_two_exists, 0);
+    }
+
+    #[test]
+    fn supports_foreign_key_disabled_table_rebuild_and_enforces_foreign_key_check() {
+        let mut connection = Connection::open_in_memory().unwrap();
+        connection.execute_batch("PRAGMA foreign_keys=ON;").unwrap();
+        prepare(&mut connection, None, None).unwrap();
+        connection
+            .execute("INSERT INTO meta(id, app_id) VALUES (1, 'app')", [])
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO user_mapping(openid, auto_id) VALUES ('U1', 1)",
+                [],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO private_profile_cache(app_id, user_openid, updated_at, expires_at)
+                 VALUES ('app', 'U1', 1, 10)",
+                [],
+            )
+            .unwrap();
+
+        // 破坏外键引用的迁移会被 foreign_key_check 拦截并回滚，且恢复 foreign_keys=ON。
+        let broken = [Migration {
+            from_version: BASELINE_SCHEMA_VERSION,
+            to_version: BASELINE_SCHEMA_VERSION + 1,
+            disable_foreign_keys: true,
+            apply: |tx| {
+                tx.execute("DELETE FROM user_mapping WHERE openid='U1'", [])
+                    .map_err(database)?;
+                Ok(())
+            },
+        }];
+        let error =
+            prepare_with_migrations(&mut connection, None, Some("app"), &broken).unwrap_err();
+        assert!(
+            error.to_string().contains("foreign key check failed"),
+            "{error}"
+        );
+        assert_eq!(
+            read_user_version(&connection).unwrap(),
+            BASELINE_SCHEMA_VERSION
+        );
+        let fk_enabled: i64 = connection
+            .query_row("PRAGMA foreign_keys", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(fk_enabled, 1);
+
+        // 合法的重建表迁移能通过校验并恢复 foreign_keys=ON。
+        let rebuild = [Migration {
+            from_version: BASELINE_SCHEMA_VERSION,
+            to_version: BASELINE_SCHEMA_VERSION + 1,
+            disable_foreign_keys: true,
+            apply: |tx| {
+                tx.execute_batch(
+                    "CREATE TABLE user_mapping_new (
+                        openid TEXT PRIMARY KEY NOT NULL,
+                        auto_id INTEGER,
+                        custom_id INTEGER,
+                        onebot_id INTEGER AS (COALESCE(custom_id, auto_id)) STORED NOT NULL UNIQUE,
+                        seen_private INTEGER NOT NULL DEFAULT 0 CHECK(seen_private IN (0,1)),
+                        CHECK(auto_id > 0),
+                        CHECK(custom_id > 0)
+                     );
+                     INSERT INTO user_mapping_new(openid, auto_id, custom_id, seen_private)
+                     SELECT openid, auto_id, custom_id, seen_private FROM user_mapping;
+                     DROP TABLE user_mapping;
+                     ALTER TABLE user_mapping_new RENAME TO user_mapping;
+                     CREATE INDEX user_auto_id ON user_mapping(auto_id);",
+                )
+                .map_err(database)
+            },
+        }];
+        prepare_with_migrations(&mut connection, None, Some("app"), &rebuild).unwrap();
+        assert_eq!(
+            read_user_version(&connection).unwrap(),
+            BASELINE_SCHEMA_VERSION + 1
+        );
+        let fk_enabled: i64 = connection
+            .query_row("PRAGMA foreign_keys", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(fk_enabled, 1);
+    }
+
+    #[test]
+    fn checks_app_id_before_running_migrations() {
+        let (_dir, path) = temp_db_path();
+        let mut connection = Connection::open(&path).unwrap();
+        prepare(&mut connection, Some(&path), Some("app-a")).unwrap();
+        connection
+            .execute("INSERT INTO meta(id, app_id) VALUES (1, 'app-a')", [])
+            .unwrap();
+
+        let migrations = [Migration {
+            from_version: BASELINE_SCHEMA_VERSION,
+            to_version: BASELINE_SCHEMA_VERSION + 1,
+            disable_foreign_keys: false,
+            apply: |tx| {
+                tx.execute_batch("CREATE TABLE should_not_exist (id INTEGER PRIMARY KEY);")
+                    .map_err(database)
+            },
+        }];
+
+        let error =
+            prepare_with_migrations(&mut connection, Some(&path), Some("app-b"), &migrations)
+                .unwrap_err();
+        assert!(matches!(error, Error::AppMismatch));
+        assert_eq!(
+            read_user_version(&connection).unwrap(),
+            BASELINE_SCHEMA_VERSION
+        );
+        let backup_path = path
+            .parent()
+            .unwrap()
+            .join(format!("qbridge.sqlite.bak-{BASELINE_SCHEMA_VERSION}"));
+        assert!(!backup_path.exists());
+    }
+
+    #[test]
+    fn rejects_missing_migration_path_without_backup() {
+        let (_dir, path) = temp_db_path();
+        let mut connection = Connection::open(&path).unwrap();
+        prepare(&mut connection, Some(&path), Some("app")).unwrap();
+        connection
+            .execute("INSERT INTO meta(id, app_id) VALUES (1, 'app')", [])
+            .unwrap();
+
+        let gapped = [Migration {
+            from_version: BASELINE_SCHEMA_VERSION + 1,
+            to_version: BASELINE_SCHEMA_VERSION + 2,
+            disable_foreign_keys: false,
+            apply: |_| Ok(()),
+        }];
+        let error = prepare_with_migrations(&mut connection, Some(&path), Some("app"), &gapped)
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            Error::MigrationPathMissing {
+                from,
+                target,
+            } if from == BASELINE_SCHEMA_VERSION && target == BASELINE_SCHEMA_VERSION + 2
+        ));
+        let backup_path = path
+            .parent()
+            .unwrap()
+            .join(format!("qbridge.sqlite.bak-{BASELINE_SCHEMA_VERSION}"));
+        assert!(!backup_path.exists());
+    }
+
+    #[test]
+    fn fresh_database_runs_all_migrations_without_creating_backup() {
+        let (_dir, path) = temp_db_path();
+        let mut connection = Connection::open(&path).unwrap();
+        let migrations = [Migration {
+            from_version: BASELINE_SCHEMA_VERSION,
+            to_version: BASELINE_SCHEMA_VERSION + 1,
+            disable_foreign_keys: false,
+            apply: |tx| {
+                tx.execute_batch("CREATE TABLE fresh_migrated (id INTEGER PRIMARY KEY);")
+                    .map_err(database)
+            },
+        }];
+
+        prepare_with_migrations(&mut connection, Some(&path), Some("app"), &migrations).unwrap();
+        assert_eq!(
+            read_user_version(&connection).unwrap(),
+            BASELINE_SCHEMA_VERSION + 1
+        );
+        let backup_path = path
+            .parent()
+            .unwrap()
+            .join(format!("qbridge.sqlite.bak-{BASELINE_SCHEMA_VERSION}"));
+        assert!(!backup_path.exists());
     }
 }

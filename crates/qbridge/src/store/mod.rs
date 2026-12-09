@@ -41,9 +41,15 @@ pub enum Error {
     #[error("the database belongs to a different app_id")]
     AppMismatch,
     #[error(
-        "database schema version {0} is not supported. Stop QBridge, keep mappings.toml, back up the database at storage.path, then move or delete the database and restart"
+        "database schema version {0} is not supported for automatic migration. Stop QBridge, keep mappings.toml, back up the database at storage.path, then move or delete the database and restart"
     )]
     SchemaVersion(i64),
+    #[error(
+        "database schema version {found} is newer than supported version {supported}; upgrade QBridge instead of deleting the database"
+    )]
+    SchemaVersionTooNew { found: i64, supported: i64 },
+    #[error("no database migration path from schema version {from} to {target}")]
+    MigrationPathMissing { from: i64, target: i64 },
     #[error("deterministic identity id collision")]
     IdentityCollision,
     #[error("target id is already bound to another OpenID")]
@@ -371,7 +377,7 @@ impl Store {
                 "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON;",
             )
             .map_err(database)?;
-        schema::prepare(&mut connection)?;
+        schema::prepare(&mut connection, Some(path), Some(app_id))?;
         let stored: Option<String> = connection
             .query_row("SELECT app_id FROM meta WHERE id=1", [], |row| row.get(0))
             .optional()
