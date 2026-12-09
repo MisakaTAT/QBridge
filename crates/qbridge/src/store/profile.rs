@@ -190,7 +190,7 @@ impl Store {
     ) -> Result<Option<(i64, String)>, Error> {
         let app_id = self.app_id.clone();
         let user = user.clone();
-        let profile = self.call(move |connection| {
+        let profile = self.read(move |connection| {
             connection.query_row(
                 "SELECT u.onebot_id, p.nickname FROM private_profile_cache p
                  JOIN user_mapping u ON u.openid=p.user_openid
@@ -210,7 +210,7 @@ impl Store {
         let app_id = self.app_id.clone();
         let peer = peer.clone();
         let openid = openid.to_owned();
-        self.call(move |connection| {
+        self.read(move |connection| {
             let names = |row: &Row<'_>| {
                 Ok((
                     row.get::<_, Option<String>>(0)?,
@@ -245,7 +245,7 @@ impl Store {
 
     pub(crate) async fn private_friends(&self, now: i64) -> Result<Vec<(i64, String)>, Error> {
         let app_id = self.app_id.clone();
-        self.call(move |connection| {
+        self.read(move |connection| {
             let mut statement = connection.prepare_cached(
                 "SELECT u.onebot_id, COALESCE(p.nickname, '') FROM user_mapping u
                  LEFT JOIN private_profile_cache p ON p.app_id=?1 AND p.user_openid=u.openid AND p.expires_at>?2

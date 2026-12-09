@@ -32,16 +32,25 @@ pub fn spawn(
     let mut changed = outbox.as_ref().map(|outbox| outbox.subscribe());
     hub.spawn_background(async move {
         loop {
-            if cancel.is_cancelled() { break; }
+            if cancel.is_cancelled() {
+                break;
+            }
+            if let Some(changed) = changed.as_mut() {
+                let _ = changed.borrow_and_update();
+            }
+            let mut retry_poll = false;
             let pending = if let (Some(outbox), Some(destination)) = (&outbox, &destination) {
                 match outbox.next(destination.clone()).await {
                     Ok(pending) => pending,
                     Err(error) => {
+                        retry_poll = true;
                         tracing::warn!(target = index, reason = %error, "could not read POST message outbox");
                         None
                     }
                 }
-            } else { None };
+            } else {
+                None
+            };
             let (delivery, id) = if let Some((id, payload)) = pending {
                 let value = match serde_json::from_str(&payload) {
                     Ok(value) => value,
@@ -62,7 +71,7 @@ pub fn spawn(
                         let changed = changed.as_mut().expect("outbox watch receiver");
                         let _ = changed.changed().await;
                     }, if changed.is_some() => continue,
-                    _ = tokio::time::sleep(OUTBOX_POLL), if outbox.is_some() => continue,
+                    _ = tokio::time::sleep(OUTBOX_POLL), if retry_poll => continue,
                 };
                 (delivery, None)
             };

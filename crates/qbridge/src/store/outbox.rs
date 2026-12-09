@@ -69,7 +69,7 @@ impl MessageTransaction<'_> {
 
 impl Outbox {
     pub(crate) async fn next(&self, destination: String) -> Result<Option<(i32, String)>, Error> {
-        self.store.call(move |db| {
+        self.store.read(move |db| {
             db.prepare_cached(
                 "SELECT message_id, payload FROM message_destination JOIN message_delivery USING(message_id)
                  WHERE destination=?1 ORDER BY message_id LIMIT 1",

@@ -20,10 +20,27 @@ pub(crate) enum ImageScene {
 }
 
 impl ImageScene {
-    fn table(self) -> &'static str {
+    fn select_file_info_sql(self) -> &'static str {
         match self {
-            Self::Private => "private_image_file_info",
-            Self::Group => "group_image_file_info",
+            Self::Private => {
+                "SELECT file_info FROM private_image_file_info WHERE md5=?1 AND (expires_at IS NULL OR expires_at>?2)"
+            }
+            Self::Group => {
+                "SELECT file_info FROM group_image_file_info WHERE md5=?1 AND (expires_at IS NULL OR expires_at>?2)"
+            }
+        }
+    }
+
+    fn upsert_file_info_sql(self) -> &'static str {
+        match self {
+            Self::Private => {
+                "INSERT INTO private_image_file_info VALUES(?1, ?2, ?3) ON CONFLICT(md5) DO UPDATE \
+                 SET file_info=excluded.file_info, expires_at=excluded.expires_at"
+            }
+            Self::Group => {
+                "INSERT INTO group_image_file_info VALUES(?1, ?2, ?3) ON CONFLICT(md5) DO UPDATE \
+                 SET file_info=excluded.file_info, expires_at=excluded.expires_at"
+            }
         }
     }
 }
@@ -35,14 +52,16 @@ impl Store {
         now: i64,
     ) -> Result<Option<(u32, u32)>, Error> {
         let url = url.to_owned();
-        self.call(move |db| {
-            db.query_row(
-                "SELECT width, height FROM image_url_dimensions WHERE url=?1 AND expires_at>?2",
-                params![url, now],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()
-            .map_err(database)
+        self.read(move |db| {
+            let mut statement = db
+                .prepare_cached(
+                    "SELECT width, height FROM image_url_dimensions WHERE url=?1 AND expires_at>?2",
+                )
+                .map_err(database)?;
+            statement
+                .query_row(params![url, now], |row| Ok((row.get(0)?, row.get(1)?)))
+                .optional()
+                .map_err(database)
         })
         .await
     }
@@ -69,14 +88,14 @@ impl Store {
 
     pub(crate) async fn image_md5(&self, url: &str, now: i64) -> Result<Option<String>, Error> {
         let url = url.to_owned();
-        self.call(move |db| {
-            db.query_row(
-                "SELECT md5 FROM image_url_md5 WHERE url=?1 AND expires_at>?2",
-                params![url, now],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(database)
+        self.read(move |db| {
+            let mut statement = db
+                .prepare_cached("SELECT md5 FROM image_url_md5 WHERE url=?1 AND expires_at>?2")
+                .map_err(database)?;
+            statement
+                .query_row(params![url, now], |row| row.get(0))
+                .optional()
+                .map_err(database)
         })
         .await
     }
@@ -125,15 +144,14 @@ impl Store {
         now: i64,
     ) -> Result<Option<String>, Error> {
         let md5 = md5.to_owned();
-        self.call(move |db| {
-            let table = scene.table();
-            db.query_row(
-                &format!("SELECT file_info FROM {table} WHERE md5=?1 AND (expires_at IS NULL OR expires_at>?2)"),
-                params![md5, now],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(database)
+        self.read(move |db| {
+            let mut statement = db
+                .prepare_cached(scene.select_file_info_sql())
+                .map_err(database)?;
+            statement
+                .query_row(params![md5, now], |row| row.get(0))
+                .optional()
+                .map_err(database)
         })
         .await
     }
@@ -146,15 +164,12 @@ impl Store {
         expires_at: Option<i64>,
     ) -> Result<(), Error> {
         self.call(move |db| {
-            let table = scene.table();
-            db.execute(
-                &format!(
-                    "INSERT INTO {table} VALUES(?1, ?2, ?3) ON CONFLICT(md5) DO UPDATE
-                          SET file_info=excluded.file_info, expires_at=excluded.expires_at"
-                ),
-                params![md5, file_info, expires_at],
-            )
-            .map_err(database)?;
+            let mut statement = db
+                .prepare_cached(scene.upsert_file_info_sql())
+                .map_err(database)?;
+            statement
+                .execute(params![md5, file_info, expires_at])
+                .map_err(database)?;
             Ok(())
         })
         .await
@@ -162,15 +177,17 @@ impl Store {
 
     pub(crate) async fn material_url(&self, md5: &str, now: i64) -> Result<Option<String>, Error> {
         let md5 = md5.to_owned();
-        self.call(move |db| {
-            db.query_row(
-                "SELECT url FROM media_image_cache WHERE md5=?1 AND expires_at>?2
-                 ORDER BY expires_at DESC, image_id ASC LIMIT 1",
-                params![md5, now],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(database)
+        self.read(move |db| {
+            let mut statement = db
+                .prepare_cached(
+                    "SELECT url FROM media_image_cache WHERE md5=?1 AND expires_at>?2 \
+                     ORDER BY expires_at DESC, image_id ASC LIMIT 1",
+                )
+                .map_err(database)?;
+            statement
+                .query_row(params![md5, now], |row| row.get(0))
+                .optional()
+                .map_err(database)
         })
         .await
     }
@@ -224,7 +241,7 @@ impl Store {
 
     #[cfg(test)]
     pub(crate) async fn oldest_materials(&self) -> Result<Vec<String>, Error> {
-        self.call(|db| {
+        self.read(|db| {
             material_ids(
                 db,
                 "SELECT image_id FROM media_image_cache ORDER BY expires_at, image_id LIMIT 10",
@@ -234,7 +251,7 @@ impl Store {
     }
 
     pub(crate) async fn material_count(&self) -> Result<usize, Error> {
-        self.call(|db| {
+        self.read(|db| {
             let count: i64 = db
                 .query_row("SELECT COUNT(*) FROM media_image_cache", [], |row| {
                     row.get(0)
@@ -250,7 +267,7 @@ impl Store {
         cursor: Option<(i64, String)>,
         limit: usize,
     ) -> Result<Vec<(String, i64)>, Error> {
-        self.call(move |db| {
+        self.read(move |db| {
             let limit = i64::try_from(limit).unwrap_or(i64::MAX);
             match cursor {
                 None => {
@@ -332,17 +349,14 @@ fn material_ids(db: &Connection, sql: &str) -> Result<Vec<String>, Error> {
 }
 
 pub(super) fn clean_expired(db: &Connection, now: i64) -> Result<(), Error> {
-    for table in [
-        "image_url_md5",
-        "image_url_dimensions",
-        ImageScene::Private.table(),
-        ImageScene::Group.table(),
+    for sql in [
+        "DELETE FROM image_url_md5 WHERE expires_at<=?1",
+        "DELETE FROM image_url_dimensions WHERE expires_at<=?1",
+        "DELETE FROM private_image_file_info WHERE expires_at<=?1",
+        "DELETE FROM group_image_file_info WHERE expires_at<=?1",
     ] {
-        db.execute(
-            &format!("DELETE FROM {table} WHERE expires_at<=?1"),
-            params![now],
-        )
-        .map_err(database)?;
+        let mut statement = db.prepare_cached(sql).map_err(database)?;
+        statement.execute(params![now]).map_err(database)?;
     }
     Ok(())
 }

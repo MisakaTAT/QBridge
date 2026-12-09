@@ -10,18 +10,14 @@ use crate::{
     web::{self, RuntimeState, WebState},
 };
 use async_trait::async_trait;
-use futures_util::StreamExt;
 use qbridge_ob11::event::LifecycleType;
 use qbridge_ob11::{Action, Call};
-use qbridge_qq::{
-    Client, GatewayConfig, SessionStore, Webhook, WebhookConfig, gateway::GatewayStream,
-    webhook::WebhookStream,
-};
+use qbridge_qq::{Client, GatewayConfig, SessionStore, Webhook, WebhookConfig};
 use serde_json::Value;
 use std::{
     net::SocketAddr,
     path::{Path, PathBuf},
-    sync::{Arc, atomic::AtomicBool},
+    sync::Arc,
     time::Duration,
 };
 use tokio::{
@@ -30,8 +26,10 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
-mod gateway;
 mod health;
+mod pump;
+
+use pump::EventSource;
 
 pub use health::healthcheck;
 
@@ -594,20 +592,6 @@ impl Handler for AppHandler {
     }
 }
 
-enum Source {
-    Gateway(GatewayStream),
-    Webhook(WebhookStream),
-}
-
-impl Source {
-    fn online(&self) -> Arc<AtomicBool> {
-        match self {
-            Self::Gateway(stream) => stream.online(),
-            Self::Webhook(stream) => stream.online(),
-        }
-    }
-}
-
 async fn run_once(
     config: &ResolvedConfig,
     endpoints: &Endpoints,
@@ -758,26 +742,7 @@ async fn run_once(
     let capacity = config.limits.queue_capacity;
     let source_task = tokio::spawn(async move {
         let hub_cancel = pump_hub.cancellation();
-        let pump = async {
-            match source {
-                Source::Gateway(stream) => {
-                    gateway::pump(stream, pump_bridge, &pump_hub, capacity).await
-                }
-                Source::Webhook(mut stream) => {
-                    while let Some(envelope) = stream.next().await {
-                        if let Some(event) = crate::bridge::events::translate_with_outbox(
-                            &pump_bridge,
-                            envelope,
-                            pump_hub.outbox(),
-                        )
-                        .await
-                        {
-                            pump_hub.publish_inbound(event);
-                        }
-                    }
-                }
-            }
-        };
+        let pump = pump::pump(source, pump_bridge, &pump_hub, capacity);
         tokio::select! {
             _ = pump_cancel.cancelled() => {},
             _ = hub_cancel.cancelled() => {},
@@ -875,7 +840,7 @@ async fn create_source(
     limits: &crate::config::ResolvedLimits,
     qq: Arc<Client>,
     store: &Store,
-) -> Result<Source, AppError> {
+) -> Result<EventSource, AppError> {
     match qq_config.source {
         crate::config::QqSource::Gateway => {
             let session_store: Arc<dyn SessionStore> = Arc::new(store.clone());
@@ -889,7 +854,7 @@ async fn create_source(
                 },
                 session_store,
             );
-            Ok(Source::Gateway(stream))
+            Ok(EventSource::Gateway(stream))
         }
         crate::config::QqSource::Webhook => {
             let webhook = qq_config
@@ -905,7 +870,7 @@ async fn create_source(
                     limits.queue_capacity,
                 )
                 .await?;
-            Ok(Source::Webhook(stream))
+            Ok(EventSource::Webhook(stream))
         }
     }
 }

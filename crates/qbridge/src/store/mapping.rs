@@ -6,7 +6,7 @@ use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, 
 use serde::{Deserialize, Serialize};
 use sha1::{Digest, Sha1};
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     path::Path,
     sync::atomic::Ordering,
 };
@@ -122,6 +122,34 @@ impl IdentityKind {
         }
     }
 
+    fn insert_auto_sql(self) -> &'static str {
+        match self {
+            Self::User => "INSERT INTO user_mapping(openid, auto_id) VALUES (?1, ?2)",
+            Self::Group => "INSERT INTO group_mapping(openid, auto_id) VALUES (?1, ?2)",
+        }
+    }
+
+    fn select_openid_sql(self) -> &'static str {
+        match self {
+            Self::User => "SELECT openid FROM user_mapping WHERE onebot_id=?1",
+            Self::Group => "SELECT openid FROM group_mapping WHERE onebot_id=?1",
+        }
+    }
+
+    fn select_id_sql(self) -> &'static str {
+        match self {
+            Self::User => "SELECT onebot_id FROM user_mapping WHERE openid=?1",
+            Self::Group => "SELECT onebot_id FROM group_mapping WHERE openid=?1",
+        }
+    }
+
+    fn select_custom_id_sql(self) -> &'static str {
+        match self {
+            Self::User => "SELECT custom_id FROM user_mapping WHERE openid=?1",
+            Self::Group => "SELECT custom_id FROM group_mapping WHERE openid=?1",
+        }
+    }
+
     pub(crate) fn validate_openid(self, openid: &str) -> Result<(), MappingError> {
         match self {
             Self::User => UserOpenId::new(openid).map(|_| ()),
@@ -196,30 +224,124 @@ const MAX_CACHED_NUMBERS: usize = 32_768;
 const MAX_AUTO_ID: &str = "SELECT MAX(COALESCE((SELECT MAX(auto_id) FROM user_mapping), 0),
                                     COALESCE((SELECT MAX(auto_id) FROM group_mapping), 0))";
 
+#[derive(Default)]
+pub(super) struct IdentityCache {
+    users_by_openid: HashMap<String, i64>,
+    groups_by_openid: HashMap<String, i64>,
+    by_id: HashMap<(IdentityKind, i64), String>,
+    order: VecDeque<(IdentityKind, String)>,
+    generation: u64,
+}
+
+impl IdentityCache {
+    fn by_openid(&self, kind: IdentityKind) -> &HashMap<String, i64> {
+        match kind {
+            IdentityKind::User => &self.users_by_openid,
+            IdentityKind::Group => &self.groups_by_openid,
+        }
+    }
+
+    fn by_openid_mut(&mut self, kind: IdentityKind) -> &mut HashMap<String, i64> {
+        match kind {
+            IdentityKind::User => &mut self.users_by_openid,
+            IdentityKind::Group => &mut self.groups_by_openid,
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.users_by_openid.len() + self.groups_by_openid.len()
+    }
+
+    fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    fn get_id(&self, kind: IdentityKind, openid: &str) -> Option<i64> {
+        self.by_openid(kind).get(openid).copied()
+    }
+
+    fn get_openid(&self, kind: IdentityKind, id: i64) -> Option<String> {
+        self.by_id.get(&(kind, id)).cloned()
+    }
+
+    fn insert(&mut self, kind: IdentityKind, openid: String, id: i64) {
+        self.insert_with_limit(kind, openid, id, MAX_CACHED_NUMBERS);
+    }
+
+    fn insert_with_limit(&mut self, kind: IdentityKind, openid: String, id: i64, limit: usize) {
+        if self.by_openid(kind).get(openid.as_str()) == Some(&id) {
+            return;
+        }
+        if let Some(old_id) = self.by_openid_mut(kind).insert(openid.clone(), id) {
+            self.by_id.remove(&(kind, old_id));
+        }
+        if let Some(old_openid) = self.by_id.insert((kind, id), openid.clone())
+            && old_openid != openid
+        {
+            self.by_openid_mut(kind).remove(&old_openid);
+        }
+        self.order.push_back((kind, openid));
+        while self.len() > limit {
+            let Some((oldest_kind, oldest_openid)) = self.order.pop_front() else {
+                break;
+            };
+            if let Some(evicted_id) = self.by_openid_mut(oldest_kind).remove(&oldest_openid)
+                && self
+                    .by_id
+                    .get(&(oldest_kind, evicted_id))
+                    .map(String::as_str)
+                    == Some(oldest_openid.as_str())
+            {
+                self.by_id.remove(&(oldest_kind, evicted_id));
+            }
+        }
+    }
+
+    fn insert_if_generation(
+        &mut self,
+        expected_generation: u64,
+        kind: IdentityKind,
+        openid: String,
+        id: i64,
+    ) {
+        if self.generation == expected_generation {
+            self.insert(kind, openid, id);
+        }
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.users_by_openid.clear();
+        self.groups_by_openid.clear();
+        self.by_id.clear();
+        self.order.clear();
+        self.generation = self.generation.wrapping_add(1);
+    }
+}
+
 impl Store {
     /// 查询或分配号码。同一个用户 OpenID 在私聊和群聊中共用一行。
     pub async fn identity(&self, kind: IdentityKind, openid: &str) -> Result<i64, Error> {
-        let key = (kind, openid.to_owned());
         self.metrics.lookups.fetch_add(1, Ordering::Relaxed);
-        if let Some(id) = self.identity_cache.lock().unwrap().get(&key).copied() {
-            self.metrics.cache_hits.fetch_add(1, Ordering::Relaxed);
-            return Ok(id);
+        {
+            let cache = self.identity_cache.lock().unwrap();
+            if let Some(id) = cache.get_id(kind, openid) {
+                self.metrics.cache_hits.fetch_add(1, Ordering::Relaxed);
+                return Ok(id);
+            }
         }
         self.metrics.cache_misses.fetch_add(1, Ordering::Relaxed);
         kind.validate_openid(openid)
             .map_err(|_| Error::InvalidConfig)?;
+        let openid = openid.to_owned();
         let store = self.clone();
         self.call(move |connection| {
             let transaction = connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(database)?;
-            let id = store.ensure_mapping(&transaction, key.0, &key.1)?;
-            transaction.commit().map_err(database)?;
+            let id = store.ensure_mapping(&transaction, kind, &openid)?;
             let mut cache = store.identity_cache.lock().unwrap();
-            if cache.len() >= MAX_CACHED_NUMBERS {
-                cache.clear();
-            }
-            cache.insert(key, id);
+            transaction.commit().map_err(database)?;
+            cache.insert(kind, openid, id);
             Ok(id)
         })
         .await
@@ -264,39 +386,80 @@ impl Store {
                 }
             }
         };
-        transaction
-            .execute(
-                &format!(
-                    "INSERT INTO {}(openid, auto_id) VALUES (?1, ?2)",
-                    kind.table()
-                ),
-                params![openid, id],
-            )
+        let mut insert = transaction
+            .prepare_cached(kind.insert_auto_sql())
             .map_err(database)?;
+        insert.execute(params![openid, id]).map_err(database)?;
         Ok(id)
     }
 
     pub async fn openid(&self, kind: IdentityKind, id: i64) -> Result<Option<String>, Error> {
-        self.call(move |connection| mapping_openid(connection, kind, id))
-            .await
+        self.metrics.lookups.fetch_add(1, Ordering::Relaxed);
+        let generation = {
+            let cache = self.identity_cache.lock().unwrap();
+            if let Some(openid) = cache.get_openid(kind, id) {
+                self.metrics.cache_hits.fetch_add(1, Ordering::Relaxed);
+                return Ok(Some(openid));
+            }
+            cache.generation()
+        };
+        self.metrics.cache_misses.fetch_add(1, Ordering::Relaxed);
+        let openid = self
+            .read(move |connection| mapping_openid(connection, kind, id))
+            .await?;
+        if let Some(openid) = &openid {
+            self.identity_cache.lock().unwrap().insert_if_generation(
+                generation,
+                kind,
+                openid.clone(),
+                id,
+            );
+        }
+        Ok(openid)
     }
 
     pub(crate) async fn message_openids(
         &self,
         keys: HashSet<(IdentityKind, i64)>,
-    ) -> Result<std::collections::HashMap<(IdentityKind, i64), String>, Error> {
-        self.call(move |connection| {
-            let transaction = connection.transaction().map_err(database)?;
-            let mut openids = std::collections::HashMap::with_capacity(keys.len());
+    ) -> Result<HashMap<(IdentityKind, i64), String>, Error> {
+        let mut openids = HashMap::with_capacity(keys.len());
+        let mut missing = Vec::new();
+        let generation = {
+            let cache = self.identity_cache.lock().unwrap();
             for (kind, id) in keys {
-                if let Some(openid) = mapping_openid(&transaction, kind, id)? {
+                self.metrics.lookups.fetch_add(1, Ordering::Relaxed);
+                if let Some(openid) = cache.get_openid(kind, id) {
+                    self.metrics.cache_hits.fetch_add(1, Ordering::Relaxed);
                     openids.insert((kind, id), openid);
+                } else {
+                    self.metrics.cache_misses.fetch_add(1, Ordering::Relaxed);
+                    missing.push((kind, id));
                 }
             }
-            transaction.commit().map_err(database)?;
-            Ok(openids)
-        })
-        .await
+            cache.generation()
+        };
+        if missing.is_empty() {
+            return Ok(openids);
+        }
+        let fetched = self
+            .read(move |connection| {
+                let mut found = Vec::with_capacity(missing.len());
+                for (kind, id) in missing {
+                    if let Some(openid) = mapping_openid(connection, kind, id)? {
+                        found.push((kind, id, openid));
+                    }
+                }
+                Ok(found)
+            })
+            .await?;
+        if !fetched.is_empty() {
+            let mut cache = self.identity_cache.lock().unwrap();
+            for (kind, id, openid) in fetched {
+                cache.insert_if_generation(generation, kind, openid.clone(), id);
+                openids.insert((kind, id), openid);
+            }
+        }
+        Ok(openids)
     }
 
     pub(crate) async fn number(&self, peer: &Peer) -> Result<i64, Error> {
@@ -304,15 +467,34 @@ impl Store {
             Peer::User(_) => IdentityKind::User,
             Peer::Group(_) => IdentityKind::Group,
         };
+        self.metrics.lookups.fetch_add(1, Ordering::Relaxed);
+        let generation = {
+            let cache = self.identity_cache.lock().unwrap();
+            if let Some(id) = cache.get_id(kind, peer.openid()) {
+                self.metrics.cache_hits.fetch_add(1, Ordering::Relaxed);
+                return Ok(id);
+            }
+            cache.generation()
+        };
+        self.metrics.cache_misses.fetch_add(1, Ordering::Relaxed);
         let openid = peer.openid().to_owned();
-        self.call(move |connection| {
-            mapping_id(connection, kind, &openid).and_then(|id| id.ok_or(Error::UnknownTarget))
-        })
-        .await
+        let openid_for_cache = openid.clone();
+        let id = self
+            .read(move |connection| {
+                mapping_id(connection, kind, &openid).and_then(|id| id.ok_or(Error::UnknownTarget))
+            })
+            .await?;
+        self.identity_cache.lock().unwrap().insert_if_generation(
+            generation,
+            kind,
+            openid_for_cache,
+            id,
+        );
+        Ok(id)
     }
 
     pub(crate) async fn group_openids(&self) -> Result<Vec<GroupOpenId>, Error> {
-        self.call(move |connection| {
+        self.read(move |connection| {
             let mut statement = connection
                 .prepare_cached("SELECT openid FROM group_mapping ORDER BY onebot_id")
                 .map_err(database)?;
@@ -333,7 +515,7 @@ impl Store {
         offset: i64,
         limit: i64,
     ) -> Result<Vec<KnownIdentity>, Error> {
-        self.call(move |connection| {
+        self.read(move |connection| {
             let mut statement = connection
                 .prepare_cached(
                     "SELECT onebot_id, kind, openid FROM (
@@ -359,8 +541,7 @@ impl Store {
     }
 
     pub(crate) async fn custom_mappings(&self) -> Result<CustomMappings, Error> {
-        self.call(|connection| read_custom_mappings(connection))
-            .await
+        self.read(read_custom_mappings).await
     }
 
     pub(crate) async fn custom_number(
@@ -369,7 +550,7 @@ impl Store {
         openid: &str,
     ) -> Result<Option<i64>, Error> {
         let openid = openid.to_owned();
-        self.call(move |connection| custom_id(connection, kind, &openid))
+        self.read(move |connection| custom_id(connection, kind, &openid))
             .await
     }
 
@@ -638,12 +819,11 @@ fn mapping_openid(
     kind: IdentityKind,
     id: i64,
 ) -> Result<Option<String>, Error> {
-    connection
-        .query_row(
-            &format!("SELECT openid FROM {} WHERE onebot_id=?1", kind.table()),
-            [id],
-            |row| row.get(0),
-        )
+    let mut statement = connection
+        .prepare_cached(kind.select_openid_sql())
+        .map_err(database)?;
+    statement
+        .query_row([id], |row| row.get(0))
         .optional()
         .map_err(database)
 }
@@ -653,12 +833,11 @@ pub(super) fn mapping_id(
     kind: IdentityKind,
     openid: &str,
 ) -> Result<Option<i64>, Error> {
-    connection
-        .query_row(
-            &format!("SELECT onebot_id FROM {} WHERE openid=?1", kind.table()),
-            [openid],
-            |row| row.get(0),
-        )
+    let mut statement = connection
+        .prepare_cached(kind.select_id_sql())
+        .map_err(database)?;
+    statement
+        .query_row([openid], |row| row.get(0))
         .optional()
         .map_err(database)
 }
@@ -668,12 +847,11 @@ fn custom_id(
     kind: IdentityKind,
     openid: &str,
 ) -> Result<Option<i64>, Error> {
-    connection
-        .query_row(
-            &format!("SELECT custom_id FROM {} WHERE openid=?1", kind.table()),
-            [openid],
-            |row| row.get(0),
-        )
+    let mut statement = connection
+        .prepare_cached(kind.select_custom_id_sql())
+        .map_err(database)?;
+    statement
+        .query_row([openid], |row| row.get(0))
         .optional()
         .map(Option::flatten)
         .map_err(database)
@@ -713,4 +891,41 @@ fn validate_mappings(mappings: &CustomMappings, self_id: i64) -> Result<(), Erro
 
 fn mapping_file_error(error: MappingError) -> Error {
     Error::MappingFile(error.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn identity_cache_supports_bidirectional_lookup_bounded_eviction_and_generation_guard() {
+        let mut cache = IdentityCache::default();
+        cache.insert_with_limit(IdentityKind::User, "U1".into(), 1, 2);
+        cache.insert_with_limit(IdentityKind::User, "U2".into(), 2, 2);
+        assert_eq!(cache.get_id(IdentityKind::User, "U1"), Some(1));
+        assert_eq!(cache.get_openid(IdentityKind::User, 1).as_deref(), Some("U1"));
+        assert_eq!(cache.get_openid(IdentityKind::User, 2).as_deref(), Some("U2"));
+
+        // 超出上限只淘汰最旧项，保留较新项，避免全量清空。
+        cache.insert_with_limit(IdentityKind::Group, "G3".into(), 3, 2);
+        assert_eq!(cache.get_id(IdentityKind::User, "U1"), None);
+        assert_eq!(cache.get_openid(IdentityKind::User, 1), None);
+        assert_eq!(cache.get_id(IdentityKind::User, "U2"), Some(2));
+        assert_eq!(cache.get_openid(IdentityKind::Group, 3).as_deref(), Some("G3"));
+
+        // clear 递增 generation，旧代并发回填不会污染缓存。
+        let stale_gen = cache.generation();
+        cache.clear();
+        cache.insert_if_generation(stale_gen, IdentityKind::User, "STALE".into(), 99);
+        assert_eq!(cache.get_id(IdentityKind::User, "STALE"), None);
+        assert_eq!(cache.get_openid(IdentityKind::User, 99), None);
+
+        let current_gen = cache.generation();
+        cache.insert_if_generation(current_gen, IdentityKind::User, "FRESH".into(), 100);
+        assert_eq!(cache.get_id(IdentityKind::User, "FRESH"), Some(100));
+        assert_eq!(
+            cache.get_openid(IdentityKind::User, 100).as_deref(),
+            Some("FRESH")
+        );
+    }
 }

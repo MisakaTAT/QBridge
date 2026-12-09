@@ -19,11 +19,10 @@ pub(crate) use outbox::{Outbox, WEBSOCKET};
 use serde::Serialize;
 use serde_json::Value;
 use std::{
-    collections::HashMap,
     path::Path,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -122,10 +121,83 @@ fn reply_fifo_sql(peer: &Peer) -> &'static str {
     }
 }
 
-fn message_scope(peer: &Peer) -> (&'static str, &'static str) {
+fn reply_id_sql(peer: &Peer) -> &'static str {
     match peer {
-        Peer::User(_) => ("private", "user_openid"),
-        Peer::Group(_) => ("group", "group_openid"),
+        Peer::User(_) => {
+            "SELECT id FROM message WHERE type='private' AND user_openid=?1 AND reference=?2 \
+             AND expires>?3 AND (source_type=2 OR official_id<>?4) \
+             ORDER BY source_type=2, id DESC LIMIT 1"
+        }
+        Peer::Group(_) => {
+            "SELECT id FROM message WHERE type='group' AND group_openid=?1 AND reference=?2 \
+             AND expires>?3 AND (source_type=2 OR official_id<>?4) \
+             ORDER BY source_type=2, id DESC LIMIT 1"
+        }
+    }
+}
+
+fn quote_sql(peer: &Peer) -> &'static str {
+    match peer {
+        Peer::User(_) => {
+            "SELECT reference, source_type FROM message WHERE id=?1 AND \
+             (source_type=2 OR (type='private' AND user_openid=?2 AND expires>?3))"
+        }
+        Peer::Group(_) => {
+            "SELECT reference, source_type FROM message WHERE id=?1 AND \
+             (source_type=2 OR (type='group' AND group_openid=?2 AND expires>?3))"
+        }
+    }
+}
+
+fn reserve_reply_by_id_sql(peer: &Peer) -> &'static str {
+    match peer {
+        Peer::User(_) => {
+            "SELECT id, official_id, next_seq FROM message \
+             WHERE id=?1 AND type='private' AND user_openid=?2 AND source_type=0 \
+             AND expires>?3 AND created>?4 AND created<=?3+30"
+        }
+        Peer::Group(_) => {
+            "SELECT id, official_id, next_seq FROM message \
+             WHERE id=?1 AND type='group' AND group_openid=?2 AND source_type=0 \
+             AND expires>?3 AND created>?4 AND created<=?3+30"
+        }
+    }
+}
+
+fn reply_window_exists_sql(peer: &Peer) -> &'static str {
+    match peer {
+        Peer::User(_) => {
+            "SELECT 1 FROM message \
+             WHERE type='private' AND user_openid=?1 AND source_type=0 \
+             AND expires>?2 AND created>?3 AND created<=?2+30 \
+             LIMIT 1"
+        }
+        Peer::Group(_) => {
+            "SELECT 1 FROM message \
+             WHERE type='group' AND group_openid=?1 AND source_type=0 \
+             AND expires>?2 AND created>?3 AND created<=?2+30 \
+             LIMIT 1"
+        }
+    }
+}
+
+fn mark_reply_exhausted_sql(peer: &Peer) -> &'static str {
+    match peer {
+        Peer::User(_) => {
+            "UPDATE message SET next_seq=MAX(next_seq, ?1) \
+             WHERE id=?2 AND type='private' AND user_openid=?3 AND source_type=0"
+        }
+        Peer::Group(_) => {
+            "UPDATE message SET next_seq=MAX(next_seq, ?1) \
+             WHERE id=?2 AND type='group' AND group_openid=?3 AND source_type=0"
+        }
+    }
+}
+
+fn message_scope(peer: &Peer) -> &'static str {
+    match peer {
+        Peer::User(_) => "private",
+        Peer::Group(_) => "group",
     }
 }
 
@@ -176,14 +248,12 @@ impl MessageTransaction<'_> {
         reference: &str,
         official_id: &str,
     ) -> Result<Option<i32>, Error> {
-        let (kind, column) = message_scope(peer);
-        self.transaction
+        let mut statement = self
+            .transaction
+            .prepare_cached(reply_id_sql(peer))
+            .map_err(database)?;
+        statement
             .query_row(
-                &format!(
-                    "SELECT id FROM message WHERE type='{kind}' AND {column}=?1 AND reference=?2
-                     AND expires>?3 AND (source_type=2 OR official_id<>?4)
-                     ORDER BY source_type=2, id DESC LIMIT 1"
-                ),
                 params![peer.openid(), reference, self.now, official_id],
                 |row| row.get(0),
             )
@@ -200,7 +270,7 @@ impl MessageTransaction<'_> {
     ) -> Result<i32, Error> {
         let transaction = self.transaction;
         schema::ensure_id_available(transaction)?;
-        let (kind, _) = message_scope(peer);
+        let kind = message_scope(peer);
         let (user, group) = message_targets(peer);
         transaction
             .execute(
@@ -237,7 +307,7 @@ impl MessageTransaction<'_> {
         }
         let transaction = self.transaction;
         schema::ensure_id_available(transaction)?;
-        let (kind, _) = message_scope(peer);
+        let kind = message_scope(peer);
         let (private, group) = message_targets(peer);
         let user = private.or_else(|| content.member.map(MemberOpenId::as_str));
         let raw = serde_json::to_string(content.data)?;
@@ -332,11 +402,105 @@ pub struct IdentityStats {
     pub cleaned_profiles: u64,
 }
 
+const READER_POOL_SIZE: usize = 4;
+
+fn supports_shared_readers(path: &Path) -> bool {
+    let Some(raw) = path.to_str() else {
+        return true;
+    };
+    !raw.is_empty()
+        && raw != ":memory:"
+        && !raw.starts_with("file::memory:")
+        && !raw.contains("mode=memory")
+}
+
+#[derive(Clone)]
+enum Readers {
+    Shared(Arc<Mutex<Connection>>),
+    Pool {
+        connections: Arc<[Mutex<Connection>]>,
+        next: Arc<AtomicUsize>,
+    },
+}
+
+impl Readers {
+    fn open(path: &Path, writer: &Arc<Mutex<Connection>>) -> Result<Self, Error> {
+        if !supports_shared_readers(path) {
+            return Ok(Self::Shared(writer.clone()));
+        }
+        let mut connections = Vec::with_capacity(READER_POOL_SIZE);
+        for _ in 0..READER_POOL_SIZE {
+            let connection = Connection::open_with_flags(
+                path,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+                    | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )
+            .map_err(database)?;
+            connection
+                .busy_timeout(Duration::from_secs(5))
+                .map_err(database)?;
+            connection
+                .execute_batch("PRAGMA query_only=ON;")
+                .map_err(database)?;
+            connections.push(Mutex::new(connection));
+        }
+        Ok(Self::Pool {
+            connections: connections.into(),
+            next: Arc::new(AtomicUsize::new(0)),
+        })
+    }
+
+    async fn call<T, F>(&self, operation: F) -> Result<T, Error>
+    where
+        T: Send + 'static,
+        F: FnOnce(&Connection) -> Result<T, Error> + Send + 'static,
+    {
+        match self {
+            Self::Shared(connection) => {
+                let connection = connection.clone();
+                tokio::task::spawn_blocking(move || {
+                    let connection = connection
+                        .lock()
+                        .map_err(|_| Error::Database("connection lock poisoned".into()))?;
+                    operation(&connection)
+                })
+                .await
+                .map_err(|error| Error::Database(error.to_string()))?
+            }
+            Self::Pool { connections, next } => {
+                let connections = connections.clone();
+                let start = next.fetch_add(1, Ordering::Relaxed) % connections.len();
+                tokio::task::spawn_blocking(move || {
+                    for offset in 0..connections.len() {
+                        let slot = (start + offset) % connections.len();
+                        match connections[slot].try_lock() {
+                            Ok(connection) => return operation(&connection),
+                            Err(std::sync::TryLockError::WouldBlock) => continue,
+                            Err(std::sync::TryLockError::Poisoned(_)) => {
+                                return Err(Error::Database(
+                                    "reader connection lock poisoned".into(),
+                                ));
+                            }
+                        }
+                    }
+                    let connection = connections[start]
+                        .lock()
+                        .map_err(|_| Error::Database("reader connection lock poisoned".into()))?;
+                    operation(&connection)
+                })
+                .await
+                .map_err(|error| Error::Database(error.to_string()))?
+            }
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct Store {
     connection: Arc<Mutex<Connection>>,
+    readers: Readers,
     app_id: Arc<str>,
-    identity_cache: Arc<Mutex<HashMap<(IdentityKind, String), i64>>>,
+    identity_cache: Arc<Mutex<mapping::IdentityCache>>,
     identity_options: IdentityOptions,
     metrics: Arc<IdentityMetrics>,
     profile_queries: Arc<Mutex<profile::ProfileQueries>>,
@@ -394,10 +558,13 @@ impl Store {
                     .map_err(database)?;
             }
         }
+        let connection = Arc::new(Mutex::new(connection));
+        let readers = Readers::open(path, &connection)?;
         Ok(Self {
-            connection: Arc::new(Mutex::new(connection)),
+            connection,
+            readers,
             app_id: Arc::from(app_id),
-            identity_cache: Arc::new(Mutex::new(HashMap::new())),
+            identity_cache: Arc::new(Mutex::new(mapping::IdentityCache::default())),
             identity_options,
             metrics: Arc::new(IdentityMetrics::default()),
             profile_queries: Arc::default(),
@@ -418,6 +585,14 @@ impl Store {
         })
         .await
         .map_err(|error| Error::Database(error.to_string()))?
+    }
+
+    async fn read<T, F>(&self, operation: F) -> Result<T, Error>
+    where
+        T: Send + 'static,
+        F: FnOnce(&Connection) -> Result<T, Error> + Send + 'static,
+    {
+        self.readers.call(operation).await
     }
 
     pub fn identity_stats(&self) -> IdentityStats {
@@ -521,7 +696,7 @@ impl Store {
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(database)?;
             schema::ensure_id_available(&transaction)?;
-            let (kind, _) = message_scope(&peer);
+            let kind = message_scope(&peer);
             let (user, group) = message_targets(&peer);
             transaction
                 .execute(
@@ -581,7 +756,7 @@ impl Store {
     }
 
     pub async fn message(&self, id: i32, now: i64) -> Result<Option<CachedMessage>, Error> {
-        self.call(move |connection| Self::read_message(connection, id, now))
+        self.read(move |connection| Self::read_message(connection, id, now))
             .await
     }
 
@@ -667,32 +842,25 @@ impl Store {
     }
 
     pub(crate) async fn is_snapshot(&self, id: i32) -> Result<bool, Error> {
-        self.call(move |connection| {
-            connection
-                .query_row(
+        self.read(move |connection| {
+            let mut statement = connection
+                .prepare_cached(
                     "SELECT EXISTS(SELECT 1 FROM message WHERE id=?1 AND source_type=2)",
-                    [id],
-                    |row| row.get(0),
                 )
-                .map_err(database)
+                .map_err(database)?;
+            statement.query_row([id], |row| row.get(0)).map_err(database)
         })
         .await
     }
 
     /// 查询消息的引用信息。机器人消息缺少原生引用索引时报错。
     pub async fn quote(&self, peer: &Peer, id: i32, now: i64) -> Result<Quote, Error> {
-        let (kind, column) = message_scope(peer);
+        let sql = quote_sql(peer);
         let openid = peer.openid().to_owned();
-        self.call(move |connection| {
-            let row: Option<(Option<String>, i64)> = connection
-                .query_row(
-                    &format!(
-                        "SELECT reference, source_type FROM message WHERE id=?1 AND
-                         (source_type=2 OR (type='{kind}' AND {column}=?2 AND expires>?3))"
-                    ),
-                    params![id, openid, now],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
-                )
+        self.read(move |connection| {
+            let mut statement = connection.prepare_cached(sql).map_err(database)?;
+            let row: Option<(Option<String>, i64)> = statement
+                .query_row(params![id, openid, now], |row| Ok((row.get(0)?, row.get(1)?)))
                 .optional()
                 .map_err(database)?;
             let (reference, source_type) = row.ok_or(Error::ReplyContextUnavailable)?;
@@ -715,8 +883,9 @@ impl Store {
         reply: Option<i32>,
         now: i64,
     ) -> Result<ReplyContext, Error> {
-        let (kind, column) = message_scope(peer);
+        let by_id_sql = reserve_reply_by_id_sql(peer);
         let fifo_sql = reply_fifo_sql(peer);
+        let window_exists_sql = reply_window_exists_sql(peer);
         let openid = peer.openid().to_owned();
         let passive_cutoff = now.saturating_sub(passive_window(peer));
         let (limit, preferred_limit) = reply_limits(peer);
@@ -726,16 +895,11 @@ impl Store {
                 .map_err(database)?;
             let (id, official_id, sequence) = match reply {
                 Some(id) => {
-                    let selected: Option<(i32, String, i64)> = transaction
-                        .query_row(
-                            &format!(
-                                "SELECT id, official_id, next_seq FROM message \
-                             WHERE id=?1 AND type='{kind}' AND {column}=?2 AND source_type=0 \
-                             AND expires>?3 AND created>?4 AND created<=?3+30"
-                            ),
-                            params![id, openid, now, passive_cutoff],
-                            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-                        )
+                    let mut statement = transaction.prepare_cached(by_id_sql).map_err(database)?;
+                    let selected: Option<(i32, String, i64)> = statement
+                        .query_row(params![id, openid, now, passive_cutoff], |row| {
+                            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                        })
                         .optional()
                         .map_err(database)?;
                     let (id, official_id, sequence) =
@@ -761,17 +925,11 @@ impl Store {
                     if let Some(row) = selected {
                         row
                     } else {
-                        let has_any_in_window: Option<i64> = transaction
-                            .query_row(
-                                &format!(
-                                    "SELECT 1 FROM message \
-                                 WHERE type='{kind}' AND {column}=?1 AND source_type=0 \
-                                 AND expires>?2 AND created>?3 AND created<=?2+30 \
-                                 LIMIT 1"
-                                ),
-                                params![openid, now, passive_cutoff],
-                                |row| row.get(0),
-                            )
+                        let mut exists = transaction
+                            .prepare_cached(window_exists_sql)
+                            .map_err(database)?;
+                        let has_any_in_window: Option<i64> = exists
+                            .query_row(params![openid, now, passive_cutoff], |row| row.get(0))
                             .optional()
                             .map_err(database)?;
                         return Err(if has_any_in_window.is_some() {
@@ -801,17 +959,12 @@ impl Store {
     /// 将某条入站消息的被动回复额度标记为已耗尽，避免后续继续选中。
     pub async fn mark_reply_exhausted(&self, message_id: i32, peer: &Peer) -> Result<(), Error> {
         let exhausted = reply_limits(peer).0.saturating_add(1);
-        let (kind, column) = message_scope(peer);
+        let sql = mark_reply_exhausted_sql(peer);
         let openid = peer.openid().to_owned();
         self.call(move |connection| {
-            connection
-                .execute(
-                    &format!(
-                        "UPDATE message SET next_seq=MAX(next_seq, ?1)
-                         WHERE id=?2 AND type='{kind}' AND {column}=?3 AND source_type=0"
-                    ),
-                    params![exhausted, message_id, openid],
-                )
+            let mut statement = connection.prepare_cached(sql).map_err(database)?;
+            statement
+                .execute(params![exhausted, message_id, openid])
                 .map_err(database)?;
             Ok(())
         })
@@ -819,13 +972,22 @@ impl Store {
     }
 
     pub async fn recall_target(&self, id: i32) -> Result<RecallTarget, Error> {
-        self.call(move |connection| {
-            let row = connection
-                .query_row(
+        self.read(move |connection| {
+            let mut statement = connection
+                .prepare_cached(
                     "SELECT type, user_openid, group_openid, official_id, source_type FROM message WHERE id=?1",
-                    [id],
-                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?, row.get::<_, Option<String>>(2)?, row.get::<_, Option<String>>(3)?, row.get::<_, i64>(4)?)),
                 )
+                .map_err(database)?;
+            let row = statement
+                .query_row([id], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, Option<String>>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                        row.get::<_, Option<String>>(3)?,
+                        row.get::<_, i64>(4)?,
+                    ))
+                })
                 .optional()
                 .map_err(database)?;
             let (kind, user, group, official_id, source_type) = row.ok_or(Error::MessageNotCached)?;
@@ -887,14 +1049,15 @@ impl Store {
     /// 在入站消息及引用快照的图片索引中查找 URL。
     pub async fn image_url(&self, file: &str, now: i64) -> Result<Option<String>, Error> {
         let file = file.to_owned();
-        self.call(move |connection| {
-            connection
-                .query_row(
+        self.read(move |connection| {
+            let mut statement = connection
+                .prepare_cached(
                     "SELECT i.url FROM message_image i JOIN message m ON m.id=i.message_id \
                      WHERE i.alias=?1 AND m.expires>?2 ORDER BY i.message_id DESC LIMIT 1",
-                    params![file, now],
-                    |row| row.get(0),
                 )
+                .map_err(database)?;
+            statement
+                .query_row(params![file, now], |row| row.get(0))
                 .optional()
                 .map_err(database)
         })
@@ -996,5 +1159,54 @@ mod tests {
             .query_row("SELECT app_id FROM meta WHERE id=1", [], |row| row.get(0))
             .unwrap();
         assert_eq!(app_id, "app");
+    }
+
+    #[tokio::test]
+    async fn file_store_reads_do_not_block_on_writer_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("qbridge.sqlite");
+        let store = Store::open(&path, "app").unwrap();
+        let user_id = store.identity(IdentityKind::User, "USER_OPENID").await.unwrap();
+        let peer = Peer::User(UserOpenId::new("USER_OPENID").unwrap());
+        let msg_id = store
+            .save_outbound(
+                &peer,
+                "OUT_1",
+                100,
+                1000,
+                &serde_json::json!([{"type": "text", "data": {"text": "hi"}}]),
+                None,
+            )
+            .await
+            .unwrap();
+        store.identity_cache.lock().unwrap().clear();
+
+        // 在独立线程中持有写连接锁，验证只读连接池可并发完成查询而不被写锁阻塞。
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let writer = store.connection.clone();
+        let holder = std::thread::spawn(move || {
+            let _guard = writer.lock().unwrap();
+            locked_tx.send(()).unwrap();
+            let _ = release_rx.recv();
+        });
+        locked_rx.recv().unwrap();
+
+        let cached = tokio::time::timeout(Duration::from_secs(2), store.message(msg_id, 200))
+            .await
+            .expect("read blocked on writer lock")
+            .unwrap();
+        assert!(cached.is_some());
+        let openid = tokio::time::timeout(
+            Duration::from_secs(2),
+            store.openid(IdentityKind::User, user_id),
+        )
+        .await
+        .expect("openid read blocked on writer lock")
+        .unwrap();
+        assert_eq!(openid.as_deref(), Some("USER_OPENID"));
+
+        let _ = release_tx.send(());
+        holder.join().unwrap();
     }
 }

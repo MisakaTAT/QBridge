@@ -1,15 +1,42 @@
-//! 按会话调度 Gateway 事件，按接收顺序确认本地检查点。
+//! 按会话调度 QQ 事件源（Gateway / Webhook），按接收顺序确认本地检查点。
 
 use crate::{
     bridge::{Bridge, events},
     server::Hub,
 };
+use futures_util::StreamExt;
 use qbridge_qq::{
     Dispatch, Envelope, Peer,
     gateway::{GatewayAcknowledgement, GatewayStream},
+    webhook::WebhookStream,
 };
-use std::{collections::VecDeque, ops::ControlFlow, sync::Arc};
+use std::{
+    collections::VecDeque,
+    ops::ControlFlow,
+    sync::{Arc, atomic::AtomicBool},
+};
 use tokio::task::{Id, JoinSet};
+
+pub(super) enum EventSource {
+    Gateway(GatewayStream),
+    Webhook(WebhookStream),
+}
+
+impl EventSource {
+    pub(super) fn online(&self) -> Arc<AtomicBool> {
+        match self {
+            Self::Gateway(stream) => stream.online(),
+            Self::Webhook(stream) => stream.online(),
+        }
+    }
+
+    async fn next_dispatch(&mut self) -> Option<(Envelope, Option<GatewayAcknowledgement>)> {
+        match self {
+            Self::Gateway(stream) => stream.next_dispatch().await,
+            Self::Webhook(stream) => stream.next().await.map(|envelope| (envelope, None)),
+        }
+    }
+}
 
 struct Entry {
     peer: Option<Peer>,
@@ -50,7 +77,7 @@ fn next_ready(window: &VecDeque<Entry>) -> Option<usize> {
 }
 
 pub(super) async fn pump(
-    mut stream: GatewayStream,
+    mut source: EventSource,
     bridge: Arc<Bridge>,
     hub: &Hub,
     capacity: usize,
@@ -98,7 +125,7 @@ pub(super) async fn pump(
                     entry.reply = None;
                 }
             }
-            item = stream.next_dispatch(), if open && window.len() < capacity => {
+            item = source.next_dispatch(), if open && window.len() < capacity => {
                 let Some((envelope, acknowledgement)) = item else {
                     open = false;
                     continue;

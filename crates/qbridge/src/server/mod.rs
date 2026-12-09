@@ -287,7 +287,11 @@ impl Hub {
         let cancel = self.cancellation();
         self.spawn_background(async move {
             loop {
-                if cancel.is_cancelled() { break; }
+                if cancel.is_cancelled() {
+                    break;
+                }
+                let _ = changed.borrow_and_update();
+                let mut retry_poll = false;
                 if events.receiver_count() > 0 {
                     let result = async {
                         let Some((id, payload)) = outbox.next(WEBSOCKET.into()).await? else {
@@ -298,17 +302,21 @@ impl Hub {
                         }
                         outbox.complete(WEBSOCKET.into(), id).await?;
                         Ok::<_, crate::store::Error>(true)
-                    }.await;
+                    }
+                    .await;
                     match result {
                         Ok(true) => continue,
-                        Ok(false) => {},
-                        Err(error) => tracing::warn!(reason = %error, "could not drain WebSocket message outbox"),
+                        Ok(false) => {}
+                        Err(error) => {
+                            retry_poll = true;
+                            tracing::warn!(reason = %error, "could not drain WebSocket message outbox");
+                        }
                     }
                 }
                 tokio::select! {
                     _ = cancel.cancelled() => break,
                     _ = changed.changed() => {},
-                    _ = tokio::time::sleep(OUTBOX_POLL) => {},
+                    _ = tokio::time::sleep(OUTBOX_POLL), if retry_poll => {},
                 }
             }
         });

@@ -7,13 +7,15 @@ use rusqlite::{OptionalExtension, params};
 impl Store {
     pub async fn gateway_session(&self, shard_id: u32) -> Result<Option<Session>, Error> {
         let shard_id = i64::from(shard_id);
-        self.call(move |connection| {
-            connection
-                .query_row(
+        self.read(move |connection| {
+            let mut statement = connection
+                .prepare_cached(
                     "SELECT session_id, seq, intents, shard_count FROM gateway_session \
                      WHERE shard_id=?1",
-                    params![shard_id],
-                    |row| {
+                )
+                .map_err(database)?;
+            statement
+                .query_row(params![shard_id], |row| {
                         let counter = |index| -> rusqlite::Result<u64> {
                             let value: i64 = row.get(index)?;
                             value
