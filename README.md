@@ -51,7 +51,7 @@ flowchart LR
 
 ## 环境要求
 
-- Rust 1.88 或更新版本
+- Rust 1.88 或更新版本（仅源码构建需要）
 - 一个已开通 QQ 官方机器人 API 的应用
 - 按需开通 Markdown、群管理、素材上传、群成员等平台权限
 
@@ -61,9 +61,10 @@ flowchart LR
 
 ### 直接启动（Web 初始化）
 
-不准备 `qbridge.toml`，直接运行：
+从 Releases 下载预编译包，或从源码构建后不准备 `qbridge.toml` 直接运行：
 
 ```sh
+# 源码构建方式（预编译包直接运行 ./qbridge）
 cargo build --release --locked
 target/release/qbridge
 ```
@@ -128,7 +129,7 @@ target/release/qbridge
 | 查看版本     | `qbridge --version` 或 `qbridge -V`   | 输出程序版本，不读取配置                                   |
 | 查看帮助     | `qbridge --help` 或 `qbridge -h`      | 显示命令用法，不读取配置                                   |
 
-发布包的版本来自 Git tag，例如 `v0.1.0-beta.2` 显示为 `qbridge 0.1.0-beta.2`；本地构建默认显示 `qbridge 0.0.0-dev`。
+发布包的版本来自 Git tag，例如 `v0.1.0` 显示为 `qbridge 0.1.0`；本地构建默认显示 `qbridge 0.0.0-dev`。
 
 ### Docker 部署
 
@@ -374,10 +375,10 @@ HTTP API 的动作参数支持 JSON、query 和表单；HTTP POST 上报事件�
 - **消息缓存**：入站和机器人发出的消息都会写入 SQLite，供 `get_msg`、`get_image`、引用和撤回使用；TTL 与清理间隔可在 `[cache]` 中配置，入站消息缓存时长与 QQ 被动回复窗口解耦。
 - **身份映射**：同一用户 OpenID 在私聊和群聊共用一个号码。支持通过独立映射文件（`[identity].mapping_file`，默认 `data/mappings.toml`）持久化自定义群号与 QQ 号映射，删库重建后会自动从映射文件恢复，手动编辑后需重启 QBridge 或调用 `set_restart` 才会生效。可在 `[identity.commands]` 中按需开启内置命令 `/getopenid`（群聊获取群、`me` 或 `@成员` OpenID，私聊获取用户 OpenID；已绑定映射时同时输出真实号码）和 `/registermapping`（群聊支持 `<群号>`、`me <QQ号>`、`@成员 <QQ号>` 及 `unbind [me|@成员]`，私聊支持 `<QQ号>` 与 `unbind`，通过命令修改即时生效），支持自定义命令名；仅 `admin_openids` 中的管理员可操作群和他人，非管理员默认全部拒绝（`admin_openids` 为空时同理），开启 `allow_self_mapping` 后允许非管理员自助查询、绑定或解绑自己。
 - **资料缓存**：个人资料和各群的成员资料分别保存，`[cache].profile_ttl_secs` 默认 600 秒。好友列表从本地读取实际收到过私聊消息的用户。群成员详情优先使用新鲜资料，群成员列表每次先查 QQ，两者都可在 QQ 失败时回退到本群缓存。
-- **Web 身份映射**。打开映射页后，可按 OpenID 或数字 ID 搜索已知身份，每页显示 50 条。
+- **Web 身份映射**：打开映射页后，可按 OpenID 或数字 ID 搜索已知身份，每页显示 50 条。
 - **大文件**：本地媒体流式读取，按 QQ `upload_prepare`/分片流程上传。
-- **URL 图片**。Markdown 默认保留公网图片外链，取得宽高时附上尺寸。回环地址、私网 IP、本地文件以及 `[image_download].force_upload_domains` 匹配的图源使用 QQ 素材引用。远程整图下载在内存中完成，每张最多 20 MB。相同 URL 的并发请求共享下载，正文总预算可用 `memory_budget_mib` 配置。
-- **图片下载代理**。在 `[image_download]` 或 Web 管理页设置 `proxy`。未配置时直连，显式回环地址、私网 IP 和 `localhost` 始终直连。每次重定向按当次 URL 的主机选路。代理认证支持 URL 中的用户名和密码，也可用 `proxy = { env = "QBRIDGE_IMAGE_DOWNLOAD_PROXY" }` 读取。
+- **URL 图片**：Markdown 默认保留公网图片外链，取得宽高时附上尺寸。回环地址、私网 IP、本地文件以及 `[image_download].force_upload_domains` 匹配的图源使用 QQ 素材引用。远程整图下载在内存中完成，每张最多 20 MB。相同 URL 的并发请求共享下载，正文总预算可用 `memory_budget_mib` 配置。
+- **图片下载代理**：在 `[image_download]` 或 Web 管理页设置 `proxy`。未配置时直连，显式回环地址、私网 IP 和 `localhost` 始终直连。每次重定向按当次 URL 的主机选路。代理认证支持 URL 中的用户名和密码，也可用 `proxy = { env = "QBRIDGE_IMAGE_DOWNLOAD_PROXY" }` 读取。
 
   | 代理类型                  | `proxy` 地址示例                 |
   | ------------------------- | -------------------------------- |
@@ -388,11 +389,11 @@ HTTP API 的动作参数支持 JSON、query 和表单；HTTP POST 上报事件�
 
   代理需要认证时，将 `用户名:密码@` 写在主机地址前。例如 `http://proxy-user:proxy-password@127.0.0.1:7890` 或 `socks5h://proxy-user:proxy-password@127.0.0.1:1080`。用户名或密码中的 URL 保留字符需要百分号编码，例如密码 `p@ss` 写成 `p%40ss`。
 
-- **群聊提及**。`[CQ:at,qq=成员ID]` 使用 `<qqbot-at-user id="member_openid" />`，整条消息用 Markdown 发送。`[CQ:at,qq=all]` 使用 `<qqbot-at-everyone />`，单独发送或仅搭配文本时使用文本消息。两种提及都可以与文本、一张或多张图片混排。QBridge 按段顺序发送一条 Markdown 消息，并支持 `reply` 引用。
-- **图片消息**。群聊和私聊的纯单图、首图带配文使用富媒体。文字在图前、多图或群聊 `at` 配图使用 Markdown。富媒体纯单图下载超限时返回错误，首图带配文时用 `[图片过大]` 接上配文发送。Markdown 素材的上限为 10 MB，超限的远程图片原位替换为 `[图片过大]`，占位位于正文末尾时省略尾部换行。
-- **图片缓存**。URL 对应的宽高和内容摘要默认为 7 天。群聊和单聊分别按内容复用富媒体凭据。素材清单启动时同步，默认每 12 小时刷新。时间可在 `[cache]` 中配置。
-- **群成员提及开关**。`[qq].group_member_mentions` 默认为 `true`。设为 `false` 后，包含指定成员 `at` 段的群发送请求返回 `UNSUPPORTED_SEGMENT`。`@全体` 仍可使用。
-- **群 @ 消息前缀**。`[qq].prepend_self_mention_on_group_at` 默认关闭。开启后，收到 `GROUP_AT_MESSAGE_CREATE` 时在正文前补一个 `at(self_id)` 和一个半角空格，有 `reply` 时补在其后。QQ 原文中的显式提及照常转换。
+- **群聊提及**：`[CQ:at,qq=成员ID]` 使用 `<qqbot-at-user id="member_openid" />`，整条消息用 Markdown 发送。`[CQ:at,qq=all]` 使用 `<qqbot-at-everyone />`，单独发送或仅搭配文本时使用文本消息。两种提及都可以与文本、一张或多张图片混排。QBridge 按段顺序发送一条 Markdown 消息，并支持 `reply` 引用。
+- **图片消息**：群聊和私聊的纯单图、首图带配文使用富媒体。文字在图前、多图或群聊 `at` 配图使用 Markdown。富媒体纯单图下载超限时返回错误，首图带配文时用 `[图片过大]` 接上配文发送。Markdown 素材的上限为 10 MB，超限的远程图片原位替换为 `[图片过大]`，占位位于正文末尾时省略尾部换行。
+- **图片缓存**：URL 对应的宽高和内容摘要默认为 7 天。群聊和单聊分别按内容复用富媒体凭据。素材清单启动时同步，默认每 12 小时刷新。时间可在 `[cache]` 中配置。
+- **群成员提及开关**：`[qq].group_member_mentions` 默认为 `true`。设为 `false` 后，包含指定成员 `at` 段的群发送请求返回 `UNSUPPORTED_SEGMENT`。`@全体` 仍可使用。
+- **群 @ 消息前缀**：`[qq].prepend_self_mention_on_group_at` 默认关闭。开启后，收到 `GROUP_AT_MESSAGE_CREATE` 时在正文前补一个 `at(self_id)` 和一个半角空格，有 `reply` 时补在其后。QQ 原文中的显式提及照常转换。
 
 ## 已知限制
 
@@ -403,7 +404,7 @@ HTTP API 的动作参数支持 JSON、query 和表单；HTTP POST 上报事件�
 - 群聊 @全体要求机器人是群管理员，且每个群每天只能发送一次。
 - QQ 的 `GROUP_MEMBER_ADD` / `GROUP_MEMBER_REMOVE` 事件不包含操作者，无法仅凭事件区分群主操作和成员主动退出。
 - `get_msg` / `get_image` 只查询本地缓存，不访问 QQ 历史消息。
-- HTTP POST 使用内存队列和有限重试，队列满、重试耗尽或进程退出时可能丢失事件。可通过 `get_status` 查看队列积压和丢弃计数。
+- HTTP POST 对普通入站消息会将待投递记录持久化到 SQLite，进程重启后自动补投（请求超时或进程在记录投递结果前退出时可能重复上报，下游可按 `message_id` 去重）；非消息类事件使用内存队列和有限重试，队列满、重试耗尽或进程退出时可能丢失。可通过 `get_status` 查看队列积压和丢弃计数。
 - Gateway 等待 QQ 回复内置指令时，同一会话的事件保持顺序，其他会话可在有限窗口内先行处理。进程重启后从连续处理完成的检查点 Resume，并补投已写入 SQLite 的待投递消息。
 - 自动测试只使用本地模拟 QQ 服务，发布前仍需真实 QQ 验收。
 
@@ -415,13 +416,11 @@ HTTP API 的动作参数支持 JSON、query 和表单；HTTP POST 上报事件�
 data/qbridge.sqlite
 ```
 
-数据库保存 OpenID 映射、消息、个人与群成员资料、Gateway 会话和图片缓存。数据库按 `app_id` 绑定到机器人应用。
+数据库保存 OpenID 映射、消息、待投递消息记录、个人与群成员资料、Gateway 会话和图片缓存。数据库按 `app_id` 绑定到机器人应用。
 
-<!-- For Agent: 更新下方数据库版本号时只更新数字，不要改动其他文案措辞 -->
+自 `v0.1.0`（结构版本 `20261206`）起，启动时会自动将兼容旧库按版本顺序迁移到最新结构，并在跨版本迁移前于同目录生成 `.bak-<旧版本>` 备份文件。
 
-Beta 阶段只支持当前数据库结构版本。若版本不匹配，QBridge 会提示手动删除数据库。重启后会创建新库，原有消息缓存和自动分配的 ID 随删库清除。
-
-图片缓存更新后的数据库版本为 `20261206`。旧版部署需停止服务，手动删除 `[storage].path` 指向的 SQLite 文件后重启。独立映射文件中的自定义绑定会在启动时重新导入。
+早于 `20261206` 的旧 Beta 数据库不支持自动迁移，需停止服务、手动删除 `[storage].path` 指向的 SQLite 文件后重启；独立映射文件中的自定义绑定会在启动时重新导入。若数据库版本高于当前 QBridge 支持的版本，程序会拒绝启动并提示升级，不会修改或删除数据库。
 
 ## 开发
 
@@ -434,7 +433,7 @@ cargo test --workspace --locked
 发布 CI 从 Git tag 提取版本，通过编译期环境变量 `QBRIDGE_VERSION` 注入，无需手动修改 `Cargo.toml`。在支持 POSIX 语法的 shell 中，也可为本地构建指定版本：
 
 ```sh
-QBRIDGE_VERSION=0.1.0-beta.2 cargo build --release --locked
+QBRIDGE_VERSION=0.1.0 cargo build --release --locked
 ```
 
 工作区：
