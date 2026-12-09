@@ -30,6 +30,13 @@ impl EventSource {
         }
     }
 
+    pub(super) async fn stop(self) {
+        match self {
+            Self::Gateway(stream) => stream.stop().await,
+            Self::Webhook(stream) => stream.stop().await,
+        }
+    }
+
     async fn next_dispatch(&mut self) -> Option<(Envelope, Option<GatewayAcknowledgement>)> {
         match self {
             Self::Gateway(stream) => stream.next_dispatch().await,
@@ -77,13 +84,13 @@ fn next_ready(window: &VecDeque<Entry>) -> Option<usize> {
 }
 
 pub(super) async fn pump(
-    mut source: EventSource,
+    source: &mut EventSource,
     bridge: Arc<Bridge>,
     hub: &Hub,
     outbox: Option<&crate::store::Outbox>,
     capacity: usize,
 ) {
-    // 已完成但前面还有缺口的事件也占用位置。仅 QQ 回复在独立任务中等待 HTTP。
+    // 已处理的事件在确认前仍占用窗口容量。仅内置指令的 QQ 回复在独立任务中执行。
     let capacity = capacity.clamp(1, 32);
     let mut window = VecDeque::<Entry>::new();
     let mut replies = JoinSet::new();

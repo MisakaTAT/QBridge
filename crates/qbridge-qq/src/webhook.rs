@@ -147,6 +147,13 @@ impl WebhookStream {
     pub fn address(&self) -> SocketAddr {
         self.address
     }
+
+    /// 停止 Webhook 监听并等待监听任务退出。
+    pub async fn stop(mut self) {
+        self.cancel.cancel();
+        self.task.abort();
+        let _ = (&mut self.task).await;
+    }
 }
 
 impl Stream for WebhookStream {

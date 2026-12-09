@@ -138,6 +138,13 @@ impl GatewayStream {
         self.online.clone()
     }
 
+    /// 停止 Gateway 事件流并等待后台任务退出。
+    pub async fn stop(mut self) {
+        self.cancel.cancel();
+        self.task.abort();
+        let _ = (&mut self.task).await;
+    }
+
     /// 按顺序处理事件，并在处理完成后调用确认句柄。
     /// 消费者应始终使用此方法或始终使用 `Stream` 接口。
     pub async fn next_dispatch(&mut self) -> Option<(Envelope, Option<GatewayAcknowledgement>)> {
