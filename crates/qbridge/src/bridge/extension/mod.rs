@@ -111,13 +111,24 @@ fn integer_value(value: &Value, key: &str) -> Result<i64, ActionError> {
 }
 
 pub(super) fn integer(params: &Map<String, Value>, key: &str) -> Result<i64, ActionError> {
-    match params.get(key) {
-        Some(Value::Number(number)) => number
-            .as_i64()
-            .ok_or_else(|| ActionError::BadParam(format!("{key} must be an integer"))),
-        Some(Value::String(text)) => text
-            .parse()
-            .map_err(|error| ActionError::BadParam(format!("{key} must be an integer: {error}"))),
-        _ => Err(ActionError::BadParam(format!("{key} is required"))),
+    integer_field(params.get(key).unwrap_or(&Value::Null), key).map_err(ActionError::BadParam)
+}
+
+fn integer_field(value: &Value, key: &str) -> Result<i64, String> {
+    if let Value::String(text) = value
+        && text.trim() != text
+    {
+        let error = text.parse::<i64>().unwrap_err();
+        return Err(format!("{key} must be an integer: {error}"));
     }
+    qbridge_ob11::lenient::int(value).map_err(|error| match value {
+        Value::Number(_) => format!("{key} must be an integer"),
+        Value::String(_) => format!(
+            "{key} must be an integer: {}",
+            error
+                .to_string()
+                .trim_start_matches("expected an integer: ")
+        ),
+        _ => format!("{key} is required"),
+    })
 }

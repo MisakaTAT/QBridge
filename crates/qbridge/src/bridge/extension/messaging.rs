@@ -7,7 +7,39 @@ use crate::{
     store::IdentityKind,
 };
 use qbridge_ob11::{Action, Message, Segment, Target, action::SendMsg};
+use serde::{Deserialize, Deserializer, de::Error as _};
 use serde_json::{Map, Value};
+
+#[derive(Deserialize)]
+struct Interaction {
+    interaction_id: String,
+    code: u8,
+}
+
+#[derive(Deserialize)]
+struct Recall {
+    #[serde(deserialize_with = "recall_message_id")]
+    message_id: i32,
+    #[serde(default, deserialize_with = "recall_group_id")]
+    group_id: Option<i64>,
+}
+
+fn recall_message_id<'de, D: Deserializer<'de>>(input: D) -> Result<i32, D::Error> {
+    let value = Value::deserialize(input)?;
+    let id = super::integer_field(&value, "message_id").map_err(D::Error::custom)?;
+    i32::try_from(id)
+        .map_err(|error| D::Error::custom(format!("message_id must be an int32: {error}")))
+}
+
+fn recall_group_id<'de, D: Deserializer<'de>>(input: D) -> Result<Option<i64>, D::Error> {
+    let value = Value::deserialize(input)?;
+    if value.is_null() {
+        return Ok(None);
+    }
+    super::integer_field(&value, "group_id")
+        .map(Some)
+        .map_err(D::Error::custom)
+}
 
 pub(super) async fn forward(
     bridge: &Bridge,
@@ -74,17 +106,17 @@ pub(super) async fn put_interaction(
     bridge: &Bridge,
     params: Map<String, Value>,
 ) -> Result<Value, ActionError> {
-    let id = params
+    params
         .get("interaction_id")
         .and_then(Value::as_str)
         .filter(|id| !id.is_empty())
         .ok_or_else(|| ActionError::BadParam("interaction_id is required".into()))?;
-    let code = params
-        .get("code")
-        .and_then(Value::as_i64)
-        .filter(|code| (0..=255).contains(code))
-        .ok_or_else(|| ActionError::BadParam("code must be an integer from 0 to 255".into()))?;
-    bridge.qq.ack_interaction(id, code as u8).await?;
+    let request: Interaction = serde_json::from_value(Value::Object(params))
+        .map_err(|_| ActionError::BadParam("code must be an integer from 0 to 255".into()))?;
+    bridge
+        .qq
+        .ack_interaction(&request.interaction_id, request.code)
+        .await?;
     Ok(Value::Null)
 }
 
@@ -129,15 +161,15 @@ pub(super) async fn delete_group_msg(
     bridge: &Bridge,
     params: Map<String, Value>,
 ) -> Result<Value, ActionError> {
-    let raw_id = integer(&params, "message_id")?;
-    let message_id = i32::try_from(raw_id)
-        .map_err(|error| ActionError::BadParam(format!("message_id must be an int32: {error}")))?;
-    let expected_group = if params.get("group_id").is_some_and(|value| !value.is_null()) {
-        Some(integer(&params, "group_id")?)
-    } else {
-        None
-    };
-    let target = bridge.store.recall_target(message_id).await?;
+    if !params.contains_key("message_id") {
+        return Err(ActionError::BadParam("message_id is required".into()));
+    }
+    let Recall {
+        message_id,
+        group_id: expected_group,
+    } = serde_json::from_value(Value::Object(params))
+        .map_err(|error| ActionError::BadParam(error.to_string()))?;
+    let target = bridge.store.messages().recall_target(message_id).await?;
     let qbridge_qq::Peer::Group(group) = &target.peer else {
         return Err(ActionError::BadParam(
             "delete_group_msg only supports group messages".into(),

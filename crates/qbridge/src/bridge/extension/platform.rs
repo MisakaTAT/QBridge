@@ -6,7 +6,24 @@ use crate::{
     error::ActionError,
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
+use serde::Deserialize;
 use serde_json::{Map, Value};
+
+#[derive(Deserialize)]
+struct PanelTarget {
+    panel_id: String,
+    #[serde(flatten)]
+    target: Map<String, Value>,
+}
+
+impl PanelTarget {
+    fn parse(params: Map<String, Value>) -> Result<Self, ActionError> {
+        serde_json::from_value::<Self>(Value::Object(params))
+            .ok()
+            .filter(|request| !request.panel_id.is_empty())
+            .ok_or_else(|| ActionError::BadParam("panel_id is required".into()))
+    }
+}
 
 pub(super) async fn set_custom_menu(
     bridge: &Bridge,
@@ -42,55 +59,40 @@ pub(super) async fn panel(
     bridge: &Bridge,
     params: Map<String, Value>,
 ) -> Result<Value, ActionError> {
-    let id = params
-        .get("panel_id")
-        .and_then(Value::as_str)
-        .filter(|id| !id.is_empty())
-        .ok_or_else(|| ActionError::BadParam("panel_id is required".into()))?;
-    Ok(bridge.qq.panel(id).await?)
+    let request = PanelTarget::parse(params)?;
+    Ok(bridge.qq.panel(&request.panel_id).await?)
 }
 
 pub(super) async fn set_panel(
     bridge: &Bridge,
-    mut params: Map<String, Value>,
+    params: Map<String, Value>,
 ) -> Result<Value, ActionError> {
-    let id = params
-        .remove("panel_id")
-        .and_then(|id| id.as_str().map(str::to_owned))
-        .filter(|id| !id.is_empty())
-        .ok_or_else(|| ActionError::BadParam("panel_id is required".into()))?;
-    let body = params
+    let mut request = PanelTarget::parse(params)?;
+    let body = request
+        .target
         .remove("panel")
         .map(|panel| serde_json::json!({"panel": panel}))
         .ok_or_else(|| ActionError::BadParam("panel is required".into()))?;
-    Ok(bridge.qq.update_panel(&id, &body).await?)
+    Ok(bridge.qq.update_panel(&request.panel_id, &body).await?)
 }
 
 pub(super) async fn delete_panel(
     bridge: &Bridge,
     params: Map<String, Value>,
 ) -> Result<Value, ActionError> {
-    let id = params
-        .get("panel_id")
-        .and_then(Value::as_str)
-        .filter(|id| !id.is_empty())
-        .ok_or_else(|| ActionError::BadParam("panel_id is required".into()))?;
-    bridge.qq.delete_panel(id).await?;
+    let request = PanelTarget::parse(params)?;
+    bridge.qq.delete_panel(&request.panel_id).await?;
     Ok(Value::Null)
 }
 
 pub(super) async fn set_panel_target(
     bridge: &Bridge,
-    mut params: Map<String, Value>,
+    params: Map<String, Value>,
 ) -> Result<Value, ActionError> {
-    let id = params
-        .remove("panel_id")
-        .and_then(|id| id.as_str().map(str::to_owned))
-        .filter(|id| !id.is_empty())
-        .ok_or_else(|| ActionError::BadParam("panel_id is required".into()))?;
+    let request = PanelTarget::parse(params)?;
     bridge
         .qq
-        .set_panel_target(&id, &Value::Object(params))
+        .set_panel_target(&request.panel_id, &Value::Object(request.target))
         .await?;
     Ok(Value::Null)
 }
