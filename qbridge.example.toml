@@ -7,7 +7,7 @@
 
 # ---- OB11 通用设置，必须放在任何表之前 ----
 self_id = 10000                            # 机器人虚拟 QQ 号（正整数），上报给下游 OB11 的 self_id
-access_token = { env = "QBRIDGE_TOKEN" }   # OB11 鉴权密钥；留空或删除表示不鉴权
+access_token = { env = "QBRIDGE_TOKEN" }   # OB11 鉴权密钥；留空、对应环境变量为空或删除表示不鉴权
 message_format = "array"                   # 事件消息格式：array（消息段数组）| string（CQ 码字符串）
 heartbeat_ms = 15000                       # 心跳事件间隔（毫秒）；0 表示关闭
 
@@ -30,7 +30,7 @@ heartbeat_ms = 15000                       # 心跳事件间隔（毫秒）；0 
 # ---- HTTP POST 上报（默认禁用，可以配置多条）----
 # [[http_post]]
 # url = "http://127.0.0.1:5701/"           # 事件上报地址（http:// 或 https://）
-# secret = { env = "QBRIDGE_POST_SECRET" } # HMAC-SHA1 签名密钥；可删除以关闭 X-Signature
+# secret = { env = "QBRIDGE_POST_SECRET" } # HMAC-SHA1 签名密钥；留空或删除以关闭 X-Signature
 # timeout_ms = 5000                        # 单次上报请求超时时间（毫秒）
 
 # ---- QQ 官方账号 ----
@@ -119,4 +119,4 @@ max_files = 7                              # 保留文件数（含当前文件�
 # [web]
 # enabled = true                           # 是否启用 Web 管理面板
 # bind = "127.0.0.1:5780"                  # 面板监听地址；容器部署需改为 0.0.0.0:5780
-# token = { env = "QBRIDGE_WEB_TOKEN" }    # 面板密码；省略时读取 QBRIDGE_WEB_TOKEN，均未设置则随机生成
+# token = { env = "QBRIDGE_WEB_TOKEN" }    # 面板密码；留空或省略时读取 QBRIDGE_WEB_TOKEN，均未设置则随机生成

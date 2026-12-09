@@ -90,3 +90,65 @@ mapping_file = "{}"
     assert!(!err.status.success());
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn check_accepts_empty_optional_secret_env_and_rejects_missing_env() {
+    let dir = std::env::temp_dir().join(format!("qbridge-cli-env-secret-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let config_path = dir.join("qbridge.toml");
+    let config = r#"
+self_id = 10000
+access_token = { env = "QBRIDGE_TEST_OPT_TOKEN" }
+
+[http]
+bind = "127.0.0.1:5700"
+
+[[http_post]]
+url = "http://127.0.0.1:5701/"
+secret = { env = "QBRIDGE_TEST_OPT_POST_SECRET" }
+
+[image_download]
+proxy = { env = "QBRIDGE_TEST_OPT_PROXY" }
+
+[web]
+enabled = true
+token = { env = "QBRIDGE_TEST_OPT_WEB_TOKEN" }
+
+[qq]
+app_id = "1234"
+secret = "secret"
+"#;
+    std::fs::write(&config_path, config).unwrap();
+
+    // Missing referenced environment variable fails --check.
+    let missing = Command::new(env!("CARGO_BIN_EXE_qbridge"))
+        .args(["--check", "--config"])
+        .arg(&config_path)
+        .env_remove("QBRIDGE_TEST_OPT_TOKEN")
+        .env("QBRIDGE_TEST_OPT_POST_SECRET", "")
+        .env("QBRIDGE_TEST_OPT_PROXY", "")
+        .env("QBRIDGE_TEST_OPT_WEB_TOKEN", "")
+        .output()
+        .unwrap();
+    assert!(!missing.status.success());
+    let stderr = String::from_utf8(missing.stderr).unwrap();
+    assert!(stderr.contains("QBRIDGE_TEST_OPT_TOKEN"), "{stderr}");
+
+    // Existing environment variables set to empty string pass --check.
+    let empty = Command::new(env!("CARGO_BIN_EXE_qbridge"))
+        .args(["--check", "--config"])
+        .arg(&config_path)
+        .env("QBRIDGE_TEST_OPT_TOKEN", "")
+        .env("QBRIDGE_TEST_OPT_POST_SECRET", "")
+        .env("QBRIDGE_TEST_OPT_PROXY", "")
+        .env("QBRIDGE_TEST_OPT_WEB_TOKEN", "")
+        .output()
+        .unwrap();
+    assert!(
+        empty.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&empty.stderr)
+    );
+
+    let _ = std::fs::remove_dir_all(dir);
+}

@@ -721,3 +721,99 @@ fn malformed_config_reports_location_without_echoing_values() {
     );
     assert!(!error.contains("test-value"));
 }
+
+#[test]
+fn empty_optional_secrets_resolve_to_none_while_missing_envs_and_empty_qq_secret_fail() {
+    for empty in ["", "   "] {
+        let resolved = Config::parse(&format!(
+            r#"
+self_id = 1
+access_token = "{empty}"
+
+[http]
+bind = "127.0.0.1:5700"
+
+[[http_post]]
+url = "http://127.0.0.1:5701/"
+secret = "{empty}"
+
+[image_download]
+proxy = "{empty}"
+
+[web]
+enabled = true
+token = "{empty}"
+
+[qq]
+app_id = "1"
+secret = "s"
+"#
+        ))
+        .unwrap()
+        .resolve()
+        .unwrap();
+        assert!(resolved.access_token.is_none());
+        assert!(resolved.http_post[0].secret.is_none());
+        assert!(resolved.image_download_proxy.is_none());
+    }
+
+    for (snippet, expected_env) in [
+        (
+            r#"
+self_id = 1
+access_token = { env = "QBRIDGE_TEST_MISSING_ACCESS_TOKEN_111" }
+[qq]
+app_id = "1"
+secret = "s"
+"#,
+            "QBRIDGE_TEST_MISSING_ACCESS_TOKEN_111",
+        ),
+        (
+            r#"
+self_id = 1
+[[http_post]]
+url = "http://127.0.0.1:5701/"
+secret = { env = "QBRIDGE_TEST_MISSING_POST_SECRET_222" }
+[qq]
+app_id = "1"
+secret = "s"
+"#,
+            "QBRIDGE_TEST_MISSING_POST_SECRET_222",
+        ),
+        (
+            r#"
+self_id = 1
+[image_download]
+proxy = { env = "QBRIDGE_TEST_MISSING_PROXY_333" }
+[qq]
+app_id = "1"
+secret = "s"
+"#,
+            "QBRIDGE_TEST_MISSING_PROXY_333",
+        ),
+        (
+            r#"
+self_id = 1
+[web]
+enabled = true
+token = { env = "QBRIDGE_TEST_MISSING_WEB_TOKEN_444" }
+[qq]
+app_id = "1"
+secret = "s"
+"#,
+            "QBRIDGE_TEST_MISSING_WEB_TOKEN_444",
+        ),
+    ] {
+        assert!(matches!(
+            Config::parse(snippet).unwrap().resolve(),
+            Err(Error::MissingEnv(name)) if name == expected_env
+        ));
+    }
+
+    assert!(matches!(
+        Config::parse("self_id = 1\n[qq]\napp_id = \"1\"\nsecret = \"\"\n")
+            .unwrap()
+            .resolve(),
+        Err(Error::Invalid(message)) if message.contains("qq.secret")
+    ));
+}

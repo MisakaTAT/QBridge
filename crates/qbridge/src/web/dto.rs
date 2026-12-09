@@ -31,7 +31,7 @@ impl SecretField {
             None => Self::Unset,
             Some(Secret::Literal(value)) => Self::Literal {
                 value: String::new(),
-                configured: !value.is_empty(),
+                configured: !value.trim().is_empty(),
             },
             Some(Secret::Env(reference)) => Self::Env {
                 env: reference.env.clone(),

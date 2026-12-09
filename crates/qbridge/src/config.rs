@@ -202,7 +202,9 @@ impl ImageDownloadConfig {
         let Some(proxy) = &self.proxy else {
             return Ok(None);
         };
-        let value = proxy.resolve("image_download.proxy")?;
+        let Some(value) = proxy.resolve_optional()? else {
+            return Ok(None);
+        };
         let url = Url::parse(value.trim())
             .map_err(|error| Error::Invalid(format!("image_download.proxy is invalid: {error}")))?;
         if !matches!(url.scheme(), "http" | "https" | "socks5" | "socks5h")
@@ -634,15 +636,28 @@ pub struct EnvRef {
 
 impl Secret {
     pub fn resolve(&self, field: &str) -> Result<String, Error> {
+        self.resolve_optional()?
+            .ok_or_else(|| Error::Invalid(format!("{field} is empty")))
+    }
+
+    pub fn resolve_optional(&self) -> Result<Option<String>, Error> {
+        self.resolve_optional_with(|name| std::env::var(name))
+    }
+
+    fn resolve_optional_with(
+        &self,
+        lookup: impl FnOnce(&str) -> Result<String, std::env::VarError>,
+    ) -> Result<Option<String>, Error> {
         let value = match self {
             Self::Literal(value) => value.clone(),
-            Self::Env(reference) => std::env::var(&reference.env)
-                .map_err(|_| Error::MissingEnv(reference.env.clone()))?,
+            Self::Env(reference) => {
+                lookup(&reference.env).map_err(|_| Error::MissingEnv(reference.env.clone()))?
+            }
         };
         if value.trim().is_empty() {
-            return Err(Error::Invalid(format!("{field} is empty")));
+            return Ok(None);
         }
-        Ok(value)
+        Ok(Some(value))
     }
 }
 
@@ -938,8 +953,9 @@ impl Config {
         let access_token = self
             .access_token
             .as_ref()
-            .map(|secret| secret.resolve("access_token"))
-            .transpose()?;
+            .map(Secret::resolve_optional)
+            .transpose()?
+            .flatten();
         if self.limits.max_body_bytes == 0
             || self.limits.max_ws_bytes == 0
             || self.limits.queue_capacity == 0
@@ -1019,8 +1035,9 @@ impl Config {
                 secret: target
                     .secret
                     .as_ref()
-                    .map(|secret| secret.resolve("http_post.secret"))
-                    .transpose()?,
+                    .map(Secret::resolve_optional)
+                    .transpose()?
+                    .flatten(),
                 timeout: Duration::from_millis(target.timeout_ms),
             });
         }
@@ -1029,7 +1046,7 @@ impl Config {
                 enabled: web.enabled,
                 bind: web.bind,
                 token: match &web.token {
-                    Some(secret) => Some(secret.resolve("web.token")?),
+                    Some(secret) => secret.resolve_optional()?.or_else(env_web_token),
                     None => env_web_token(),
                 },
             },
@@ -1103,5 +1120,47 @@ impl Config {
             },
             web,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_optional_treats_empty_literal_and_empty_env_as_none_but_rejects_missing_env() {
+        for empty in ["", "   "] {
+            assert_eq!(
+                Secret::Literal(empty.into())
+                    .resolve_optional_with(|_| unreachable!())
+                    .unwrap(),
+                None
+            );
+            assert_eq!(
+                Secret::Env(EnvRef { env: "TOKEN".into() })
+                    .resolve_optional_with(|_| Ok(empty.into()))
+                    .unwrap(),
+                None
+            );
+        }
+        assert_eq!(
+            Secret::Literal("tok".into())
+                .resolve_optional_with(|_| unreachable!())
+                .unwrap()
+                .as_deref(),
+            Some("tok")
+        );
+        assert_eq!(
+            Secret::Env(EnvRef { env: "TOKEN".into() })
+                .resolve_optional_with(|_| Ok("tok".into()))
+                .unwrap()
+                .as_deref(),
+            Some("tok")
+        );
+        assert!(matches!(
+            Secret::Env(EnvRef { env: "MISSING".into() })
+                .resolve_optional_with(|_| Err(std::env::VarError::NotPresent)),
+            Err(Error::MissingEnv(name)) if name == "MISSING"
+        ));
     }
 }
