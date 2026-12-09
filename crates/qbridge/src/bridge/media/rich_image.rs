@@ -1,14 +1,20 @@
 //! 群聊与单聊分别按内容 MD5 共享富媒体上传凭据
 
 use super::{
-    Bridge,
     flight::Flights,
     local_image::{LoadedImage, LocalImage},
-    plan::{MediaPlan, MediaSource},
     remote_image::{DownloadedImage, ImageBytes},
-    unix_now,
 };
-use crate::{error::ActionError, store::images::ImageScene};
+use crate::{
+    bridge::{
+        Bridge,
+        plan::{MediaPlan, MediaSource},
+        send,
+    },
+    error::ActionError,
+    infra::unix_now,
+    store::images::ImageScene,
+};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use qbridge_qq::{Client, MediaUpload, Peer, UploadedMedia, limits};
 
@@ -100,12 +106,15 @@ impl RichImages {
         }
         for attempt in 1..=3 {
             let image = match &media.source {
-                MediaSource::Url(url) => Image::Remote(bridge.remote_images.download(url).await?),
+                MediaSource::Url(url) => {
+                    Image::Remote(bridge.media.remote_images.download(url).await?)
+                }
                 MediaSource::Bytes(bytes) => Image::Inline(ImageBytes::new(bytes.clone())),
                 MediaSource::File(path) => Image::Local(
                     bridge
+                        .media
                         .local_images
-                        .load(&bridge.image_tasks, path, limits::CHUNKED_MEDIA_MAX_BYTES)
+                        .load(&bridge.media.tasks, path, limits::CHUNKED_MEDIA_MAX_BYTES)
                         .await?,
                 ),
             };
@@ -118,13 +127,13 @@ impl RichImages {
             let qq = bridge.qq.clone();
             let peer = peer.clone();
             let name = media.file_name.clone();
-            let result = flights.run(&bridge.image_tasks, scene_name, md5.clone(), false, move || async move {
+            let result = flights.run(&bridge.media.tasks, scene_name, md5.clone(), false, move || async move {
                 if let Some(info) = store.image_file_info(scene, &md5, unix_now()).await? {
                     return Ok(info);
                 }
                 let uploaded = image.upload(&qq, &peer, &name).await?;
                 let ttl = uploaded.ttl;
-                let info = super::send::file_info(uploaded)?;
+                let info = send::file_info(uploaded)?;
                 if let Some(ttl) = ttl {
                     let expires_at = (ttl > 0).then(|| unix_now().saturating_add(i64::try_from(ttl).unwrap_or(i64::MAX)));
                     if let Err(error) = store.save_image_file_info(scene, md5, info.clone(), expires_at).await {

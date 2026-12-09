@@ -12,7 +12,7 @@ use std::io;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-const PNG: &[u8] = include_bytes!("../../../examples/assets/test.png");
+const PNG: &[u8] = include_bytes!("../../../../examples/assets/test.png");
 
 fn downloader(proxy: Option<reqwest::Proxy>) -> RemoteImages {
     let store = Store::open(std::path::Path::new(":memory:"), "app").unwrap();

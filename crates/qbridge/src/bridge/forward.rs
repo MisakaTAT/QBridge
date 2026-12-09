@@ -4,9 +4,8 @@ use crate::{
     bridge::{
         Bridge, face,
         markdown::{self, push_escaped},
-        markdown_image,
+        media::{ImageBytes, markdown_image},
         message_cache::{self, SendOpenIds},
-        remote_image::ImageBytes,
     },
     error::{ActionError, UnsupportedKind},
     store::IdentityKind,
@@ -274,7 +273,7 @@ impl Renderer<'_> {
         from_cache: bool,
     ) -> Result<String, ActionError> {
         let url = media.url.as_deref().unwrap_or(&media.file);
-        if super::remote_image::is_http_url(url) {
+        if super::media::is_http_url(url) {
             let image = self.remote_images.get(self.bridge, url).await?;
             return Ok(markdown_image::render(&image.url, image.dimensions));
         }

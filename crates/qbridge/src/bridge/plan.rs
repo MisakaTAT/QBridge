@@ -475,7 +475,7 @@ fn media_source(kind: MediaKind, media: &Media) -> Result<(MediaSource, String),
             ));
         }
         let file_name = if kind == MediaKind::Image {
-            super::remote_image::detect_image_file_name(&bytes).unwrap_or(kind.default_name())
+            super::media::detect_image_file_name(&bytes).unwrap_or(kind.default_name())
         } else {
             kind.default_name()
         };

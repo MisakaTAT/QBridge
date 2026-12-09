@@ -2,7 +2,10 @@
 
 use super::{link_destination, push_text};
 use crate::{
-    bridge::{Bridge, markdown_image, remote_image::is_http_url},
+    bridge::{
+        Bridge,
+        media::{is_http_url, markdown_image},
+    },
     error::ActionError,
 };
 use pulldown_cmark::{CowStr, Event, Parser, Tag, TagEnd};

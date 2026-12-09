@@ -1,10 +1,7 @@
 //! 图片图源选路、按 URL 合并的尺寸探测和内存下载
 
-use super::{
-    flight::{FlightValue, Flights, ImageTasks},
-    unix_now,
-};
-use crate::{error::ActionError, store::Store};
+use super::flight::{FlightValue, Flights, ImageTasks};
+use crate::{error::ActionError, infra::unix_now, store::Store};
 use bytes::Bytes;
 use md5::{Digest, Md5};
 use qbridge_qq::limits::IMAGE_DOWNLOAD_MAX_BYTES;
@@ -29,15 +26,15 @@ const MAX_REDIRECTS: usize = 10;
 type Dimensions = (u32, u32);
 pub(super) type DownloadedImage = Arc<FlightValue<String, ImageBytes>>;
 
-pub(super) struct ImageBytes {
+pub(in crate::bridge) struct ImageBytes {
     pub(super) bytes: Bytes,
     pub(super) md5: String,
     pub(super) dimensions: Option<Dimensions>,
-    pub(super) file_name: &'static str,
+    pub(in crate::bridge) file_name: &'static str,
 }
 
 impl ImageBytes {
-    pub(super) fn new(bytes: Bytes) -> Self {
+    pub(in crate::bridge) fn new(bytes: Bytes) -> Self {
         let file_name = image_file_name(&bytes);
         Self {
             md5: format!("{:x}", Md5::digest(&bytes)),
@@ -48,7 +45,7 @@ impl ImageBytes {
     }
 }
 
-pub(super) fn detect_image_file_name(bytes: &[u8]) -> Option<&'static str> {
+pub(in crate::bridge) fn detect_image_file_name(bytes: &[u8]) -> Option<&'static str> {
     use imagesize::ImageType;
     match imagesize::image_type(bytes) {
         Ok(ImageType::Png) => Some("image.png"),
@@ -76,7 +73,7 @@ fn dimensions(bytes: &[u8]) -> Option<Dimensions> {
     (width > 0 && height > 0).then_some((width, height))
 }
 
-pub(super) fn is_http_url(value: &str) -> bool {
+pub(in crate::bridge) fn is_http_url(value: &str) -> bool {
     value.split_once("://").is_some_and(|(scheme, _)| {
         scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")
     })
@@ -109,7 +106,7 @@ fn check_scheme(url: &Url) -> Result<(), ActionError> {
     }
 }
 
-pub(super) fn host_for_log(url: &str) -> String {
+pub(in crate::bridge) fn host_for_log(url: &str) -> String {
     Url::parse(url)
         .ok()
         .and_then(|url| url.host_str().map(str::to_owned))
@@ -153,11 +150,11 @@ pub(super) struct RemoteImages {
 
 impl RemoteImages {
     pub(super) fn new(store: Store, tasks: ImageTasks) -> Self {
-        let budget_bytes = super::DEFAULT_IMAGE_MEMORY_BUDGET_MIB * 1024 * 1024;
+        let budget_bytes = crate::bridge::DEFAULT_IMAGE_MEMORY_BUDGET_MIB * 1024 * 1024;
         Self {
             store,
             tasks,
-            ttl: super::DEFAULT_IMAGE_URL_TTL,
+            ttl: crate::bridge::DEFAULT_IMAGE_URL_TTL,
             direct: Arc::default(),
             proxy: None,
             force_domains: Arc::default(),

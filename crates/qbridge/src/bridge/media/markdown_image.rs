@@ -1,23 +1,25 @@
 //! QQ Markdown 图片的素材上传与正文渲染。
 
-use super::{
-    Bridge,
-    markdown::{link_destination, push_text},
-    plan::MediaSource,
-    remote_image::{ImageBytes, host_for_log},
+use super::remote_image::{ImageBytes, host_for_log};
+use crate::{
+    bridge::{
+        Bridge,
+        markdown::{link_destination, push_text},
+        plan::MediaSource,
+    },
+    error::ActionError,
 };
-use crate::error::ActionError;
 use qbridge_qq::limits::MARKDOWN_IMAGE_MAX_BYTES;
 use std::collections::HashMap;
 
-pub(super) const TOO_LARGE: &str = "[图片过大]";
+pub(in crate::bridge) const TOO_LARGE: &str = "[图片过大]";
 
-pub(super) struct MarkdownImage {
+pub(in crate::bridge) struct MarkdownImage {
     pub url: String,
     pub dimensions: Option<(u32, u32)>,
 }
 
-pub(super) fn render(url: &str, dimensions: Option<(u32, u32)>) -> String {
+pub(in crate::bridge) fn render(url: &str, dimensions: Option<(u32, u32)>) -> String {
     let url = link_destination(url);
     match dimensions {
         Some((width, height)) => format!("![图片 #{width}px #{height}px]({url})"),
@@ -27,10 +29,10 @@ pub(super) fn render(url: &str, dimensions: Option<(u32, u32)>) -> String {
 
 /// 同一条消息内重复引用相同 URL 时共用解析结果
 #[derive(Default)]
-pub(super) struct RemoteImages(HashMap<String, Result<MarkdownImage, ActionError>>);
+pub(in crate::bridge) struct RemoteImages(HashMap<String, Result<MarkdownImage, ActionError>>);
 
 impl RemoteImages {
-    pub(super) async fn get(
+    pub(in crate::bridge) async fn get(
         &mut self,
         bridge: &Bridge,
         url: &str,
@@ -45,7 +47,7 @@ impl RemoteImages {
 }
 
 async fn resolve_remote(bridge: &Bridge, url: &str) -> Result<MarkdownImage, ActionError> {
-    let remote = &bridge.remote_images;
+    let remote = &bridge.media.remote_images;
     if remote.uses_material(url)? {
         let image = remote.download(url).await?;
         check_download_size(&image)?;
@@ -79,7 +81,7 @@ pub(super) fn check_download_size(image: &ImageBytes) -> Result<(), ActionError>
     Ok(())
 }
 
-pub(super) async fn resolve(
+pub(in crate::bridge) async fn resolve(
     bridge: &Bridge,
     images: &mut RemoteImages,
     source: &MediaSource,
@@ -98,31 +100,36 @@ pub(super) async fn resolve(
     Ok(render(&image.url, image.dimensions))
 }
 
-pub(super) async fn upload_file(
+pub(in crate::bridge) async fn upload_file(
     bridge: &Bridge,
     path: &std::path::Path,
     file_name: &str,
 ) -> Result<MarkdownImage, ActionError> {
     let image = bridge
+        .media
         .local_images
-        .load(&bridge.image_tasks, path, MARKDOWN_IMAGE_MAX_BYTES)
+        .load(&bridge.media.tasks, path, MARKDOWN_IMAGE_MAX_BYTES)
         .await?;
     upload(bridge, image.as_memory()?, file_name).await
 }
 
-pub(super) async fn upload(
+pub(in crate::bridge) async fn upload(
     bridge: &Bridge,
     image: &ImageBytes,
     file_name: &str,
 ) -> Result<MarkdownImage, ActionError> {
-    let url = bridge.materials.reuse_or_upload(image, file_name).await?;
+    let url = bridge
+        .media
+        .materials
+        .reuse_or_upload(image, file_name)
+        .await?;
     Ok(MarkdownImage {
         url,
         dimensions: image.dimensions,
     })
 }
 
-pub(super) fn log_replacement(
+pub(in crate::bridge) fn log_replacement(
     error: ActionError,
     entry: &str,
     url: &str,
@@ -140,7 +147,7 @@ pub(super) fn log_replacement(
     Ok(())
 }
 
-pub(super) fn push_placeholder(output: &mut String) {
+pub(in crate::bridge) fn push_placeholder(output: &mut String) {
     push_text(output, TOO_LARGE);
 }
 

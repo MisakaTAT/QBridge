@@ -4,19 +4,14 @@ pub mod commands;
 pub mod events;
 pub mod extension;
 mod face;
-mod flight;
 pub mod forward;
 pub mod group;
-mod local_image;
 mod markdown;
-mod markdown_image;
-mod materials;
+mod media;
 mod message_cache;
 pub(crate) mod notices;
 pub mod plan;
 pub mod query;
-mod remote_image;
-mod rich_image;
 pub mod send;
 
 pub use commands::IdentityCommandOptions;
@@ -118,11 +113,7 @@ impl Default for CachePolicy {
 }
 
 pub struct Bridge {
-    image_tasks: flight::ImageTasks,
-    remote_images: remote_image::RemoteImages,
-    local_images: local_image::LocalImages,
-    materials: Arc<materials::Materials>,
-    rich_images: rich_image::RichImages,
+    pub(crate) media: media::MediaPipeline,
     pub(crate) qq: Arc<Client>,
     group_member_mentions: bool,
     prepend_self_mention_on_group_at: bool,
@@ -134,12 +125,6 @@ pub struct Bridge {
     pub(crate) handled_commands: CommandDeduper,
     pub(crate) identity_commands: IdentityCommandOptions,
     pub(crate) mapping_file: Option<PathBuf>,
-}
-
-impl Drop for Bridge {
-    fn drop(&mut self) {
-        self.image_tasks.cancel();
-    }
 }
 
 #[derive(Clone)]
@@ -251,17 +236,8 @@ impl Bridge {
         online: Arc<AtomicBool>,
         cache: CachePolicy,
     ) -> Self {
-        let image_tasks = flight::ImageTasks::default();
         Self {
-            remote_images: remote_image::RemoteImages::new(store.clone(), image_tasks.clone()),
-            local_images: local_image::LocalImages::default(),
-            materials: Arc::new(materials::Materials::new(
-                store.clone(),
-                qq.clone(),
-                image_tasks.clone(),
-            )),
-            rich_images: rich_image::RichImages::default(),
-            image_tasks,
+            media: media::MediaPipeline::new(store.clone(), qq.clone()),
             qq,
             group_member_mentions: true,
             prepend_self_mention_on_group_at: false,
@@ -278,7 +254,7 @@ impl Bridge {
 
     /// 使用指定的网络地址解析图片服务域名。
     pub fn with_image_host(mut self, host: &str, address: std::net::SocketAddr) -> Self {
-        self.remote_images.resolve_host(host, address);
+        self.media.resolve_host(host, address);
         self
     }
 
@@ -289,17 +265,17 @@ impl Bridge {
         budget_bytes: usize,
         url_ttl_secs: i64,
     ) -> Self {
-        self.remote_images
-            .configure(proxy, domains, budget_bytes, url_ttl_secs);
+        self.media
+            .configure_download(proxy, domains, budget_bytes, url_ttl_secs);
         self
     }
 
     pub(crate) async fn sync_image_materials(&self) -> Result<(), ActionError> {
-        self.materials.refresh().await
+        self.media.sync_materials().await
     }
 
     pub(crate) async fn stop_image_tasks(&self) {
-        self.image_tasks.stop().await;
+        self.media.stop_tasks().await;
     }
 
     pub fn with_group_member_mentions(mut self, enabled: bool) -> Self {

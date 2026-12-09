@@ -36,7 +36,10 @@ pub(super) async fn upload(
     media: &MediaPlan,
 ) -> Result<String, ActionError> {
     if media.kind == MediaKind::Image {
-        return bridge.rich_images.upload(bridge, peer.clone(), media).await;
+        return bridge
+            .media
+            .upload_rich_image(bridge, peer.clone(), media)
+            .await;
     }
     let source = match &media.source {
         MediaSource::Url(url) => qbridge_qq::MediaSource::Url {

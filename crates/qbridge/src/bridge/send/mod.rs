@@ -8,12 +8,12 @@ pub(super) use upload::{file_info, parse_file_uri};
 
 use crate::{
     bridge::{
-        Bridge, QuickMessage, face, forward, group, markdown, markdown_image,
+        Bridge, QuickMessage, face, forward, group, markdown,
+        media::{host_for_log, markdown_image},
         message_cache::{self, SendOpenIds},
         plan::{
             self, Body, MediaKind, MediaPlan, MediaSource, Plan, StreamState, TextFormat, TextPart,
         },
-        remote_image::host_for_log,
     },
     error::{ActionError, NotFoundKind, UnsupportedKind},
     store::IdentityKind,
@@ -544,7 +544,7 @@ async fn deliver(
             .send_message(&resolved.peer, &base_outgoing)
             .await?
     };
-    bridge.materials.used(used_materials).await;
+    bridge.media.mark_materials_used(used_materials).await;
     if !cache_message {
         return Ok(0);
     }

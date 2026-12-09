@@ -177,7 +177,10 @@ async fn keeps_material_records_when_remote_deletion_is_unconfirmed() {
                 "not_found_other" => (StatusCode::NOT_FOUND, Some(json!({"code": 123}))),
                 "timeout" => (StatusCode::REQUEST_TIMEOUT, Some(json!({"code": 123}))),
                 "business" => (StatusCode::OK, Some(json!({"code": 123}))),
-                _ => (StatusCode::INTERNAL_SERVER_ERROR, Some(json!({"code": 123}))),
+                _ => (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Some(json!({"code": 123})),
+                ),
             };
             match body {
                 Some(body) => (status, Json(body)).into_response(),
@@ -488,7 +491,9 @@ async fn delete_explicit_removes_local_row_only_when_deleted_or_missing() {
         "/v2/media-images/{id}/delete",
         delete(|Path(id): Path<String>| async move {
             match id.as_str() {
-                "missing" => (StatusCode::NOT_FOUND, Json(json!({"code": 40035008}))).into_response(),
+                "missing" => {
+                    (StatusCode::NOT_FOUND, Json(json!({"code": 40035008}))).into_response()
+                }
                 _ => (StatusCode::FORBIDDEN, Json(json!({"code": 11253}))).into_response(),
             }
         }),
