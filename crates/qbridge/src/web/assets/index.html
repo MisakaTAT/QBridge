@@ -725,8 +725,10 @@
                 <div class="sm:col-span-2">
                   <input
                     id="f-self-id"
-                    type="number"
-                    min="1"
+                    type="text"
+                    inputmode="numeric"
+                    pattern="[0-9]+"
+                    required
                     class="w-full h-9 px-3 rounded-lg border border-stone-300 font-mono"
                   />
                 </div>
@@ -932,8 +934,9 @@
                 />
                 <input
                   id="map-id"
-                  type="number"
-                  min="1"
+                  type="text"
+                  inputmode="numeric"
+                  pattern="[0-9]+"
                   required
                   placeholder="目标群号 / QQ 号"
                   class="sm:col-span-3 h-9 px-3 rounded-lg border border-stone-300 font-mono"

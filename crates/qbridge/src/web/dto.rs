@@ -9,6 +9,29 @@ use crate::config::{
 use serde::{Deserialize, Serialize};
 use std::{net::SocketAddr, path::PathBuf};
 
+/// Web 管理接口以十进制字符串返回编号，避免 JavaScript 解析大整数时丢失精度。
+/// 为兼容旧版客户端，仍接受以 JSON 整数提交的编号。
+pub(super) mod decimal_id {
+    use serde::{Deserialize, Deserializer, Serializer, de::Error};
+
+    pub fn serialize<S: Serializer>(id: &i64, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(id)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<i64, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Id {
+            Decimal(String),
+            Legacy(i64),
+        }
+        match Id::deserialize(deserializer)? {
+            Id::Decimal(text) => text.parse().map_err(D::Error::custom),
+            Id::Legacy(id) => Ok(id),
+        }
+    }
+}
+
 /// 前端密钥字段：读取时仅返回 `configured` 标记或 `env` 名，绝不返回明文。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "mode", rename_all = "lowercase")]
@@ -75,6 +98,7 @@ impl SecretField {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ConfigDto {
+    #[serde(with = "decimal_id")]
     pub self_id: i64,
     pub message_format: MessageFormatConfig,
     pub heartbeat_ms: u64,

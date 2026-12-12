@@ -182,7 +182,7 @@ export function createMappings({
         body: JSON.stringify({
           kind: $("map-kind").value,
           openid: $("map-openid").value.trim(),
-          id: Number($("map-id").value),
+          id: $("map-id").value.trim(),
         }),
       });
       $("map-openid").value = "";

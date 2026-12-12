@@ -3,10 +3,11 @@
 use super::super::{
     WebState,
     auth::{WebError, WebResult, config_mutation},
+    dto::decimal_id,
 };
 use crate::{
     mappings::{Binding, EditError, MappingSummary, Removal},
-    store::{IdentityError, IdentityKind},
+    store::{IdentityError, IdentityKind, KnownIdentity},
 };
 use axum::{
     Json,
@@ -19,7 +20,20 @@ use serde_json::json;
 #[derive(Debug, Serialize)]
 struct MappingEntry {
     openid: String,
+    #[serde(with = "decimal_id")]
     id: i64,
+}
+
+fn identities(rows: Vec<KnownIdentity>) -> Vec<serde_json::Value> {
+    rows.into_iter()
+        .map(|row| {
+            json!({
+                "entity_id": row.onebot_id.to_string(),
+                "kind": row.kind,
+                "openid": row.openid,
+            })
+        })
+        .collect()
 }
 
 #[derive(Deserialize)]
@@ -39,6 +53,7 @@ pub(in crate::web) struct IdentityPageQuery {
 pub(in crate::web) struct MappingUpsertRequest {
     kind: String,
     openid: String,
+    #[serde(with = "decimal_id")]
     id: i64,
 }
 
@@ -70,7 +85,7 @@ pub(in crate::web) async fn get_known_identities(
     let has_more = rows.len() > limit as usize;
     rows.truncate(limit as usize);
     Ok(Json(
-        json!({"known_identities": rows, "has_more": has_more}),
+        json!({"known_identities": identities(rows), "has_more": has_more}),
     ))
 }
 
@@ -103,7 +118,7 @@ pub(in crate::web) async fn get_mappings(
         "mapping_file": path.display().to_string(),
         "groups": groups,
         "users": users,
-        "known_identities": known_identities,
+        "known_identities": identities(known_identities),
     })))
 }
 
@@ -145,11 +160,11 @@ async fn upsert_mapping(state: WebState, request: MappingUpsertRequest) -> WebRe
             other => WebError::internal(other),
         })?;
     Ok(Json(match binding {
-        Binding::Staged => json!({"ok": true, "entity_id": request.id}),
+        Binding::Staged => json!({"ok": true, "entity_id": request.id.to_string()}),
         Binding::Applied(change) => json!({
             "ok": true,
-            "entity_id": change.onebot_id,
-            "previous_id": change.previous_id,
+            "entity_id": change.onebot_id.to_string(),
+            "previous_id": change.previous_id.map(|id| id.to_string()),
             "changed": change.changed,
         }),
     }))
@@ -183,16 +198,16 @@ async fn remove_mapping(state: WebState, request: MappingDeleteRequest) -> WebRe
         })?;
     match removal {
         Removal::NotMapped => Err(WebError::not_found("未找到对应的自定义映射")),
-        Removal::Staged { previous_id } => {
-            Ok(Json(json!({"ok": true, "previous_id": previous_id})))
-        }
+        Removal::Staged { previous_id } => Ok(Json(
+            json!({"ok": true, "previous_id": previous_id.to_string()}),
+        )),
         Removal::Applied {
             previous_id,
             new_id,
         } => Ok(Json(json!({
             "ok": true,
-            "previous_id": previous_id,
-            "new_id": new_id,
+            "previous_id": previous_id.to_string(),
+            "new_id": new_id.to_string(),
         }))),
     }
 }

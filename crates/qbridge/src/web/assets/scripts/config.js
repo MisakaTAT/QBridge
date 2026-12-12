@@ -289,7 +289,7 @@ export function createSettings({
     syncLists();
     const base = getConfig().config;
     return {
-      self_id: Number($("f-self-id").value),
+      self_id: $("f-self-id").value.trim(),
       message_format: $("f-format").value,
       heartbeat_ms: Number($("f-heartbeat").value),
       access_token: readSecret("access-token"),

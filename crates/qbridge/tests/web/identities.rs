@@ -29,11 +29,11 @@ async fn setup_mappings_are_saved_to_the_configured_file() {
     assert_eq!(rejected.status(), 400);
     assert!(!mapping_path.exists());
 
-    let id = config.self_id + 1;
+    let id = 9_007_199_254_740_993_i64;
     let added: Value = client
         .post(&url)
         .bearer_auth("map-token")
-        .json(&json!({"kind":"user", "openid":" USER ", "id":id}))
+        .json(&json!({"kind":"user", "openid":" USER ", "id":id.to_string()}))
         .send()
         .await
         .unwrap()
@@ -42,7 +42,7 @@ async fn setup_mappings_are_saved_to_the_configured_file() {
         .json()
         .await
         .unwrap();
-    assert_eq!(added, json!({"ok":true, "entity_id":id}));
+    assert_eq!(added, json!({"ok":true, "entity_id":id.to_string()}));
     let listed: Value = client
         .get(&url)
         .bearer_auth("map-token")
@@ -54,7 +54,10 @@ async fn setup_mappings_are_saved_to_the_configured_file() {
         .json()
         .await
         .unwrap();
-    assert_eq!(listed["users"], json!([{"openid":"USER", "id":id}]));
+    assert_eq!(
+        listed["users"],
+        json!([{"openid":"USER", "id":id.to_string()}])
+    );
     assert_eq!(listed["known_identities"], json!([]));
     assert_eq!(
         qbridge::store::CustomMappings::load(&mapping_path, config.self_id)
@@ -75,7 +78,7 @@ async fn setup_mappings_are_saved_to_the_configured_file() {
         .json()
         .await
         .unwrap();
-    assert_eq!(removed, json!({"ok":true, "previous_id":id}));
+    assert_eq!(removed, json!({"ok":true, "previous_id":id.to_string()}));
     assert!(
         qbridge::store::CustomMappings::load(&mapping_path, config.self_id)
             .unwrap()
@@ -116,13 +119,13 @@ async fn search_matches_literal_openid_or_numeric_id_across_number_spaces() {
     let first = page(&server, "?q=%20cAsE_%20&limit=1").await;
     assert_eq!(
         first["known_identities"],
-        json!([{"entity_id":id,"kind":"group","openid":"Case_A"}])
+        json!([{"entity_id":id.to_string(),"kind":"group","openid":"Case_A"}])
     );
     assert_eq!(first["has_more"], true);
     let last = page(&server, "?q=case_&limit=1&offset=1").await;
     assert_eq!(
         last["known_identities"],
-        json!([{"entity_id":id,"kind":"user","openid":"Case_B"}])
+        json!([{"entity_id":id.to_string(),"kind":"user","openid":"Case_B"}])
     );
     assert_eq!(last["has_more"], false);
     let by_id = page(&server, &format!("?q={id}")).await;
@@ -214,12 +217,12 @@ async fn mapping_summary_shows_applied_numbers_until_reload() {
     assert_eq!(summary.status(), 200);
     assert_eq!(
         summary.json::<Value>().await.unwrap()["groups"],
-        json!([{"openid":"GROUP_A", "id":42}])
+        json!([{"openid":"GROUP_A", "id":"42"}])
     );
     let known = page(&server, "").await;
     assert_eq!(
         known["known_identities"],
-        json!([{"entity_id":42,"kind":"group","openid":"GROUP_A"}])
+        json!([{"entity_id":"42","kind":"group","openid":"GROUP_A"}])
     );
     hub.shutdown();
     server.stop().await;

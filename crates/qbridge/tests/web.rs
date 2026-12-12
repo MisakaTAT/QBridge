@@ -625,7 +625,7 @@ async fn first_run_init_forces_password_change_starts_without_ob11_then_enables_
     let mut cfg = fetched["config"].clone();
     assert_eq!(cfg["http_enabled"], false);
     assert_eq!(cfg["forward_ws_enabled"], false);
-    cfg["self_id"] = json!(515_151);
+    cfg["self_id"] = json!("9007199254740993");
     cfg["qq"]["app_id"] = json!("102030405");
     cfg["qq"]["secret"] = json!({"mode": "literal", "value": "e2e-qq-secret", "configured": false});
     cfg["qq"]["source"] = json!("webhook");
@@ -656,7 +656,7 @@ async fn first_run_init_forces_password_change_starts_without_ob11_then_enables_
             .await
             .unwrap();
         if status["mode"] == "running" {
-            assert_eq!(status["self_id"], 515_151);
+            assert_eq!(status["self_id"], "9007199254740993");
             assert_eq!(status["must_change_password"], false);
             break;
         }
@@ -683,6 +683,7 @@ async fn first_run_init_forces_password_change_starts_without_ob11_then_enables_
         .await
         .unwrap();
     let mut cfg2 = fetched2["config"].clone();
+    assert_eq!(cfg2["self_id"], "9007199254740993");
     cfg2["http_enabled"] = json!(true);
     cfg2["http_bind"] = json!(ob11_addr.to_string());
     let save2 = client
@@ -705,7 +706,7 @@ async fn first_run_init_forces_password_change_starts_without_ob11_then_enables_
         {
             let body: Value = resp.json().await.unwrap();
             assert_eq!(body["retcode"], 0);
-            assert_eq!(body["data"]["user_id"], 515_151);
+            assert_eq!(body["data"]["user_id"], 9_007_199_254_740_993_i64);
             break;
         }
         assert!(
@@ -809,6 +810,7 @@ async fn mappings_crud_in_running_mode() {
         .json()
         .await
         .unwrap();
+    let seen_user_id = seen_user_id.to_string();
     assert!(
         list["known_identities"]
             .as_array()

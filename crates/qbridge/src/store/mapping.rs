@@ -274,12 +274,11 @@ pub enum UnregisterOutcome {
     Unbound { previous_id: i64, new_id: i64 },
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug)]
 pub(crate) struct KnownIdentity {
-    #[serde(rename = "entity_id")]
-    onebot_id: i64,
-    kind: String,
-    openid: String,
+    pub(crate) onebot_id: i64,
+    pub(crate) kind: String,
+    pub(crate) openid: String,
 }
 
 const MAX_CACHED_NUMBERS: usize = 32_768;
