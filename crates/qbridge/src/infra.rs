@@ -5,6 +5,7 @@
 
 use serde::de::DeserializeOwned;
 use std::{
+    collections::HashMap,
     io,
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
@@ -110,6 +111,12 @@ pub(crate) struct PendingDelivery {
     pub expires: i64,
 }
 
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Backlog {
+    pub pending: u64,
+    pub oldest_wait_secs: u64,
+}
+
 #[async_trait::async_trait]
 pub(crate) trait OutboxStore: Send + Sync {
     fn notify(&self);
@@ -120,6 +127,7 @@ pub(crate) trait OutboxStore: Send + Sync {
         destination: String,
         limit: usize,
     ) -> Result<Vec<PendingDelivery>, String>;
+    async fn backlogs(&self) -> Result<HashMap<String, Backlog>, String>;
     async fn complete(&self, destination: String, ids: &[i32]) -> Result<(), String>;
 }
 

@@ -8,7 +8,7 @@ pub mod ws;
 
 use crate::{
     error::ActionError,
-    infra::{OutboxStore, WEBSOCKET_OUTBOX, unix_now},
+    infra::{Backlog, OutboxStore, WEBSOCKET_OUTBOX, unix_now},
 };
 use async_trait::async_trait;
 use qbridge_ob11::{
@@ -40,19 +40,32 @@ pub enum ActionOutcome {
     Accepted,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize)]
 pub struct HttpPostDeliveryStats {
     pub queued: usize,
     pub queue_rejected: u64,
     pub retry_exhausted: u64,
+    pub persistent_pending: Option<u64>,
+    pub oldest_wait_secs: Option<u64>,
+    pub targets: Vec<PostTargetStats>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PostTargetStats {
+    pub index: usize,
+    pub queued: usize,
+    pub queue_rejected: u64,
+    pub retry_exhausted: u64,
+    pub persistent_pending: Option<u64>,
+    pub oldest_wait_secs: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize)]
 pub struct EventDeliveryStats {
     pub http_post: HttpPostDeliveryStats,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct CallContext {
     event_delivery: EventDeliveryStats,
 }
@@ -62,8 +75,8 @@ impl CallContext {
         Self { event_delivery }
     }
 
-    pub fn event_delivery(&self) -> EventDeliveryStats {
-        self.event_delivery
+    pub fn event_delivery(&self) -> &EventDeliveryStats {
+        &self.event_delivery
     }
 }
 
@@ -132,6 +145,12 @@ impl Default for HubOptions {
     }
 }
 
+struct PostTarget {
+    queue: mpsc::Sender<post::Delivery>,
+    rejected: AtomicU64,
+    exhausted: AtomicU64,
+}
+
 pub struct Hub {
     handler: Arc<dyn Handler>,
     format: MessageFormat,
@@ -139,7 +158,7 @@ pub struct Hub {
     max_body_bytes: usize,
     max_ws_bytes: usize,
     events: broadcast::Sender<Arc<str>>,
-    post_targets: Vec<mpsc::Sender<post::Delivery>>,
+    post_targets: Vec<PostTarget>,
     outbox: Option<Arc<dyn OutboxStore>>,
     async_tx: mpsc::Sender<Queued>,
     rate_tx: mpsc::Sender<Queued>,
@@ -147,8 +166,6 @@ pub struct Hub {
     tasks: TaskTracker,
     shutting_down: AtomicBool,
     next_request: AtomicU64,
-    post_queue_rejected: AtomicU64,
-    post_retry_exhausted: AtomicU64,
     heartbeat_ms: u64,
     online: Arc<AtomicBool>,
     pub(crate) post_client: reqwest::Client,
@@ -191,7 +208,11 @@ impl Hub {
         let mut post_receivers = Vec::new();
         for _ in 0..options.http_posts.len() {
             let (sender, receiver) = mpsc::channel(capacity);
-            post_targets.push(sender);
+            post_targets.push(PostTarget {
+                queue: sender,
+                rejected: AtomicU64::new(0),
+                exhausted: AtomicU64::new(0),
+            });
             post_receivers.push(receiver);
         }
         let post_client = reqwest::Client::builder()
@@ -218,8 +239,6 @@ impl Hub {
             tasks: TaskTracker::new(),
             shutting_down: AtomicBool::new(false),
             next_request: AtomicU64::new(1),
-            post_queue_rejected: AtomicU64::new(0),
-            post_retry_exhausted: AtomicU64::new(0),
             heartbeat_ms: options.heartbeat_ms,
             online: options.online,
             post_client,
@@ -372,8 +391,8 @@ impl Hub {
                 text: text.clone(),
                 value: value.clone(),
             };
-            if let Err(error) = target.try_send(delivery) {
-                self.post_queue_rejected.fetch_add(1, Ordering::Relaxed);
+            if let Err(error) = target.queue.try_send(delivery) {
+                target.rejected.fetch_add(1, Ordering::Relaxed);
                 tracing::warn!(
                     target = index,
                     reason = if matches!(error, mpsc::error::TrySendError::Full(_)) {
@@ -388,18 +407,61 @@ impl Hub {
     }
 
     pub fn delivery_stats(&self) -> EventDeliveryStats {
-        let queued: usize = self
-            .post_targets
-            .iter()
-            .map(|queue| queue.max_capacity().saturating_sub(queue.capacity()))
-            .sum();
-        EventDeliveryStats {
-            http_post: HttpPostDeliveryStats {
+        let mut stats = HttpPostDeliveryStats::default();
+        for (index, target) in self.post_targets.iter().enumerate() {
+            let queued = target
+                .queue
+                .max_capacity()
+                .saturating_sub(target.queue.capacity());
+            let queue_rejected = target.rejected.load(Ordering::Relaxed);
+            let retry_exhausted = target.exhausted.load(Ordering::Relaxed);
+            stats.queued += queued;
+            stats.queue_rejected += queue_rejected;
+            stats.retry_exhausted += retry_exhausted;
+            stats.targets.push(PostTargetStats {
+                index,
                 queued,
-                queue_rejected: self.post_queue_rejected.load(Ordering::Relaxed),
-                retry_exhausted: self.post_retry_exhausted.load(Ordering::Relaxed),
-            },
+                queue_rejected,
+                retry_exhausted,
+                persistent_pending: None,
+                oldest_wait_secs: None,
+            });
         }
+        EventDeliveryStats { http_post: stats }
+    }
+
+    /// 按上报地址汇总内存队列和数据库中的待上报记录。若数据库查询失败，
+    /// 仍返回内存统计，并以 `None` 区分无法获取的统计值和实际的零值。
+    pub async fn delivery_snapshot(&self) -> EventDeliveryStats {
+        let mut snapshot = self.delivery_stats();
+        let stats = &mut snapshot.http_post;
+        let backlogs = match &self.outbox {
+            Some(outbox) if !stats.targets.is_empty() => match outbox.backlogs().await {
+                Ok(backlogs) => backlogs,
+                Err(reason) => {
+                    tracing::warn!(reason, "could not read POST delivery statistics");
+                    return snapshot;
+                }
+            },
+            _ => Default::default(),
+        };
+        let mut total = Backlog::default();
+        for target in &mut stats.targets {
+            let backlog = self
+                .outbox
+                .as_ref()
+                .and_then(|outbox| outbox.destination(target.index))
+                .and_then(|key| backlogs.get(key))
+                .copied()
+                .unwrap_or_default();
+            target.persistent_pending = Some(backlog.pending);
+            target.oldest_wait_secs = Some(backlog.oldest_wait_secs);
+            total.pending += backlog.pending;
+            total.oldest_wait_secs = total.oldest_wait_secs.max(backlog.oldest_wait_secs);
+        }
+        stats.persistent_pending = Some(total.pending);
+        stats.oldest_wait_secs = Some(total.oldest_wait_secs);
+        snapshot
     }
 
     pub fn publish_lifecycle(&self, sub_type: LifecycleType) {
@@ -492,7 +554,11 @@ impl Hub {
     ) -> Response {
         let span_for_log = span.clone();
         async move {
-            let context = CallContext::new(self.delivery_stats());
+            let context = if matches!(&action, Action::GetStatus) {
+                CallContext::new(self.delivery_snapshot().await)
+            } else {
+                CallContext::new(self.delivery_stats())
+            };
             let result = self
                 .handler
                 .call(
@@ -804,6 +870,10 @@ mod tests {
                     self.finish_read.notified().await;
                 }
                 Ok(snapshot)
+            }
+
+            async fn backlogs(&self) -> Result<std::collections::HashMap<String, Backlog>, String> {
+                Ok(Default::default())
             }
 
             async fn complete(&self, _destination: String, ids: &[i32]) -> Result<(), String> {

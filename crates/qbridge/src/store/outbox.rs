@@ -1,9 +1,9 @@
 use super::{Error, MessageTransaction, Store, database};
-use crate::infra::{OutboxStore, PendingDelivery, WEBSOCKET_OUTBOX};
+use crate::infra::{Backlog, OutboxStore, PendingDelivery, WEBSOCKET_OUTBOX};
 use qbridge_ob11::{Event, MessageFormat};
 use rusqlite::params;
 use sha1::{Digest, Sha1};
-use std::sync::Arc;
+use std::{collections::HashMap, sync::Arc};
 use tokio::sync::watch;
 
 #[derive(Clone)]
@@ -59,8 +59,8 @@ impl MessageTransaction<'_> {
         let payload = serde_json::to_string(&event.to_value(outbox.format))?;
         self.transaction
             .execute(
-                "INSERT INTO message_delivery(message_id, payload) VALUES(?1, ?2)",
-                params![id, payload],
+                "INSERT INTO message_delivery(message_id, payload, enqueued_at) VALUES(?1, ?2, ?3)",
+                params![id, payload, self.now],
             )
             .map_err(database)?;
         let mut insert = self
@@ -107,6 +107,38 @@ impl OutboxStore for Outbox {
             }))
                 .map_err(database)?.collect::<Result<_, _>>().map_err(database)
         }).await.map_err(|error| error.to_string())
+    }
+
+    /// 按目标统计尚未完成且未过期的消息。发送中的消息仍在统计范围内，
+    /// 等待时间从首次加入上报队列时算起，不因重试而重置。
+    async fn backlogs(&self) -> Result<HashMap<String, Backlog>, String> {
+        let now = self.store.now();
+        self.store
+            .read(move |db| {
+                let mut select = db
+                    .prepare_cached(
+                        "SELECT destination, count(*), min(coalesce(enqueued_at, created))
+                 FROM message_destination JOIN message_delivery USING(message_id)
+                 JOIN message ON message.id=message_id WHERE expires>?1 GROUP BY destination",
+                    )
+                    .map_err(database)?;
+                select
+                    .query_map([now], |row| {
+                        let oldest = row.get::<_, i64>(2)?;
+                        Ok((
+                            row.get(0)?,
+                            Backlog {
+                                pending: row.get::<_, i64>(1)? as u64,
+                                oldest_wait_secs: now.saturating_sub(oldest).max(0) as u64,
+                            },
+                        ))
+                    })
+                    .map_err(database)?
+                    .collect::<Result<_, _>>()
+                    .map_err(database)
+            })
+            .await
+            .map_err(|error| error.to_string())
     }
 
     async fn complete(&self, destination: String, ids: &[i32]) -> Result<(), String> {

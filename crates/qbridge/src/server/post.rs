@@ -166,7 +166,9 @@ async fn send_with_retry(
         match result {
             Ok(value) => return Ok(value),
             Err(reason) if attempt + 1 == MAX_ATTEMPTS => {
-                hub.post_retry_exhausted.fetch_add(1, Ordering::Relaxed);
+                hub.post_targets[index]
+                    .exhausted
+                    .fetch_add(1, Ordering::Relaxed);
                 tracing::warn!(
                     target = index,
                     attempts = MAX_ATTEMPTS,

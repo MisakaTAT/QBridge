@@ -68,7 +68,7 @@ impl RuntimeState {
                     self_id: Some(running.bridge.self_id().to_string()),
                     bot_nickname: Some(nickname),
                     identity_stats: Some(running.bridge.store().identity_stats()),
-                    event_delivery: Some(running.hub.delivery_stats()),
+                    event_delivery: Some(running.hub.delivery_snapshot().await),
                 }
             }
         }

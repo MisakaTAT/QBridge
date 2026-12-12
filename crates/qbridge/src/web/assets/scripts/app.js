@@ -229,14 +229,17 @@ import { createMappings } from "./mappings.js";
         ]);
       }
       const post = s.event_delivery && s.event_delivery.http_post;
-      if (
-        post &&
-        (post.queued || post.queue_rejected || post.retry_exhausted)
-      ) {
+      if (post?.targets?.length) {
         rows.push([
-          "HTTP POST 队列",
-          `等待 ${post.queued} · 拒绝 ${post.queue_rejected} · 失败 ${post.retry_exhausted}`,
+          "HTTP POST 上报",
+          `消息待确认 ${post.persistent_pending ?? "未知"} · 最长等待 ${post.oldest_wait_secs ?? "未知"} 秒 · 内存队列 ${post.queued}`,
         ]);
+        for (const target of post.targets) {
+          rows.push([
+            `上报目标 ${target.index + 1}`,
+            `消息待确认 ${target.persistent_pending ?? "未知"} · 最长等待 ${target.oldest_wait_secs ?? "未知"} 秒 · 内存队列 ${target.queued} · 拒绝 ${target.queue_rejected} · 失败 ${target.retry_exhausted}`,
+          ]);
+        }
       }
     }
     rows.push([
