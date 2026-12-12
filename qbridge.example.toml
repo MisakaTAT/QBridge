@@ -63,23 +63,24 @@ path = "/qq/webhook"                       # Webhook 回调路径，必须以 / 
 
 # ---- 本地 ID ----
 # hash 按应用、身份类型和 OpenID 计算编号；sequence 递增分配编号。self_id 为机器人保留。
-# 升级时保留 mode、salt 和 bits。修改前请备份原库，并将 storage.path 指向新数据库。
+# 修改 mode / salt / bits 后，请删除 [storage].path 指向的数据库并重建。
+# 同一个数据库混用 hash 和 sequence 会导致 ID 不一致或碰撞。
 [identity]
 mode = "hash"                              # 自动 ID 生成方式：hash | sequence
 salt = "qbridge"                           # 哈希盐值（非空），仅 hash 模式使用
 bits = 52                                  # 哈希 ID 位宽（1~63）；默认 52 以兼容 JS 安全整数
-mapping_file = "data/mappings.toml"         # 自定义群号/QQ号独立持久化文件；手动修改后需重启（或 set_restart）生效
+mapping_file = "data/mappings.toml"        # 自定义群号/QQ号独立持久化文件；手动修改后需重启（或 set_restart）生效
 
 # 身份映射指令默认关闭，名称可自定义。
 # 权限规则：admin_openids 中的管理员可操作群、自己和他人；
 # 非管理员（含 admin_openids 为空时）默认全部拒绝，开启 allow_self_mapping 后仅允许查询、绑定或解绑自己。
 [identity.commands]
-get_openid = false                         # 群聊：群 / me / @成员；私聊：当前用户（已绑定映射时同时输出真实号码）
-get_openid_command = "/getopenid"          # 查询 OpenID 指令名（不能含空格，不能与绑定指令重名）
-register_mapping = false                   # 群聊：<群号> / me <QQ号> / @成员 <QQ号> / unbind [me|@成员]；私聊：<QQ号> / unbind
+get_openid = false                            # 群聊：群 / me / @成员；私聊：当前用户（已绑定映射时同时输出真实号码）
+get_openid_command = "/getopenid"             # 查询 OpenID 指令名（不能含空格，不能与绑定指令重名）
+register_mapping = false                      # 群聊：<群号> / me <QQ号> / @成员 <QQ号> / unbind [me|@成员]；私聊：<QQ号> / unbind
 register_mapping_command = "/registermapping" # 绑定/解绑映射指令名（不能含空格）
-allow_self_mapping = false                 # 允许非管理员自助查询、绑定或解绑自己（仍不能操作群或他人）
-admin_openids = []                         # 管理员 OpenID 列表（支持 member_openid、user_openid、union_openid）
+allow_self_mapping = false                    # 允许非管理员自助查询、绑定或解绑自己（仍不能操作群或他人）
+admin_openids = []                            # 管理员 OpenID 列表（支持 member_openid、user_openid、union_openid）
 
 # ---- 存储 ----
 [storage]
@@ -96,7 +97,7 @@ rate_limit_ms = 500                        # _rate_limited 动作执行间隔（
 [cache]
 inbound_ttl_secs = 3600                    # 入站消息缓存时长（秒），不改变 QQ 被动回复窗口
 sent_ttl_secs = 3600                       # 机器人发出消息缓存时长（秒）
-profile_ttl_secs = 600                      # 群成员资料缓存时长（秒）
+profile_ttl_secs = 600                     # 群成员资料缓存时长（秒）
 stream_ttl_secs = 300                      # 单聊流式消息会话空闲超时（秒）
 cleanup_interval_secs = 60                 # 定期清理过期缓存间隔（秒）
 image_url_ttl_secs = 604800                # URL 对应的宽高和内容摘要缓存时长（秒）
@@ -110,7 +111,7 @@ level = "info"                            # off | error | warn | info | debug | 
 enabled = true                            # 同时写入控制台和文件
 directory = "data/logs"                   # 日志目录
 rotation = "daily"                        # daily 按天 | hourly 按小时（UTC）
-max_files = 7                              # 保留文件数（含当前文件）
+max_files = 7                             # 保留文件数（含当前文件）
 
 # ---- Web 管理面板（可选）----
 # 配置文件不存在时，QBridge 会自动进入 Web 初始化模式（监听 QBRIDGE_WEB_BIND 或 127.0.0.1:5780）。
