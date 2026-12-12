@@ -24,7 +24,32 @@ struct Migration {
 
 /// 从 `BASELINE_SCHEMA_VERSION` 起的有序迁移表。
 /// 新增结构变更时在此追加一步，并保证 `from_version` 衔接上一步的 `to_version` 且严格递增。
-const MIGRATIONS: &[Migration] = &[];
+const MIGRATIONS: &[Migration] = &[Migration {
+    from_version: BASELINE_SCHEMA_VERSION,
+    to_version: 20261212,
+    disable_foreign_keys: false,
+    apply: |transaction| {
+        transaction.execute_batch(
+            "CREATE TABLE webhook_inbox (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                event_id TEXT UNIQUE,
+                payload BLOB,
+                dedup_until INTEGER,
+                CHECK ((payload IS NULL) = (dedup_until IS NOT NULL))
+             );
+             CREATE INDEX webhook_pending ON webhook_inbox(id) WHERE payload IS NOT NULL;
+             CREATE INDEX webhook_dedup ON webhook_inbox(dedup_until) WHERE dedup_until IS NOT NULL;
+             CREATE TABLE identity_policy (
+                id INTEGER PRIMARY KEY CHECK(id=1),
+                mode TEXT NOT NULL,
+                salt TEXT NOT NULL,
+                bits INTEGER NOT NULL
+             );
+             ALTER TABLE message_delivery ADD COLUMN enqueued_at INTEGER;
+             UPDATE message_delivery SET enqueued_at=(SELECT created FROM message WHERE id=message_id);",
+        ).map_err(database)
+    },
+}];
 
 const BASELINE_20261206_PATCH: &str =
     "CREATE INDEX IF NOT EXISTS message_reference ON message(reference)
@@ -554,6 +579,33 @@ mod tests {
     }
 
     #[test]
+    fn upgrades_existing_delivery_rows_and_keeps_a_baseline_backup() {
+        let (_dir, path) = temp_db_path();
+        let mut db = Connection::open(&path).unwrap();
+        initialize(&mut db).unwrap();
+        db.execute_batch(
+            "INSERT INTO meta(id,app_id) VALUES(1,'app');
+             INSERT INTO user_mapping(openid,auto_id) VALUES('U',123);
+             INSERT INTO message(id,type,user_openid,source_type,content,event_type,official_id,created,expires)
+             VALUES(17,'private','U',0,'{}','C2C_MESSAGE_CREATE','old',111,222);
+             INSERT INTO message_delivery(message_id,payload) VALUES(17,'pending');
+             INSERT INTO message_destination(destination,message_id) VALUES('ws',17);",
+        ).unwrap();
+        prepare(&mut db, Some(&path), Some("app")).unwrap();
+        let delivery: (String, i64) = db.query_row(
+            "SELECT payload,enqueued_at FROM message_delivery JOIN message_destination USING(message_id) WHERE destination='ws'",
+            [], |row| Ok((row.get(0)?, row.get(1)?)),
+        ).unwrap();
+        assert_eq!(delivery, ("pending".into(), 111));
+        assert_eq!(read_user_version(&db).unwrap(), SCHEMA_VERSION);
+        let backup = Connection::open(path.with_file_name("qbridge.sqlite.bak-20261206")).unwrap();
+        assert_eq!(read_user_version(&backup).unwrap(), BASELINE_SCHEMA_VERSION);
+        assert!(!backup.table_exists(None, "webhook_inbox").unwrap());
+        assert!(db.table_exists(None, "webhook_inbox").unwrap());
+        assert!(db.table_exists(None, "identity_policy").unwrap());
+    }
+
+    #[test]
     fn adds_a_non_unique_reference_index_to_an_existing_database() {
         let mut connection = Connection::open_in_memory().unwrap();
         initialize(&mut connection).unwrap();
@@ -769,7 +821,7 @@ mod tests {
         connection
             .execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;")
             .unwrap();
-        prepare(&mut connection, Some(&path), Some("app-1")).unwrap();
+        initialize(&mut connection).unwrap();
         connection
             .execute("INSERT INTO meta(id, app_id) VALUES (1, 'app-1')", [])
             .unwrap();
@@ -847,7 +899,7 @@ mod tests {
     fn rolls_back_failed_migration_without_advancing_user_version() {
         let mut connection = Connection::open_in_memory().unwrap();
         connection.execute_batch("PRAGMA foreign_keys=ON;").unwrap();
-        prepare(&mut connection, None, None).unwrap();
+        initialize(&mut connection).unwrap();
 
         let migrations = [
             Migration {
@@ -899,7 +951,7 @@ mod tests {
     fn supports_foreign_key_disabled_table_rebuild_and_enforces_foreign_key_check() {
         let mut connection = Connection::open_in_memory().unwrap();
         connection.execute_batch("PRAGMA foreign_keys=ON;").unwrap();
-        prepare(&mut connection, None, None).unwrap();
+        initialize(&mut connection).unwrap();
         connection
             .execute("INSERT INTO meta(id, app_id) VALUES (1, 'app')", [])
             .unwrap();
@@ -983,7 +1035,7 @@ mod tests {
     fn checks_app_id_before_running_migrations() {
         let (_dir, path) = temp_db_path();
         let mut connection = Connection::open(&path).unwrap();
-        prepare(&mut connection, Some(&path), Some("app-a")).unwrap();
+        initialize(&mut connection).unwrap();
         connection
             .execute("INSERT INTO meta(id, app_id) VALUES (1, 'app-a')", [])
             .unwrap();
@@ -1017,7 +1069,7 @@ mod tests {
     fn rejects_missing_migration_path_without_backup() {
         let (_dir, path) = temp_db_path();
         let mut connection = Connection::open(&path).unwrap();
-        prepare(&mut connection, Some(&path), Some("app")).unwrap();
+        initialize(&mut connection).unwrap();
         connection
             .execute("INSERT INTO meta(id, app_id) VALUES (1, 'app')", [])
             .unwrap();

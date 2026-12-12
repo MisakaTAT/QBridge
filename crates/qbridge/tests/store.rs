@@ -101,7 +101,7 @@ async fn database_is_bound_to_its_app_id_and_schema_version() {
     let version: i64 = connection
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 20261206);
+    assert_eq!(version, 20261212);
     connection.execute_batch("PRAGMA user_version=99;").unwrap();
     drop(connection);
     let Err(error) = Store::open(&path, "app") else {
@@ -115,7 +115,7 @@ async fn database_is_bound_to_its_app_id_and_schema_version() {
         .unwrap();
     assert_eq!(version, 99);
     connection
-        .execute_batch("PRAGMA user_version=20261207;")
+        .execute_batch("PRAGMA user_version=20261213;")
         .unwrap();
     drop(connection);
     let Err(error) = Store::open(&path, "app") else {
@@ -124,8 +124,8 @@ async fn database_is_bound_to_its_app_id_and_schema_version() {
     assert!(matches!(
         error,
         Error::SchemaVersionTooNew {
-            found: 20261207,
-            supported: 20261206
+            found: 20261213,
+            supported: 20261212
         }
     ));
     assert!(error.to_string().contains("upgrade QBridge"));
@@ -133,7 +133,7 @@ async fn database_is_bound_to_its_app_id_and_schema_version() {
     let version: i64 = connection
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 20261207);
+    assert_eq!(version, 20261213);
     drop(connection);
     let _ = std::fs::remove_dir_all(path.parent().unwrap());
 }
