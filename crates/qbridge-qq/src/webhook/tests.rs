@@ -9,8 +9,10 @@ async fn closed_event_queue_reports_receiver_loss_and_keeps_event_retryable() {
     let state = WebhookState {
         signing: webhook.signing.clone(),
         verifying: webhook.verifying,
-        events,
-        seen: seen.clone(),
+        delivery: Delivery::Memory {
+            events,
+            seen: seen.clone(),
+        },
     };
     let body =
         Bytes::from_static(br#"{"op":0,"t":"FRIEND_ADD","id":"one","d":{"openid":"dummy"}}"#);

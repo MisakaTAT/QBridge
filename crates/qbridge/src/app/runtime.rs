@@ -11,15 +11,16 @@ use crate::{
     },
     error::ActionError,
     management::RuntimeState,
+    mappings::LiveMappings,
     server::{
         self, ActionOutcome, CallContext, Handler, Hub, HubOptions, PostTargetConfig, http::Routes,
         reverse::ReverseConfig,
     },
-    store::{Outbox, Store},
+    store::{Inbox, InboxReader, Outbox, Store},
 };
 use async_trait::async_trait;
 use qbridge_ob11::{Action, Call, event::LifecycleType};
-use qbridge_qq::{Client, GatewayConfig, SessionStore, Webhook, WebhookConfig};
+use qbridge_qq::{Client, GatewayConfig, Webhook, WebhookConfig, webhook::WebhookListener};
 use serde_json::Value;
 use std::{io, sync::Arc, time::Duration};
 use tokio::{net::TcpListener, sync::mpsc, task::JoinSet};
@@ -71,7 +72,26 @@ impl Runtime {
             _ => return Err(io::Error::other("both endpoint overrides are required").into()),
         });
         let listeners = bind_listeners(config).await?;
-        let source = create_source(&config.qq, &config.limits, qq.clone(), &store).await?;
+        let webhook = bind_webhook(&config.qq, &config.limits, &store).await?;
+        // 先检查端口和映射，再启动事件接收与消息上报，避免启动失败时仍发送积压消息。
+        // 在面板切换到运行状态前持有写锁，防止面板在此期间修改已读取的映射文件。
+        let guard = web_manager.lock_config_write().await;
+        LiveMappings::new(&store, Some(&config.mapping_file), config.self_id)
+            .apply_file()
+            .await?;
+        let source = match webhook {
+            Some((listener, inbox)) => EventSource::Webhook(listener.start(), inbox),
+            None => EventSource::Gateway(qbridge_qq::gateway::connect(
+                qq.clone(),
+                GatewayConfig {
+                    intents: config.qq.intents,
+                    shard: config.qq.shards,
+                    event_capacity: config.limits.queue_capacity,
+                    ..GatewayConfig::default()
+                },
+                Arc::new(store.clone()),
+            )),
+        };
         let online = source.online();
         let bridge = Arc::new(
             Bridge::with_cache(
@@ -141,32 +161,17 @@ impl Runtime {
             tasks: JoinSet::new(),
             restart_rx,
         };
-        if let Err(error) = runtime.activate_management(web_manager, config).await {
-            drop(listeners);
-            tokio::join!(source.stop(), runtime.stop());
-            return Err(error);
-        }
-        runtime.start_tasks(config, listeners, source, outbox, store);
-        runtime.hub.publish_lifecycle(LifecycleType::Enable);
-        Ok(runtime)
-    }
-
-    async fn activate_management(
-        &self,
-        web_manager: &WebManager,
-        config: &ResolvedConfig,
-    ) -> Result<(), AppError> {
-        // 持有配置写锁，防止 Web 管理接口在应用映射后、切换运行状态前写入映射文件。
-        let _guard = web_manager.lock_config_write().await;
-        self.bridge.mappings().apply_file().await?;
         web_manager
             .set_runtime_locked(RuntimeState::running(
-                self.bridge.clone(),
-                self.hub.clone(),
+                runtime.bridge.clone(),
+                runtime.hub.clone(),
                 config.mapping_file.clone(),
             ))
             .await;
-        Ok(())
+        drop(guard);
+        runtime.start_tasks(config, listeners, source, outbox, store);
+        runtime.hub.publish_lifecycle(LifecycleType::Enable);
+        Ok(runtime)
     }
 
     fn start_tasks(
@@ -203,7 +208,7 @@ impl Runtime {
                 Ok(())
             });
         }
-        if matches!(&source, EventSource::Webhook(_)) {
+        if matches!(&source, EventSource::Webhook(..)) {
             let bridge = self.bridge.clone();
             let cancel = self.cancel.clone();
             self.tasks.spawn(async move {
@@ -340,42 +345,29 @@ async fn bind_listeners(config: &ResolvedConfig) -> io::Result<Vec<(TcpListener,
     Ok(listeners)
 }
 
-async fn create_source(
+async fn bind_webhook(
     qq_config: &ResolvedQq,
     limits: &ResolvedLimits,
-    qq: Arc<Client>,
     store: &Store,
-) -> Result<EventSource, AppError> {
+) -> Result<Option<(WebhookListener, InboxReader)>, AppError> {
     match qq_config.source {
-        QqSource::Gateway => {
-            let session_store: Arc<dyn SessionStore> = Arc::new(store.clone());
-            let stream = qbridge_qq::gateway::connect(
-                qq,
-                GatewayConfig {
-                    intents: qq_config.intents,
-                    shard: qq_config.shards,
-                    event_capacity: limits.queue_capacity,
-                    ..GatewayConfig::default()
-                },
-                session_store,
-            );
-            Ok(EventSource::Gateway(stream))
-        }
+        QqSource::Gateway => Ok(None),
         QqSource::Webhook => {
             let webhook = qq_config
                 .webhook
                 .as_ref()
                 .ok_or_else(|| io::Error::other("webhook source requires qq.webhook"))?;
-            let stream = Webhook::new(&qq_config.secret)?
-                .serve(
+            let inbox = Inbox::new(store.clone(), limits.queue_capacity);
+            let listener = Webhook::new(&qq_config.secret)?
+                .bind_with_inbox(
                     WebhookConfig {
                         bind: webhook.bind,
                         path: webhook.path.clone(),
                     },
-                    limits.queue_capacity,
+                    inbox.clone(),
                 )
                 .await?;
-            Ok(EventSource::Webhook(stream))
+            Ok(Some((listener, inbox.reader())))
         }
     }
 }

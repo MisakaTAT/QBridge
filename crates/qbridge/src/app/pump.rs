@@ -3,13 +3,12 @@
 use crate::{
     bridge::{Bridge, events},
     server::Hub,
-    store::{Error as StoreError, Outbox},
+    store::{Error as StoreError, InboxReader, Outbox},
 };
-use futures_util::StreamExt;
 use qbridge_qq::{
     Dispatch, Envelope, Peer,
     gateway::{GatewayAcknowledgement, GatewayStream},
-    webhook::WebhookStream,
+    webhook::WebhookServer,
 };
 use std::{
     collections::VecDeque,
@@ -22,29 +21,57 @@ use tokio::task::{Id, JoinSet};
 
 pub(super) enum EventSource {
     Gateway(GatewayStream),
-    Webhook(WebhookStream),
+    Webhook(WebhookServer, InboxReader),
+}
+
+enum Acknowledgement {
+    Gateway(Option<GatewayAcknowledgement>),
+    Webhook(i64),
 }
 
 impl EventSource {
     pub(super) fn online(&self) -> Arc<AtomicBool> {
         match self {
             Self::Gateway(stream) => stream.online(),
-            Self::Webhook(stream) => stream.online(),
+            Self::Webhook(server, _) => server.online(),
         }
     }
 
     pub(super) async fn stop(self) {
         match self {
             Self::Gateway(stream) => stream.stop().await,
-            Self::Webhook(stream) => stream.stop().await,
+            Self::Webhook(server, _) => server.stop().await,
         }
     }
 
-    async fn next_dispatch(&mut self) -> Option<(Envelope, Option<GatewayAcknowledgement>)> {
+    async fn next_dispatch(&mut self) -> io::Result<Option<(Envelope, Acknowledgement)>> {
         match self {
-            Self::Gateway(stream) => stream.next_dispatch().await,
-            Self::Webhook(stream) => stream.next().await.map(|envelope| (envelope, None)),
+            Self::Gateway(stream) => Ok(stream
+                .next_dispatch()
+                .await
+                .map(|(event, ack)| (event, Acknowledgement::Gateway(ack)))),
+            Self::Webhook(server, inbox) => tokio::select! {
+                _ = server.stopped() => Ok(None),
+                item = inbox.next() => {
+                    let (event, id) = item.map_err(io::Error::other)?;
+                    Ok(Some((event, Acknowledgement::Webhook(id))))
+                }
+            },
         }
+    }
+
+    /// 按接收顺序保存 Gateway 恢复进度，或将 Webhook 事件标记为已处理。
+    /// Webhook 在写入数据库时已向 QQ 确认接收，此处只更新本地记录。
+    async fn acknowledge(&mut self, ack: Acknowledgement) -> io::Result<()> {
+        match (self, ack) {
+            (Self::Gateway(_), Acknowledgement::Gateway(Some(ack))) => ack.acknowledge().await,
+            (Self::Gateway(_), Acknowledgement::Gateway(None)) => {}
+            (Self::Webhook(_, inbox), Acknowledgement::Webhook(id)) => {
+                inbox.complete(id).await.map_err(io::Error::other)?
+            }
+            _ => unreachable!("event source changed during dispatch"),
+        }
+        Ok(())
     }
 }
 
@@ -53,7 +80,7 @@ struct Entry {
     barrier: bool,
     envelope: Option<Envelope>,
     reply: Option<Id>,
-    acknowledgement: Option<GatewayAcknowledgement>,
+    acknowledgement: Acknowledgement,
 }
 
 impl Entry {
@@ -130,8 +157,8 @@ pub(super) async fn pump(
     let mut open = true;
     loop {
         while window.front().is_some_and(Entry::done) {
-            if let Some(ack) = window.pop_front().and_then(|entry| entry.acknowledgement) {
-                ack.acknowledge().await;
+            if let Some(entry) = window.pop_front() {
+                source.acknowledge(entry.acknowledgement).await?;
             }
         }
         if let Some(index) = next_ready(&window) {
@@ -167,7 +194,7 @@ pub(super) async fn pump(
                 }
             }
             item = source.next_dispatch(), if open && window.len() < capacity => {
-                let Some((envelope, acknowledgement)) = item else {
+                let Some((envelope, acknowledgement)) = item? else {
                     open = false;
                     continue;
                 };

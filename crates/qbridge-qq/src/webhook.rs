@@ -1,7 +1,8 @@
 //! QQ Webhook 事件源。
 //!
-//! Ed25519 验签、回调地址验证（`op=13`）、按 `event_id` 去重，
-//! 并把事件作为 `Stream` 交给上层。
+//! 使用 Ed25519 验证请求签名，并处理回调地址验证（`op=13`）。
+//! [`Webhook::serve`] 将事件放入内存队列后即向 QQ 确认接收。
+//! 桥接服务使用 [`Webhook::bind_with_inbox`]，在事件写入 SQLite 后才确认接收。
 
 use crate::{dispatch::Envelope, error::Error, redact};
 use axum::{
@@ -37,6 +38,13 @@ const SIGNATURE_MAX_FUTURE: u64 = 30;
 const DEDUP_TTL: Duration = Duration::from_secs(SIGNATURE_MAX_AGE + SIGNATURE_MAX_FUTURE);
 const DEDUP_CAPACITY: usize = 65_536;
 
+/// 保存已通过签名验证的事件。新事件保存成功或已按事件 ID 去重时返回 `Ok(())`。
+/// 保存失败时返回 `Err`，Webhook 服务将以 HTTP 503 请求 QQ 重试。
+#[async_trait::async_trait]
+pub trait WebhookInbox: Send + Sync {
+    async fn enqueue(&self, event_id: Option<String>, body: Bytes) -> Result<(), String>;
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WebhookConfig {
     pub bind: SocketAddr,
@@ -71,6 +79,36 @@ impl Webhook {
         config: WebhookConfig,
         event_capacity: usize,
     ) -> Result<WebhookStream, Error> {
+        let (events, receiver) = mpsc::channel(event_capacity.max(1));
+        let listener = self
+            .bind(
+                config,
+                Delivery::Memory {
+                    events,
+                    seen: Default::default(),
+                },
+            )
+            .await?;
+        Ok(WebhookStream {
+            receiver,
+            server: listener.start(),
+        })
+    }
+
+    /// 绑定端口，暂不处理回调。调用 [`WebhookListener::start`] 后开始接收事件。
+    pub async fn bind_with_inbox(
+        &self,
+        config: WebhookConfig,
+        inbox: Arc<dyn WebhookInbox>,
+    ) -> Result<WebhookListener, Error> {
+        self.bind(config, Delivery::Durable(inbox)).await
+    }
+
+    async fn bind(
+        &self,
+        config: WebhookConfig,
+        delivery: Delivery,
+    ) -> Result<WebhookListener, Error> {
         if !config.path.starts_with('/')
             || config.path.len() > 128
             || config.path.contains(['?', '#'])
@@ -79,12 +117,10 @@ impl Webhook {
                 "webhook path must start with '/' and be at most 128 bytes",
             ));
         }
-        let (events, receiver) = mpsc::channel(event_capacity.max(1));
         let state = WebhookState {
             signing: self.signing.clone(),
             verifying: self.verifying,
-            events,
-            seen: Default::default(),
+            delivery,
         };
         let app = Router::new()
             .route(&config.path, post(handle))
@@ -98,13 +134,38 @@ impl Webhook {
         let address = listener.local_addr().map_err(|error| {
             Error::network(format!("cannot inspect webhook listener address: {error}"))
         })?;
+        Ok(WebhookListener {
+            listener,
+            address,
+            app,
+            path: config.path,
+        })
+    }
+}
+
+pub struct WebhookListener {
+    listener: tokio::net::TcpListener,
+    address: SocketAddr,
+    app: Router,
+    path: String,
+}
+
+impl WebhookListener {
+    pub fn start(self) -> WebhookServer {
+        let Self {
+            listener,
+            address,
+            app,
+            path,
+        } = self;
         let cancel = CancellationToken::new();
         let server_cancel = cancel.clone();
+        let stopped = cancel.clone();
         let online = Arc::new(AtomicBool::new(true));
         let server_online = online.clone();
         tracing::info!(
             bind = %address,
-            path = %config.path,
+            %path,
             "QQ webhook server listening"
         );
         let task = tokio::spawn(async move {
@@ -112,6 +173,7 @@ impl Webhook {
                 .with_graceful_shutdown(async move { server_cancel.cancelled().await })
                 .await;
             server_online.store(false, Ordering::Release);
+            stopped.cancel();
             if let Err(error) = result {
                 tracing::warn!(
                     reason = %redact::text(&error.to_string()),
@@ -119,19 +181,22 @@ impl Webhook {
                 );
             }
         });
-        Ok(WebhookStream {
-            receiver,
+        WebhookServer {
             cancel,
             task,
             online,
             address,
-        })
+        }
     }
 }
 
 /// Webhook 事件流。丢弃时自动停止 HTTP 服务。
 pub struct WebhookStream {
     receiver: mpsc::Receiver<Envelope>,
+    server: WebhookServer,
+}
+
+pub struct WebhookServer {
     cancel: CancellationToken,
     task: JoinHandle<()>,
     online: Arc<AtomicBool>,
@@ -140,19 +205,38 @@ pub struct WebhookStream {
 
 impl WebhookStream {
     pub fn online(&self) -> Arc<AtomicBool> {
-        self.online.clone()
+        self.server.online()
     }
 
     /// 实际绑定的地址。配置使用端口 0 时可从这里取得系统分配的端口。
     pub fn address(&self) -> SocketAddr {
-        self.address
+        self.server.address
     }
 
     /// 停止 Webhook 监听并等待监听任务退出。
+    pub async fn stop(self) {
+        self.server.stop().await;
+    }
+}
+
+impl WebhookServer {
+    pub fn online(&self) -> Arc<AtomicBool> {
+        self.online.clone()
+    }
+
+    pub async fn stopped(&self) {
+        self.cancel.cancelled().await;
+    }
+
     pub async fn stop(mut self) {
         self.cancel.cancel();
-        self.task.abort();
-        let _ = (&mut self.task).await;
+        if tokio::time::timeout(Duration::from_secs(5), &mut self.task)
+            .await
+            .is_err()
+        {
+            self.task.abort();
+            let _ = (&mut self.task).await;
+        }
     }
 }
 
@@ -164,7 +248,7 @@ impl Stream for WebhookStream {
     }
 }
 
-impl Drop for WebhookStream {
+impl Drop for WebhookServer {
     fn drop(&mut self) {
         self.cancel.cancel();
         self.task.abort();
@@ -175,8 +259,16 @@ impl Drop for WebhookStream {
 struct WebhookState {
     signing: Arc<SigningKey>,
     verifying: VerifyingKey,
-    events: mpsc::Sender<Envelope>,
-    seen: Arc<Mutex<RecentEvents>>,
+    delivery: Delivery,
+}
+
+#[derive(Clone)]
+enum Delivery {
+    Memory {
+        events: mpsc::Sender<Envelope>,
+        seen: Arc<Mutex<RecentEvents>>,
+    },
+    Durable(Arc<dyn WebhookInbox>),
 }
 
 #[derive(Default)]
@@ -278,12 +370,26 @@ async fn handle(State(state): State<WebhookState>, headers: HeaderMap, body: Byt
             payload = %redact::value(&payload),
             "QQ raw event received"
         );
-        let Some(envelope) = Envelope::from_json(&payload) else {
+        if event_type.is_none() {
             tracing::warn!("QQ webhook event omitted its type; acknowledging without dispatch");
             return Json(json!({"op": 12})).into_response();
+        }
+        let (events, seen) = match &state.delivery {
+            Delivery::Memory { events, seen } => (events, seen),
+            Delivery::Durable(inbox) => {
+                if let Err(reason) = inbox.enqueue(event_id, body).await {
+                    tracing::warn!(
+                        reason,
+                        "QQ webhook persistence failed; asking the platform to retry"
+                    );
+                    return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                }
+                return Json(json!({"op": 12})).into_response();
+            }
         };
+        let envelope = Envelope::from_json(&payload).expect("event type checked");
         let sent = if let Some(event_id) = event_id {
-            let mut seen = lock(&state.seen);
+            let mut seen = lock(seen);
             let now = Instant::now();
             seen.expire(now);
             if seen.ids.contains(event_id.as_str()) {
@@ -291,13 +397,13 @@ async fn handle(State(state): State<WebhookState>, headers: HeaderMap, body: Byt
                 tracing::debug!("QQ webhook duplicate event acknowledged");
                 return Json(json!({"op": 12})).into_response();
             }
-            let sent = state.events.try_send(envelope);
+            let sent = events.try_send(envelope);
             if sent.is_ok() {
                 seen.record(event_id, now);
             }
             sent
         } else {
-            state.events.try_send(envelope)
+            events.try_send(envelope)
         };
         if let Err(error) = sent {
             let reason = match error {

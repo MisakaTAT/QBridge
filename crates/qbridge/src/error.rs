@@ -203,6 +203,7 @@ impl From<store::Error> for ActionError {
             | store::Error::MappingConflict
             | store::Error::MappingFile(_)
             | store::Error::Json(_)
+            | store::Error::InboxFull
             | store::Error::InvalidContent => Self::Storage(error.to_string()),
         }
     }

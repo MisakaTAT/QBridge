@@ -7,10 +7,12 @@ use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, 
 
 mod gateway;
 pub(crate) mod images;
+mod inbox;
 mod mapping;
 mod outbox;
 pub(crate) mod profile;
 mod schema;
+pub(crate) use inbox::{Inbox, InboxReader};
 pub use mapping::{
     CustomMappings, IdentityIdMode, IdentityKind, IdentityOptions, MappingChange, MappingError,
     UnregisterOutcome,
@@ -39,6 +41,8 @@ pub enum Error {
     InvalidConfig,
     #[error("database operation failed: {0}")]
     Database(String),
+    #[error("webhook inbox is full")]
+    InboxFull,
     #[error("the database belongs to a different app_id")]
     AppMismatch,
     #[error(
@@ -1299,6 +1303,9 @@ impl Store {
                 )
                 .map_err(database)?;
             images::clean_expired(&transaction, now)?;
+            transaction
+                .execute("DELETE FROM webhook_inbox WHERE dedup_until<=?1", [now])
+                .map_err(database)?;
             transaction.commit().map_err(database)?;
             Ok((messages, profiles))
         })

@@ -346,6 +346,108 @@ url = "http://{post_address}/"
 }
 
 #[tokio::test]
+async fn webhook_ack_requires_durable_write_and_pending_events_replay_after_restart() {
+    use qbridge::config::{Config, HttpConfig, HttpPostConfig, QqSource, Secret};
+
+    let dir = tempfile::tempdir().unwrap();
+    let qq = service().await;
+    let (receiver, address, server) = start_post_receiver().await;
+    let api = free_address().await;
+    let webhook = free_address().await;
+    let mut config = Config::starter_template(api);
+    config.web.as_mut().unwrap().enabled = false;
+    config.qq.source = QqSource::Webhook;
+    config.qq.app_id = "1234".into();
+    config.qq.secret = Secret::Literal(SECRET.into());
+    config.qq.webhook.as_mut().unwrap().bind = webhook;
+    config.storage.path = dir.path().join("test.sqlite");
+    config.identity.mapping_file = dir.path().join("mappings.toml");
+    config.http = Some(HttpConfig { bind: api });
+    config.http_post.push(HttpPostConfig {
+        url: format!("http://{address}/"),
+        secret: None,
+        timeout_ms: 2000,
+    });
+    let path = dir.path().join("test.toml");
+    config.save(&path).unwrap();
+    let start = |stop| {
+        tokio::spawn(app::run_until(
+            path.clone(),
+            Endpoints {
+                api_base: Some(qq.base.clone()),
+                token_url: Some(format!("{}/token", qq.base)),
+            },
+            stop,
+        ))
+    };
+    let stop = CancellationToken::new();
+    let task = start(stop.clone());
+    let client = Client::new();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while client
+            .get(format!("http://{api}/get_status"))
+            .send()
+            .await
+            .is_err()
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let db = rusqlite::Connection::open(&config.storage.path).unwrap();
+    let body = json!({"op":0,"id":"event","t":"C2C_MESSAGE_CREATE","d":{
+        "id":"inbox-msg","author":{"user_openid":"USER"},"content":"inbox","timestamp":now()
+    }})
+    .to_string();
+    let send = || {
+        client
+            .post(format!("http://{webhook}/qq/webhook"))
+            .headers(signature(SECRET, body.as_bytes()))
+            .body(body.clone())
+            .send()
+    };
+    db.execute_batch(
+        "CREATE TRIGGER refuse BEFORE INSERT ON webhook_inbox
+        BEGIN SELECT RAISE(ABORT,'unavailable'); END;",
+    )
+    .unwrap();
+    assert_eq!(
+        send().await.unwrap().status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    db.execute_batch(
+        "DROP TRIGGER refuse;
+        CREATE TRIGGER refuse BEFORE INSERT ON message_destination
+        BEGIN SELECT RAISE(ABORT,'unavailable'); END;",
+    )
+    .unwrap();
+    assert_eq!(send().await.unwrap().status(), StatusCode::OK);
+    assert_eq!(send().await.unwrap().status(), StatusCode::OK);
+    stop.cancel();
+    task.await.unwrap().unwrap();
+    let pending = || {
+        db.query_row(
+            "SELECT count(*) FROM webhook_inbox WHERE payload IS NOT NULL",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+        .unwrap()
+    };
+    assert_eq!(pending(), 1);
+    db.execute_batch("DROP TRIGGER refuse").unwrap();
+    let stop = CancellationToken::new();
+    let task = start(stop.clone());
+    let event = wait_for_post_event(&receiver, "inbox-msg").await;
+    assert_eq!(event["raw_message"], "inbox");
+    assert_eq!(send().await.unwrap().status(), StatusCode::OK);
+    stop.cancel();
+    task.await.unwrap().unwrap();
+    assert_eq!(pending(), 0);
+    server.abort();
+}
+
+#[tokio::test]
 async fn pending_post_survives_restart_and_replies_to_the_original_peer() {
     use qbridge::store::CustomMappings;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -478,6 +580,37 @@ timeout_ms = 10000
         .unwrap()
         .unwrap();
 
+    let db = rusqlite::Connection::open(&storage).unwrap();
+    db.execute(
+        "INSERT INTO user_mapping(openid,auto_id) VALUES('EXISTING',999)",
+        [],
+    )
+    .unwrap();
+    mappings.users.insert("CONFLICT".into(), 999);
+    mappings.save(&mappings_path).unwrap();
+    let failed = tokio::time::timeout(
+        Duration::from_secs(5),
+        app::run_until(
+            config_path.clone(),
+            endpoints.clone(),
+            CancellationToken::new(),
+        ),
+    )
+    .await
+    .unwrap();
+    assert!(failed.unwrap_err().to_string().contains("already bound"));
+    assert!(tokio::net::TcpStream::connect(webhook).await.is_err());
+    while let Ok(event) = received.try_recv() {
+        assert_ne!(event["post_type"], "message");
+    }
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM message_destination", [], |row| row
+            .get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
+    drop(db);
+    mappings.users.remove("CONFLICT");
     mappings.users.insert("ORIGINAL".into(), 43);
     mappings.users.insert("REUSED".into(), 42);
     mappings.save(&mappings_path).unwrap();
