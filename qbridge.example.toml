@@ -62,16 +62,15 @@ path = "/qq/webhook"                       # Webhook 回调路径，必须以 / 
 # proxy = { env = "QBRIDGE_IMAGE_DOWNLOAD_PROXY" } # 从环境变量读取代理 URL
 
 # ---- 本地 ID ----
-# hash: 由 OpenID 确定性生成，删库重建后保持不变；sequence: 按首次出现顺序自增
-# 修改 mode / salt / bits 后，请删除 [storage].path 指向的数据库并重建。
-# 同一个数据库混用 hash 和 sequence 会导致 ID 不一致或碰撞。
+# hash 按应用、身份类型和 OpenID 计算编号；sequence 递增分配编号。self_id 为机器人保留。
+# 升级时保留 mode、salt 和 bits。修改前请备份原库，并将 storage.path 指向新数据库。
 [identity]
 mode = "hash"                              # 自动 ID 生成方式：hash | sequence
 salt = "qbridge"                           # 哈希盐值（非空），仅 hash 模式使用
 bits = 52                                  # 哈希 ID 位宽（1~63）；默认 52 以兼容 JS 安全整数
 mapping_file = "data/mappings.toml"         # 自定义群号/QQ号独立持久化文件；手动修改后需重启（或 set_restart）生效
 
-# 内置身份映射指令（默认均关闭，可按需开启并自定义命令名；指令回复均为英文）
+# 身份映射指令默认关闭，名称可自定义。
 # 权限规则：admin_openids 中的管理员可操作群、自己和他人；
 # 非管理员（含 admin_openids 为空时）默认全部拒绝，开启 allow_self_mapping 后仅允许查询、绑定或解绑自己。
 [identity.commands]
@@ -84,13 +83,13 @@ admin_openids = []                         # 管理员 OpenID 列表（支持 me
 
 # ---- 存储 ----
 [storage]
-path = "data/qbridge.sqlite"               # SQLite 数据库路径，保存身份映射、消息缓存与 Gateway 会话
+path = "data/qbridge.sqlite"               # SQLite 数据库，保存映射、缓存、会话及待处理事件
 
 # ---- 限流与体积上限 ----
 [limits]
 max_body_bytes = 67108864                  # HTTP API 请求体大小上限（字节，默认 64 MiB）
 max_ws_bytes = 67108864                    # WebSocket 消息与单帧大小上限（字节，默认 64 MiB）
-queue_capacity = 256                       # 事件广播、HTTP POST 与异步/限速动作队列容量
+queue_capacity = 256                       # Webhook 待处理事件上限，也是事件广播、HTTP POST 和动作队列各自的内存容量上限
 rate_limit_ms = 500                        # _rate_limited 动作执行间隔（毫秒）
 
 # ---- 缓存策略 ----

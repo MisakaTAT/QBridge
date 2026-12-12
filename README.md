@@ -375,7 +375,7 @@ HTTP API 的动作参数支持 JSON、query 和表单；HTTP POST 上报事件�
 - **消息缓存**：入站和机器人发出的消息都会写入 SQLite，供 `get_msg`、`get_image`、引用和撤回使用；TTL 与清理间隔可在 `[cache]` 中配置，入站消息缓存时长与 QQ 被动回复窗口解耦。
 - **身份映射**：同一用户 OpenID 在私聊和群聊共用一个号码。支持通过独立映射文件（`[identity].mapping_file`，默认 `data/mappings.toml`）持久化自定义群号与 QQ 号映射，删库重建后会自动从映射文件恢复，手动编辑后需重启 QBridge 或调用 `set_restart` 才会生效。可在 `[identity.commands]` 中按需开启内置命令 `/getopenid`（群聊获取群、`me` 或 `@成员` OpenID，私聊获取用户 OpenID；已绑定映射时同时输出真实号码）和 `/registermapping`（群聊支持 `<群号>`、`me <QQ号>`、`@成员 <QQ号>` 及 `unbind [me|@成员]`，私聊支持 `<QQ号>` 与 `unbind`，通过命令修改即时生效），支持自定义命令名；仅 `admin_openids` 中的管理员可操作群和他人，非管理员默认全部拒绝（`admin_openids` 为空时同理），开启 `allow_self_mapping` 后允许非管理员自助查询、绑定或解绑自己。
 - **资料缓存**：个人资料和各群的成员资料分别保存，`[cache].profile_ttl_secs` 默认 600 秒。好友列表从本地读取实际收到过私聊消息的用户。群成员详情优先使用新鲜资料，群成员列表每次先查 QQ，两者都可在 QQ 失败时回退到本群缓存。
-- **Web 身份映射**：打开映射页后，可按 OpenID 或数字 ID 搜索已知身份，每页显示 50 条。
+- **Web 身份映射**：支持按 OpenID 或编号查找用户和群，每页 50 条。为避免精度损失，面板以字符串传递编号，OneBot v11 仍使用数字。
 - **大文件**：本地媒体流式读取，按 QQ `upload_prepare`/分片流程上传。
 - **URL 图片**：Markdown 默认保留公网图片外链，取得宽高时附上尺寸。回环地址、私网 IP、本地文件以及 `[image_download].force_upload_domains` 匹配的图源使用 QQ 素材引用。远程整图下载在内存中完成，每张最多 20 MB。相同 URL 的并发请求共享下载，正文总预算可用 `memory_budget_mib` 配置。
 - **图片下载代理**：在 `[image_download]` 或 Web 管理页设置 `proxy`。未配置时直连，显式回环地址、私网 IP 和 `localhost` 始终直连。每次重定向按当次 URL 的主机选路。代理认证支持 URL 中的用户名和密码，也可用 `proxy = { env = "QBRIDGE_IMAGE_DOWNLOAD_PROXY" }` 读取。
@@ -406,6 +406,9 @@ HTTP API 的动作参数支持 JSON、query 和表单；HTTP POST 上报事件�
 - `get_msg` / `get_image` 只查询本地缓存，不访问 QQ 历史消息。
 - HTTP POST 对普通入站消息会将待投递记录持久化到 SQLite，进程重启后自动补投（请求超时或进程在记录投递结果前退出时可能重复上报，下游可按 `message_id` 去重）；非消息类事件使用内存队列和有限重试，队列满、重试耗尽或进程退出时可能丢失。可通过 `get_status` 查看队列积压和丢弃计数。
 - Gateway 等待 QQ 回复内置指令时，同一会话的事件保持顺序，其他会话可在有限窗口内先行处理。进程重启后从连续处理完成的检查点 Resume，并补投已写入 SQLite 的待投递消息。
+- 处理事件时，若访问数据库失败，QBridge 最多重试 4 次。若服务因此停止，请排除故障后重启。
+- Webhook 事件写入 SQLite 后才向 QQ 确认接收。重启后继续处理未完成的事件，切换接收方式或数据库前请等待处理完毕。
+- `get_status` 和 Web 面板可按地址查看 HTTP POST 的[待上报数量和最长等待时间](API_MAPPING.md#http-post-上报状态)。
 - 自动测试只使用本地模拟 QQ 服务，发布前仍需真实 QQ 验收。
 
 ## 数据库
@@ -416,7 +419,11 @@ HTTP API 的动作参数支持 JSON、query 和表单；HTTP POST 上报事件�
 data/qbridge.sqlite
 ```
 
-数据库保存 OpenID 映射、消息、待投递消息记录、个人与群成员资料、Gateway 会话和图片缓存。数据库按 `app_id` 绑定到机器人应用。
+数据库绑定 `app_id`，保存 OpenID 映射、消息、用户与群成员资料、图片缓存、Gateway 会话、待处理的 Webhook 事件和待上报的消息。
+
+**升级到结构版本 `20261212` 时，请保留 `[identity]` 中原有的 `mode`、`salt` 和 `bits`。** 数据库会记录这三项设置，此后配置不一致时服务将拒绝启动。
+
+如需修改，请先备份原库，再将 `storage.path` 指向新数据库。新库仅从 `mappings.toml` 导入自定义编号，其他编号可能改变，原有消息和待处理事件不会迁移。
 
 自 `v0.1.0`（结构版本 `20261206`）起，启动时会自动将兼容旧库按版本顺序迁移到最新结构，并在跨版本迁移前于同目录生成 `.bak-<旧版本>` 备份文件。
 

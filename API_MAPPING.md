@@ -7,7 +7,9 @@
 - 对外 `user_id`、`group_id`、`message_id` 都是本地数字 ID。事件的 `qq` 扩展字段保留 QQ OpenID 和官方消息 ID。
 - `self_id` 来自顶层 `self_id` 配置。
 - `user_mapping` 和 `group_mapping` 提供当前生效号码。私聊用户和群成员的 OpenID 相同时共用一个用户映射，群号与用户号各自唯一。每个数据库绑定一个 `app_id`。
-- `[identity].mode` 可选默认的 `hash` 或 `sequence`。前者按确定性哈希分配号码，碰撞时报错。后者在两张映射表已分配的最大自动号之后取号，跳过已占用号码。`mappings.toml` 中的手工号优先生效，并在启动或 `set_restart` 时全量对账。
+- `[identity].mode` 默认为 `hash`，按应用、身份类型和 OpenID 计算编号，冲突时报错。`sequence` 从程序已分配的最大编号递增，跳过已占用的编号。两种模式均保留 `self_id` 供机器人使用。
+- `mappings.toml` 中的自定义编号优先。启动或调用 `set_restart` 时加载全部映射；面板和指令仅更新指定的 OpenID，立即生效。更改编号规则需[使用新数据库](README.md#数据库)。
+- Web 管理接口以十进制字符串返回 `self_id` 和映射编号，也接受 JSON 整数输入。OneBot v11 仍使用数字，JavaScript 客户端建议保留 `bits = 52`。
 - 本地消息 ID 为 int32。引用、被动回复和撤回按消息所属的会话 OpenID 定位。`get_msg` 查询时按当前映射生成 OneBot 事件，包括发送者、群和提及的号码。`delete_msg` 接收本地消息 ID，由 QBridge 查出 QQ 官方消息 ID 和会话 OpenID 后发送撤回请求。
 
 ## 2. 动作
@@ -188,9 +190,10 @@ OneBot v11 的 38 个标准动作名中，QBridge 没有实现的会返回 `UNSU
 - 群成员和入群申请事件需要 Gateway intent `group_member`（1<<24）；入群申请的 `flag` 格式为 `qq_group:{group_id}:{user_id}:{join_request_id}`，`set_group_add_request` 会解析它。
 - 官方 `GROUP_MEMBER_ADD`/`GROUP_MEMBER_REMOVE` 事件体只有 `timestamp`、`group_openid`、`member_openid`（退出事件另有 `user_openid`），**不包含操作者**。因此 `operator_id` 为 `null`，无法仅凭事件判断是群主/管理员操作还是成员主动退出；只有部分平台版本额外携带 `op_member_openid` 时才能映射操作者和 `kick`。
 - 入站缓存（`source_type=0`）原样保存 QQ 事件体 `d`。机器人消息（`source_type=1`）和引用快照还原消息（`source_type=2`）通过 `onebot_content` 保存 OneBot 消息段。被动回复池只使用入站消息。按 ID 引用的合并转发节点和 `get_msg` 共用回读逻辑。
-- 事件转换失败只跳过该事件并记录 WARN，不中断事件源。
+- 无效事件记录警告后跳过。数据库访问失败时，依次等待 100、200、400、800 毫秒后重试，不重发指令回复。若仍失败，服务停止，该事件及后续事件不标记为已处理。
 - Gateway 启动时优先调用 `/gateway/bot` 获取地址、推荐分片数与并发限额（不可用时回退 `/gateway`），可通过 `qq.shards` 配置 `"auto"`、总分片数 `N` 或单分片 `[id, count]`。各分片独立保存连续处理完成的 Resume 检查点。同一进程内重连使用最近接收的序号，已排队事件继续处理。普通消息与待投递记录在同一 SQLite 事务写入，重启后即使 Resume 重放触发消息去重，也会继续处理待投递记录。
-- Webhook 普通事件先验签，再解析 JSON。签名使用 Unix 秒时间戳，允许最多 5 分钟的历史时间和 30 秒的时钟超前。事件成功入队后按 ID 短期去重，队列满时返回 503 请求 QQ 重试。进程退出会丢失仍在内存中的事件。
+- Webhook 先验签再解析正文。签名时间最多可比服务器时间早 5 分钟或晚 30 秒。新事件写入 SQLite 后返回 HTTP `200` 和 `{"op":12}`；写入失败或待处理事件数达到 `limits.queue_capacity` 时返回 `503`。
+- Webhook 按非空事件 ID 去重，直至处理完成后 330 秒。确认接收不代表已上报。重启后会继续处理未完成的事件，外部操作可能重复执行。
 
 ## 7. 传输
 
@@ -229,9 +232,22 @@ WebSocket 请求格式：
 
 HTTP POST 上报 JSON。请求头包含 `X-Self-ID`，配置了 `secret` 时还包含 `X-Signature: sha1=<hex>`。收到 2xx 后才执行响应体中的快速操作。消息回复和群成员操作使用原始入站消息的 OpenID。超时重试或进程在记录投递结果前退出时，可能重复投递。
 
-已入库的普通消息按 HTTP POST 目标分别记录投递进度。收到 2xx、尝试耗尽或消息缓存过期时结束投递。WebSocket 以消息进入至少一个订阅者的广播队列为完成边界。未入库和其他仍在内存队列中的事件可能随进程退出丢失。
+- HTTP POST 按地址记录消息上报进度，收到 `2xx`、重试耗尽或消息过期后停止发送。每批最多上报 8 条消息，再处理一条内存队列中的通知或心跳。两类事件不保证顺序，进程退出时内存队列中的事件可能丢失。
+- WebSocket 有订阅者时，消息写入广播队列即视为已投递，不代表客户端已处理。
 
-通过 OB11 调用 `get_status` 时，`event_delivery.http_post` 汇总当前进程所有 POST 目标的状态。`queued` 是在内存队列中等待发送的条数，`queue_rejected` 是内存队列入队被拒的累计次数，`retry_exhausted` 是所有尝试失败的累计次数。
+### HTTP POST 上报状态
+
+`get_status` 的 `event_delivery.http_post` 汇总各地址的上报状态。`targets` 按配置顺序列出明细，`index` 从 `0` 开始，不含 URL 和密钥。
+
+| 字段 | 含义 |
+| --- | --- |
+| `queued` | 内存队列中等待发送的事件数，不含发送中的事件 |
+| `persistent_pending` | SQLite 中未过期的待上报消息数，含发送中的消息，按地址分别计数 |
+| `oldest_wait_secs` | 待上报消息的最长等待秒数，无积压时为 `0` |
+| `queue_rejected` | 本次启动以来内存队列拒收事件的次数 |
+| `retry_exhausted` | 本次启动以来重试后仍失败的上报次数 |
+
+数据库统计不可用时，`persistent_pending` 和 `oldest_wait_secs` 返回 `null`。
 
 ## 8. 错误码
 
@@ -282,5 +298,5 @@ HTTP POST 上报 JSON。请求头包含 `X-Self-ID`，配置了 `secret` 时还�
 - 频道（Guild）场景。
 - `get_group_list` 只能列出本地已见过的群，不会主动发现机器人新加入但尚未产生事件的群。
 - `get_record` 的语音转码。
-- `get_known_conversations`、实例租约、持久化 HTTP POST outbox、进程 re-exec 式重启。
+- `get_known_conversations`、实例租约和进程级重启（`set_restart` 仅重启桥接服务）。
 - 入站消息的匿名身份和频道事件。
