@@ -2,7 +2,7 @@
 //!
 //! 每个连接最多保留 64 个请求任务。达到上限时暂停读取请求，继续发送已完成的响应和事件。
 
-use super::{Hub, ws::Ws};
+use super::{ActionIds, Hub, ws::Ws};
 use crate::error::ActionError;
 use qbridge_ob11::{
     Call, Event, EventKind, Response,
@@ -154,6 +154,7 @@ fn handle_request(hub: &Arc<Hub>, text: &str, tasks: &mut JoinSet<Response>) -> 
         params = %qbridge_qq::redact::map(&params),
         "OB11 inbound request"
     );
+    let ids = ActionIds::from_params(&params);
     let call = match Call::parse(&action, params) {
         Ok(call) => call,
         Err(error) => {
@@ -161,6 +162,8 @@ fn handle_request(hub: &Arc<Hub>, text: &str, tasks: &mut JoinSet<Response>) -> 
             tracing::warn!(
                 transport = "ws",
                 action,
+                user_id = ids.user_id,
+                group_id = ids.group_id,
                 retcode = error.retcode(),
                 reason = error.reason(),
                 detail = %error.log_detail(),
@@ -170,7 +173,7 @@ fn handle_request(hub: &Arc<Hub>, text: &str, tasks: &mut JoinSet<Response>) -> 
         }
     };
     let hub = hub.clone();
-    tasks.spawn(async move { with_echo(hub.dispatch(call).await, echo) });
+    tasks.spawn(async move { with_echo(hub.dispatch_with_ids(call, ids).await, echo) });
     None
 }
 

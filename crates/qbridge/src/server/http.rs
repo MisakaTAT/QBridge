@@ -1,7 +1,7 @@
 //! OB11 HTTP API 与正向 WebSocket。
 
 use super::{
-    Hub,
+    ActionIds, Hub,
     session::{self, Role},
     ws::Ws,
 };
@@ -213,6 +213,7 @@ async fn http_action(
         params = %qbridge_qq::redact::map(&params),
         "OB11 inbound request"
     );
+    let ids = ActionIds::from_params(&params);
     let call = match Call::parse(&action, params) {
         Ok(call) => call,
         Err(error) => {
@@ -221,6 +222,8 @@ async fn http_action(
                 transport = "http",
                 method = %method,
                 action,
+                user_id = ids.user_id,
+                group_id = ids.group_id,
                 retcode = error.retcode(),
                 reason = error.reason(),
                 detail = %error.log_detail(),
@@ -230,7 +233,7 @@ async fn http_action(
             return Json(response).into_response();
         }
     };
-    let response = hub.dispatch(call).await.with_echo(echo);
+    let response = hub.dispatch_with_ids(call, ids).await.with_echo(echo);
     Json(response).into_response()
 }
 

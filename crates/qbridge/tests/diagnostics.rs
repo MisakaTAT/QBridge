@@ -1,6 +1,6 @@
 mod common;
 
-use common::{StubHandler, hub_options, memory_store, sample_event, service};
+use common::{StubHandler, hub_options, memory_store, sample_event, service, start_http};
 use qbridge::{
     error::ActionError,
     server::{Hub, PostTargetConfig, reverse, session::Role},
@@ -29,11 +29,15 @@ impl Write for Logs {
 
 impl Logs {
     fn capture(&self) -> tracing::subscriber::DefaultGuard {
+        self.capture_at(tracing::Level::WARN)
+    }
+
+    fn capture_at(&self, level: tracing::Level) -> tracing::subscriber::DefaultGuard {
         let writer = self.clone();
         let subscriber = tracing_subscriber::fmt()
             .without_time()
             .with_ansi(false)
-            .with_max_level(tracing::Level::WARN)
+            .with_max_level(level)
             .with_writer(move || writer.clone())
             .finish();
         tracing::subscriber::set_default(subscriber)
@@ -199,6 +203,58 @@ async fn transport_warnings_include_the_actual_http_status() {
     assert!(!text.contains("private-"));
 }
 
+#[tokio::test]
+async fn http_action_logs_include_only_supplied_numeric_ids() {
+    let logs = Logs::default();
+    let _capture = logs.capture_at(tracing::Level::INFO);
+    let hub = Hub::new(Arc::new(StubHandler::new(1)), hub_options());
+    let server = start_http(hub.clone()).await;
+    let client = reqwest::Client::new();
+    for (name, params) in [
+        (
+            "send_msg",
+            json!({"group_id":"9007199254740993", "user_id":42, "message":"private-content"}),
+        ),
+        (
+            "send_private_msg",
+            json!({"user_id":"43", "message":"private-content"}),
+        ),
+        ("get_status", json!({})),
+        (
+            "get_group_member_info",
+            json!({"group_id":44, "user_id":"private-content"}),
+        ),
+    ] {
+        client
+            .post(format!("http://{}/{name}", server.addr))
+            .json(&params)
+            .send()
+            .await
+            .unwrap();
+    }
+    hub.shutdown();
+    let text = logs.text();
+    let mut completed = text
+        .lines()
+        .filter(|line| line.contains("OB11 action completed"));
+    let group = completed.next().unwrap();
+    assert!(group.contains("user_id=42"), "{text}");
+    assert!(group.contains("group_id=9007199254740993"), "{text}");
+    let private = completed.next().unwrap();
+    assert!(private.contains("user_id=43"), "{text}");
+    assert!(!private.contains("group_id="), "{text}");
+    let status = completed.next().unwrap();
+    assert!(!status.contains("user_id="), "{text}");
+    assert!(!status.contains("group_id="), "{text}");
+    let rejected = text
+        .lines()
+        .find(|line| line.contains("OB11 inbound request rejected"))
+        .unwrap();
+    assert!(rejected.contains("group_id=44"), "{text}");
+    assert!(!rejected.contains("user_id="), "{text}");
+    assert!(!text.contains("private-content"), "{text}");
+}
+
 struct Rejected;
 
 #[async_trait::async_trait]
@@ -225,9 +281,9 @@ async fn async_action_failure_is_diagnosable_in_warn() {
     let logs = Logs::default();
     let _capture = logs.capture();
     let hub = Hub::new(Arc::new(Rejected), hub_options());
-    let response = hub
-        .dispatch(qbridge_ob11::Call::parse("get_login_info_async", Default::default()).unwrap())
-        .await;
+    let params = json!({"group_id":12345,"message":"private-content"});
+    let call = Call::parse("send_group_msg_async", params.as_object().unwrap().clone()).unwrap();
+    let response = hub.dispatch(call).await;
     assert_eq!(response.status, qbridge_ob11::response::Status::Async);
     tokio::time::timeout(Duration::from_secs(2), async {
         while !logs.text().contains("OB11 action failed") {
@@ -238,6 +294,9 @@ async fn async_action_failure_is_diagnosable_in_warn() {
     .unwrap();
     hub.shutdown();
     let text = logs.text();
+    assert!(text.contains("group_id=12345"), "{text}");
+    assert!(!text.contains("user_id="), "{text}");
+    assert!(!text.contains("private-content"), "{text}");
     assert!(text.contains("403") && text.contains("11253"), "{text}");
     assert!(
         text.contains("permission denied for this action") && text.contains("action-123"),

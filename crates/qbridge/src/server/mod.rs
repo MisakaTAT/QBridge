@@ -12,12 +12,12 @@ use crate::{
 };
 use async_trait::async_trait;
 use qbridge_ob11::{
-    Action, Call, Event, EventKind, MessageFormat, Mode, Response, Status,
+    Action, Call, Event, EventKind, MessageFormat, Mode, Response, Status, Target,
     event::{BotStatus, LifecycleType, MetaEvent},
     quick_operation,
 };
 use serde::Serialize;
-use serde_json::Value;
+use serde_json::{Map, Value};
 use std::{
     sync::{
         Arc,
@@ -175,6 +175,46 @@ struct Queued {
     action: Action,
     span: tracing::Span,
     started: Instant,
+}
+
+#[derive(Default)]
+struct ActionIds {
+    user_id: Option<i64>,
+    group_id: Option<i64>,
+}
+
+impl ActionIds {
+    fn from_params(params: &Map<String, Value>) -> Self {
+        let id = |key: &str| {
+            let value = params.get(key)?;
+            value
+                .as_i64()
+                .or_else(|| value.as_str()?.trim().parse().ok())
+        };
+        Self {
+            user_id: id("user_id"),
+            group_id: id("group_id"),
+        }
+    }
+
+    fn from_action(action: &Action) -> Self {
+        let (user_id, group_id) = match action {
+            Action::SendMsg(request) => match request.target {
+                Target::Private(id) => (Some(id), None),
+                Target::Group(id) => (None, Some(id)),
+            },
+            Action::GetGroupInfo(request) => (None, Some(request.group_id)),
+            Action::GetGroupMemberList(request) => (None, Some(request.group_id)),
+            Action::GetStrangerInfo(request) => (Some(request.user_id), None),
+            Action::GetGroupMemberInfo(request) => (Some(request.user_id), Some(request.group_id)),
+            Action::SetGroupBan(request) => (Some(request.user_id), Some(request.group_id)),
+            Action::SetGroupKick(request) => (Some(request.user_id), Some(request.group_id)),
+            Action::HandleQuickOperation(request) => return Self::from_params(&request.context),
+            Action::Extension { params, .. } => return Self::from_params(params),
+            _ => return Self::default(),
+        };
+        Self { user_id, group_id }
+    }
 }
 
 impl Hub {
@@ -490,20 +530,30 @@ impl Hub {
 
     /// 执行一个动作。异步与限速模式只负责入队。
     pub async fn dispatch(self: &Arc<Self>, call: Call) -> Response {
-        let name = action_name(&call.action);
-        if self.is_shutting_down() {
-            tracing::warn!(action = name, "OB11 action rejected while shutting down");
-            return failure(ActionError::ShuttingDown);
-        }
+        self.dispatch_with_ids(call, ActionIds::default()).await
+    }
+
+    async fn dispatch_with_ids(self: &Arc<Self>, call: Call, ids: ActionIds) -> Response {
+        let ids = if ids.user_id.is_none() && ids.group_id.is_none() {
+            ActionIds::from_action(&call.action)
+        } else {
+            ids
+        };
         let request_id = self.next_request.fetch_add(1, Ordering::Relaxed);
-        let span = tracing::info_span!(
+        let span = tracing::warn_span!(
             "ob11_action",
             request_id,
-            action = name,
+            action = action_name(&call.action),
+            user_id = ids.user_id,
+            group_id = ids.group_id,
             status = tracing::field::Empty,
             retcode = tracing::field::Empty,
             elapsed_ms = tracing::field::Empty
         );
+        if self.is_shutting_down() {
+            span.in_scope(|| tracing::warn!("OB11 action rejected while shutting down"));
+            return failure(ActionError::ShuttingDown);
+        }
         match call.mode {
             Mode::Sync => {
                 self.clone()
