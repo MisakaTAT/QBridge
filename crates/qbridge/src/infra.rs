@@ -6,7 +6,7 @@
 use serde::de::DeserializeOwned;
 use std::{
     io,
-    path::Path,
+    path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -50,6 +50,37 @@ pub(crate) fn atomic_write(
     default_file_name: &str,
     content: impl AsRef<[u8]>,
 ) -> io::Result<()> {
+    stage_write(path, default_file_name, content)?.commit()
+}
+
+/// 临时文件与目标文件位于同一目录。调用 `commit` 才会替换目标文件，
+/// 未提交时则在释放此对象时尝试删除临时文件。
+pub(crate) struct StagedWrite {
+    temporary: Option<PathBuf>,
+    target: PathBuf,
+}
+
+impl StagedWrite {
+    pub(crate) fn commit(mut self) -> io::Result<()> {
+        std::fs::rename(self.temporary.as_ref().expect("staged file"), &self.target)?;
+        self.temporary = None;
+        Ok(())
+    }
+}
+
+impl Drop for StagedWrite {
+    fn drop(&mut self) {
+        if let Some(path) = self.temporary.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+pub(crate) fn stage_write(
+    path: &Path,
+    default_file_name: &str,
+    content: impl AsRef<[u8]>,
+) -> io::Result<StagedWrite> {
     if let Some(parent) = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -67,11 +98,10 @@ pub(crate) fn atomic_write(
         let _ = std::fs::remove_file(&tmp_path);
         return Err(error);
     }
-    if let Err(error) = std::fs::rename(&tmp_path, path) {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(error);
-    }
-    Ok(())
+    Ok(StagedWrite {
+        temporary: Some(tmp_path),
+        target: path.to_owned(),
+    })
 }
 #[async_trait::async_trait]
 pub(crate) trait OutboxStore: Send + Sync {

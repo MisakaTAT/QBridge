@@ -279,6 +279,110 @@ async fn register_custom_mapping_rolls_back_db_when_file_save_fails() {
 }
 
 #[tokio::test]
+async fn concurrent_single_edits_keep_both_changes_and_preserve_unapplied_file_entries() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("mappings.toml");
+    std::fs::write(&path, "[users]\nSTAGED = 111\n").unwrap();
+    let store = memory_store();
+    let (user, group) = tokio::join!(
+        store.register_custom_mapping(IdentityKind::User, "USER", 222, Some(&path), 10000),
+        store.register_custom_mapping(IdentityKind::Group, "GROUP", 333, Some(&path), 10000),
+    );
+    user.unwrap();
+    group.unwrap();
+    let file = CustomMappings::load(&path, 10000).unwrap();
+    assert_eq!(file.users["STAGED"], 111);
+    assert_eq!(file.users["USER"], 222);
+    assert_eq!(file.groups["GROUP"], 333);
+    assert_eq!(store.openid(IdentityKind::User, 111).await.unwrap(), None);
+    assert_eq!(
+        store.identity(IdentityKind::User, "USER").await.unwrap(),
+        222
+    );
+    assert_eq!(
+        store.identity(IdentityKind::Group, "GROUP").await.unwrap(),
+        333
+    );
+}
+
+#[tokio::test]
+async fn application_reserves_self_id_on_allocation_reconciliation_and_unbind() {
+    let store = Store::open_with_identity(
+        Path::new(":memory:"),
+        "app",
+        IdentityOptions {
+            mode: IdentityIdMode::Sequence,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut mappings = CustomMappings::default();
+    mappings.groups.insert("CUSTOM".into(), 30);
+    store.apply_custom_mappings(&mappings, 1).await.unwrap();
+    assert_eq!(store.identity(IdentityKind::User, "USER").await.unwrap(), 2);
+    assert!(matches!(
+        store.apply_custom_mappings(&mappings, 2).await,
+        Err(Error::SelfIdConflict(2))
+    ));
+    store.apply_custom_mappings(&mappings, 3).await.unwrap();
+    store
+        .unregister_custom_mapping(IdentityKind::Group, "CUSTOM", None, 3)
+        .await
+        .unwrap();
+    assert_eq!(
+        store.identity(IdentityKind::Group, "CUSTOM").await.unwrap(),
+        4
+    );
+
+    let hashed = memory_store();
+    let reserved = memory_store()
+        .identity(IdentityKind::User, "USER")
+        .await
+        .unwrap();
+    hashed
+        .apply_custom_mappings(&CustomMappings::default(), reserved)
+        .await
+        .unwrap();
+    assert!(matches!(
+        hashed.identity(IdentityKind::User, "USER").await,
+        Err(Error::SelfIdConflict(_))
+    ));
+}
+
+#[tokio::test]
+async fn identity_policy_is_bound_to_the_database() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("policy.sqlite");
+    let original = Store::open(&path, "app").unwrap();
+    let id = original.identity(IdentityKind::User, "ONE").await.unwrap();
+    drop(original);
+    for options in [
+        IdentityOptions {
+            mode: IdentityIdMode::Sequence,
+            ..Default::default()
+        },
+        IdentityOptions {
+            bits: 55,
+            ..Default::default()
+        },
+        IdentityOptions {
+            salt: "changed".into(),
+            ..Default::default()
+        },
+    ] {
+        assert!(matches!(
+            Store::open_with_identity(&path, "app", options),
+            Err(Error::IdentityPolicyMismatch)
+        ));
+    }
+    let reopened = Store::open(&path, "app").unwrap();
+    assert_eq!(
+        reopened.identity(IdentityKind::User, "ONE").await.unwrap(),
+        id
+    );
+}
+
+#[tokio::test]
 async fn sequence_mode_skips_ids_occupied_by_custom_mappings() {
     let store = Store::open_with_identity(
         Path::new(":memory:"),

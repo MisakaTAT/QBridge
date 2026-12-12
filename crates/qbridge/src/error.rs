@@ -198,6 +198,8 @@ impl From<store::Error> for ActionError {
             | store::Error::SchemaVersionTooNew { .. }
             | store::Error::MigrationPathMissing { .. }
             | store::Error::IdentityCollision
+            | store::Error::SelfIdConflict(_)
+            | store::Error::IdentityPolicyMismatch
             | store::Error::MappingConflict
             | store::Error::MappingFile(_)
             | store::Error::Json(_)

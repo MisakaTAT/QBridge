@@ -23,7 +23,7 @@ use std::{
     path::Path,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -53,6 +53,14 @@ pub enum Error {
     MigrationPathMissing { from: i64, target: i64 },
     #[error("deterministic identity id collision")]
     IdentityCollision,
+    #[error(
+        "identity.mode, salt or bits differ from the database; restore the original settings or use a new storage.path"
+    )]
+    IdentityPolicyMismatch,
+    #[error(
+        "OneBot ID {0} conflicts with the bot self_id; choose another self_id or supply a custom mapping"
+    )]
+    SelfIdConflict(i64),
     #[error("target id is already bound to another OpenID")]
     MappingConflict,
     #[error("mapping file error: {0}")]
@@ -580,6 +588,8 @@ pub struct Store {
     app_id: Arc<str>,
     identity_cache: Arc<Mutex<mapping::IdentityCache>>,
     identity_options: IdentityOptions,
+    reserved_self_id: Arc<AtomicI64>,
+    mapping_edits: Arc<tokio::sync::Mutex<()>>,
     metrics: Arc<IdentityMetrics>,
     profile_queries: Arc<Mutex<profile::ProfileQueries>>,
 }
@@ -665,6 +675,7 @@ impl Store {
                     .map_err(database)?;
             }
         }
+        identity_options.bind_policy(&connection)?;
         let connection = Arc::new(Mutex::new(connection));
         let writer = Writer::start(connection.clone())?;
         let readers = Readers::open(path, &writer)?;
@@ -677,6 +688,8 @@ impl Store {
             app_id: Arc::from(app_id),
             identity_cache: Arc::new(Mutex::new(mapping::IdentityCache::default())),
             identity_options,
+            reserved_self_id: Arc::new(AtomicI64::new(0)),
+            mapping_edits: Arc::default(),
             metrics: Arc::new(IdentityMetrics::default()),
             profile_queries: Arc::default(),
         })

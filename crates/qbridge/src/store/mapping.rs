@@ -112,10 +112,14 @@ impl CustomMappings {
 
     /// 原子写入映射文件（同目录临时文件 + rename）。
     pub fn save(&self, path: &Path) -> Result<(), MappingError> {
+        self.stage(path)?.commit()?;
+        Ok(())
+    }
+
+    fn stage(&self, path: &Path) -> Result<crate::infra::StagedWrite, MappingError> {
         let body = toml::to_string_pretty(self)?;
         let content = format!("{HEADER}{body}");
-        crate::infra::atomic_write(path, "mappings.toml", content)?;
-        Ok(())
+        Ok(crate::infra::stage_write(path, "mappings.toml", content)?)
     }
 }
 
@@ -218,6 +222,30 @@ impl Default for IdentityOptions {
 }
 
 impl IdentityOptions {
+    /// 旧数据库未保存编号生成规则，无法从现有编号推断原配置。
+    /// 首次打开时记录当前设置，此后只校验，不覆盖已记录的设置。
+    pub(super) fn bind_policy(&self, connection: &Connection) -> Result<(), Error> {
+        let mode = match self.mode {
+            IdentityIdMode::Hash => "hash",
+            IdentityIdMode::Sequence => "sequence",
+        };
+        connection.execute(
+            "INSERT INTO identity_policy(id,mode,salt,bits) VALUES(1,?1,?2,?3) ON CONFLICT(id) DO NOTHING",
+            params![mode, self.salt, self.bits],
+        ).map_err(database)?;
+        let matches: bool = connection
+            .query_row(
+                "SELECT mode=?1 AND salt=?2 AND bits=?3 FROM identity_policy WHERE id=1",
+                params![mode, self.salt, self.bits],
+                |row| row.get(0),
+            )
+            .map_err(database)?;
+        if !matches {
+            return Err(Error::IdentityPolicyMismatch);
+        }
+        Ok(())
+    }
+
     fn deterministic_id(&self, app_id: &str, kind: IdentityKind, openid: &str) -> i64 {
         let mut hash = Sha1::new();
         for part in ["qbridge", self.salt.as_str(), app_id, kind.name(), openid] {
@@ -578,13 +606,15 @@ impl Identities<'_> {
     ) -> Result<(), Error> {
         let store = self.0.clone();
         let mappings = mappings.clone();
+        let guard = store.mapping_edits.clone().lock_owned().await;
         self.0
             .call(move |connection| {
+                let _guard = guard;
                 let transaction = connection
                     .transaction_with_behavior(TransactionBehavior::Immediate)
                     .map_err(database)?;
                 let changed = store.reconcile_mappings(&transaction, &mappings, self_id)?;
-                store.commit_mapping_change(transaction, &changed)
+                store.commit_mapping_change(transaction, &changed, self_id)
             })
             .await
     }
@@ -640,48 +670,84 @@ impl Identities<'_> {
         }
         let store = self.0.clone();
         let openid = openid.to_owned();
-        let mapping_file = mapping_file.map(Path::to_path_buf);
+        let guard = store.mapping_edits.clone().lock_owned().await;
+        // 以磁盘上的文件为准，保留用户手动编辑的其他条目。本次只更新指定 OpenID 的数据库记录。
+        let staged = if let Some(path) = mapping_file {
+            if custom.is_none() && self.custom_number(kind, &openid).await?.is_none() {
+                return Ok(None);
+            }
+            let path = path.to_owned();
+            let openid = openid.clone();
+            Some(
+                tokio::task::spawn_blocking(move || {
+                    let snapshot = match std::fs::read_to_string(&path) {
+                        Ok(text) => Some(text),
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                        Err(error) => return Err(mapping_file_error(error.into())),
+                    };
+                    let mut file: CustomMappings = match &snapshot {
+                        Some(text) => crate::infra::parse_toml(text)
+                            .map_err(|error| mapping_file_error(error.into()))?,
+                        None => CustomMappings::default(),
+                    };
+                    set_custom(file.entries_mut(kind), &openid, custom);
+                    validate_mappings(&file, self_id)?;
+                    let staged = file.stage(&path).map_err(mapping_file_error)?;
+                    Ok::<_, Error>((staged, path, snapshot))
+                })
+                .await
+                .map_err(|error| Error::MappingFile(error.to_string()))??,
+            )
+        } else {
+            None
+        };
         self.0
             .call(move |connection| {
+                let _guard = guard;
                 let transaction = connection
                     .transaction_with_behavior(TransactionBehavior::Immediate)
                     .map_err(database)?;
-                let mut mappings = read_custom_mappings(&transaction)?;
-                let entries = mappings.entries_mut(kind);
-                let previous_custom_id = entries.get(&openid).copied();
+                let table = kind.table();
+                let old = transaction.query_row(
+                    &format!("SELECT auto_id,custom_id FROM {table} WHERE openid=?1"),
+                    [&openid], |row| Ok(MappingRow { auto_id: row.get(0)?, custom_id: row.get(1)? }),
+                ).optional().map_err(database)?;
+                let previous_custom_id = old.as_ref().and_then(|row| row.custom_id);
                 if custom.is_none() && previous_custom_id.is_none() {
                     return Ok(None);
                 }
-                let previous_id = mapping_id(&transaction, kind, &openid)?;
-                set_custom(entries, &openid, custom);
-                let changed = store.reconcile_mappings(&transaction, &mappings, self_id)?;
-                let onebot_id =
-                    mapping_id(&transaction, kind, &openid)?.ok_or(Error::UnknownTarget)?;
-                let previous_file = if let Some(path) = &mapping_file {
-                    let snapshot = match std::fs::read(path) {
-                        Ok(bytes) => Some(bytes),
-                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-                        Err(error) => return Err(mapping_file_error(MappingError::Io(error))),
-                    };
-                    // 手工编辑的其他条目留待重启时统一生效。
-                    let mut file =
-                        CustomMappings::load(path, self_id).map_err(mapping_file_error)?;
-                    set_custom(file.entries_mut(kind), &openid, custom);
-                    validate_mappings(&file, self_id)?;
-                    file.save(path).map_err(mapping_file_error)?;
-                    Some((path.clone(), snapshot))
+                let previous_id = old.as_ref().map(MappingRow::effective_id);
+                let auto_id = match (old.and_then(|row| row.auto_id), store.identity_options.mode) {
+                    (Some(id), _) => Some(id),
+                    (None, IdentityIdMode::Hash) => Some(store.identity_options.deterministic_id(&store.app_id, kind, &openid)),
+                    (None, IdentityIdMode::Sequence) if custom.is_none() => Some(next_sequence_id(&transaction, self_id)?),
+                    (None, IdentityIdMode::Sequence) => None,
+                };
+                let onebot_id = custom.or(auto_id).ok_or(Error::UnknownTarget)?;
+                if onebot_id == self_id || mapping_openid(&transaction, kind, onebot_id)?.is_some_and(|other| other != openid) {
+                    return Err(Error::MappingConflict);
+                }
+                transaction.execute(
+                    &format!("INSERT INTO {table}(openid,auto_id,custom_id) VALUES(?1,?2,?3)
+                              ON CONFLICT(openid) DO UPDATE SET auto_id=excluded.auto_id,custom_id=excluded.custom_id"),
+                    params![openid, auto_id, custom],
+                ).map_err(database)?;
+                // 先替换映射文件。若随后提交数据库事务失败，再尝试恢复原文件。
+                let previous_file = if let Some((file, path, snapshot)) = staged {
+                    file.commit().map_err(|error| mapping_file_error(error.into()))?;
+                    Some((path, snapshot))
                 } else {
                     None
                 };
-                if let Err(error) = store.commit_mapping_change(transaction, &changed) {
+                let changed = (previous_id != Some(onebot_id)).then_some((kind, openid));
+                if let Err(error) = store.commit_mapping_change(transaction, changed.as_slice(), self_id) {
                     if let Some((path, snapshot)) = previous_file {
-                        match snapshot {
-                            Some(bytes) => {
-                                let _ = std::fs::write(&path, bytes);
-                            }
-                            None => {
-                                let _ = std::fs::remove_file(&path);
-                            }
+                        let restored = match snapshot {
+                            Some(bytes) => crate::infra::atomic_write(&path, "mappings.toml", bytes),
+                            None => std::fs::remove_file(&path),
+                        };
+                        if let Err(reason) = restored {
+                            tracing::error!(%reason, "could not restore mapping file after failed commit");
                         }
                     }
                     return Err(error);
@@ -752,35 +818,21 @@ impl Store {
         if let Some(id) = mapping_id(transaction, kind, openid)? {
             return Ok(id);
         }
+        let self_id = self.reserved_self_id.load(Ordering::Relaxed);
         let id = match self.identity_options.mode {
             IdentityIdMode::Hash => {
                 let id = self
                     .identity_options
                     .deterministic_id(&self.app_id, kind, openid);
+                if id == self_id {
+                    return Err(Error::SelfIdConflict(self_id));
+                }
                 if mapping_openid(transaction, kind, id)?.is_some() {
                     return Err(Error::IdentityCollision);
                 }
                 id
             }
-            IdentityIdMode::Sequence => {
-                let mut id: i64 = transaction
-                    .query_row(MAX_AUTO_ID, [], |row| row.get(0))
-                    .map_err(database)?;
-                loop {
-                    id = id.checked_add(1).ok_or(Error::IdExhausted)?;
-                    let occupied: bool = transaction
-                        .query_row(
-                            "SELECT EXISTS(SELECT 1 FROM user_mapping WHERE onebot_id=?1
-                                       UNION ALL SELECT 1 FROM group_mapping WHERE onebot_id=?1)",
-                            [id],
-                            |row| row.get(0),
-                        )
-                        .map_err(database)?;
-                    if !occupied {
-                        break id;
-                    }
-                }
-            }
+            IdentityIdMode::Sequence => next_sequence_id(transaction, self_id)?,
         };
         let mut insert = transaction
             .prepare_cached(kind.insert_auto_sql())
@@ -793,9 +845,11 @@ impl Store {
         &self,
         transaction: Transaction<'_>,
         changed: &[(IdentityKind, String)],
+        self_id: i64,
     ) -> Result<(), Error> {
         let mut cache = self.identity_cache.lock().unwrap();
         transaction.commit().map_err(database)?;
+        self.reserved_self_id.store(self_id, Ordering::Relaxed);
         cache.invalidate(changed);
         Ok(())
     }
@@ -815,6 +869,7 @@ impl Store {
             .chain(users.values())
             .map(|row| row.effective_id())
             .collect();
+        reserved.insert(self_id);
         reserved.extend(
             mappings
                 .groups
@@ -857,6 +912,9 @@ impl Store {
                     }
                 }
                 let row = MappingRow { auto_id, custom_id };
+                if row.effective_id() == self_id {
+                    return Err(Error::SelfIdConflict(self_id));
+                }
                 if !final_ids.insert(row.effective_id()) {
                     return Err(Error::MappingConflict);
                 }
@@ -895,6 +953,28 @@ impl Store {
             }
         }
         Ok(changed)
+    }
+}
+
+fn next_sequence_id(connection: &Connection, self_id: i64) -> Result<i64, Error> {
+    let mut id: i64 = connection
+        .query_row(MAX_AUTO_ID, [], |row| row.get(0))
+        .map_err(database)?;
+    let mut occupied = connection
+        .prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM user_mapping WHERE onebot_id=?1
+          UNION ALL SELECT 1 FROM group_mapping WHERE onebot_id=?1)",
+        )
+        .map_err(database)?;
+    loop {
+        id = id.checked_add(1).ok_or(Error::IdExhausted)?;
+        if id != self_id
+            && !occupied
+                .query_row([id], |row| row.get::<_, bool>(0))
+                .map_err(database)?
+        {
+            return Ok(id);
+        }
     }
 }
 
