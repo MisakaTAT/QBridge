@@ -1,4 +1,6 @@
-//! HTTP POST 上报：每个目标一个有界队列，失败最多重试 3 次。
+//! 每个 HTTP POST 上报地址独立发送事件。每处理完一批数据库中的消息，
+//! 就检查内存队列并发送一条等待中的事件，避免通知和心跳因消息积压而长期等待。
+//! 首次发送失败后最多重试 3 次，消息过期后不再重试。
 
 use super::{Hub, OUTBOX_BATCH, OUTBOX_POLL, PostTargetConfig};
 use hmac::{Hmac, Mac};
@@ -65,28 +67,27 @@ pub fn spawn(
                     _ = tokio::time::sleep(OUTBOX_POLL), if retry_poll => continue,
                 };
                 let Some(hub) = weak.upgrade() else { break };
-                if let Ok(Some(operation)) = send_with_retry(&hub, &config, &delivery, index).await {
-                    tokio::select! {
-                        _ = cancel.cancelled() => break,
-                        () = hub.quick_operation(&delivery.value, &operation) => {}
-                    }
-                }
+                send_memory(&hub, &config, &delivery, index).await;
                 continue;
             }
 
             let Some(hub) = weak.upgrade() else { break };
             let Some((outbox, destination)) = outbox.as_ref().zip(destination.as_ref()) else { break };
             let mut completed = Vec::with_capacity(pending.len());
-            for (id, payload) in pending {
-                let value = serde_json::from_str(&payload).unwrap_or_else(|error| {
-                    tracing::error!(message_id = id, reason = %error, "invalid POST message outbox record");
-                    Value::Null
-                });
-                let delivery = Delivery { text: payload.into(), value: Arc::new(value) };
-                let Ok(operation) = send_with_retry(&hub, &config, &delivery, index).await else {
+            for item in pending {
+                let value = match serde_json::from_str(&item.payload) {
+                    Ok(value) => value,
+                    Err(error) => {
+                        tracing::error!(message_id = item.id, reason = %error, "invalid POST message outbox record");
+                        completed.push(item.id);
+                        continue;
+                    }
+                };
+                let delivery = Delivery { text: item.payload.into(), value: Arc::new(value) };
+                let Ok(operation) = send_with_retry(&hub, &config, &delivery, index, Some(item.expires)).await else {
                     break;
                 };
-                completed.push(id);
+                completed.push(item.id);
                 if let Some(operation) = operation {
                     if !complete(outbox.as_ref(), destination, &mut completed, &cancel).await {
                         return;
@@ -100,8 +101,21 @@ pub fn spawn(
             if !complete(outbox.as_ref(), destination, &mut completed, &cancel).await {
                 break;
             }
+            if let Ok(delivery) = receiver.try_recv() {
+                send_memory(&hub, &config, &delivery, index).await;
+            }
         }
     });
+}
+
+async fn send_memory(hub: &Arc<Hub>, config: &PostTargetConfig, delivery: &Delivery, index: usize) {
+    if let Ok(Some(operation)) = send_with_retry(hub, config, delivery, index, None).await {
+        let cancel = hub.cancellation();
+        tokio::select! {
+            _ = cancel.cancelled() => {}
+            () = hub.quick_operation(&delivery.value, &operation) => {}
+        }
+    }
 }
 
 async fn complete(
@@ -130,6 +144,7 @@ async fn send_with_retry(
     config: &PostTargetConfig,
     delivery: &Delivery,
     index: usize,
+    expires: Option<i64>,
 ) -> Result<Option<Value>, ()> {
     let cancel = hub.cancellation();
     for attempt in 0..MAX_ATTEMPTS {
@@ -139,6 +154,9 @@ async fn send_with_retry(
                 _ = cancel.cancelled() => return Err(()),
                 _ = tokio::time::sleep(delay) => {}
             }
+        }
+        if expires.is_some_and(|until| until <= crate::infra::unix_now()) {
+            return Ok(None);
         }
         let result = tokio::select! {
             biased;

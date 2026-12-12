@@ -295,11 +295,11 @@ impl Hub {
                 if !completed.is_empty() || events.receiver_count() > 0 {
                     let result = async {
                         if completed.is_empty() {
-                            for (id, payload) in outbox.pending(WEBSOCKET_OUTBOX.into(), OUTBOX_BATCH).await? {
-                                if cancel.is_cancelled() || events.send(payload.into()).is_err() {
+                            for item in outbox.pending(WEBSOCKET_OUTBOX.into(), OUTBOX_BATCH).await? {
+                                if cancel.is_cancelled() || (item.expires > unix_now() && events.send(item.payload.into()).is_err()) {
                                     break;
                                 }
-                                completed.push(id);
+                                completed.push(item.id);
                                 tokio::task::yield_now().await;
                             }
                         }
@@ -786,14 +786,18 @@ mod tests {
                 &self,
                 _destination: String,
                 limit: usize,
-            ) -> Result<Vec<(i32, String)>, String> {
+            ) -> Result<Vec<crate::infra::PendingDelivery>, String> {
                 let snapshot: Vec<_> = self
                     .pending
                     .lock()
                     .unwrap()
                     .iter()
                     .take(limit)
-                    .cloned()
+                    .map(|(id, payload)| crate::infra::PendingDelivery {
+                        id: *id,
+                        payload: payload.clone(),
+                        expires: i64::MAX,
+                    })
                     .collect();
                 if snapshot.is_empty() {
                     self.read_empty.notify_one();

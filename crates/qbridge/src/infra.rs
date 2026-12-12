@@ -103,6 +103,13 @@ pub(crate) fn stage_write(
         target: path.to_owned(),
     })
 }
+#[derive(Clone)]
+pub(crate) struct PendingDelivery {
+    pub id: i32,
+    pub payload: String,
+    pub expires: i64,
+}
+
 #[async_trait::async_trait]
 pub(crate) trait OutboxStore: Send + Sync {
     fn notify(&self);
@@ -112,7 +119,7 @@ pub(crate) trait OutboxStore: Send + Sync {
         &self,
         destination: String,
         limit: usize,
-    ) -> Result<Vec<(i32, String)>, String>;
+    ) -> Result<Vec<PendingDelivery>, String>;
     async fn complete(&self, destination: String, ids: &[i32]) -> Result<(), String>;
 }
 

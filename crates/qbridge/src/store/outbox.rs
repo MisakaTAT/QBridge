@@ -1,5 +1,5 @@
 use super::{Error, MessageTransaction, Store, database};
-use crate::infra::{OutboxStore, WEBSOCKET_OUTBOX};
+use crate::infra::{OutboxStore, PendingDelivery, WEBSOCKET_OUTBOX};
 use qbridge_ob11::{Event, MessageFormat};
 use rusqlite::params;
 use sha1::{Digest, Sha1};
@@ -94,13 +94,17 @@ impl OutboxStore for Outbox {
         &self,
         destination: String,
         limit: usize,
-    ) -> Result<Vec<(i32, String)>, String> {
+    ) -> Result<Vec<PendingDelivery>, String> {
+        let now = self.store.now();
         self.store.read(move |db| {
             let mut select = db.prepare_cached(
-                "SELECT message_id, payload FROM message_destination JOIN message_delivery USING(message_id)
-                 WHERE destination=?1 ORDER BY message_id LIMIT ?2",
+                "SELECT message_id, payload, expires FROM message_destination JOIN message_delivery USING(message_id)
+                 JOIN message ON message.id=message_id
+                 WHERE destination=?1 AND expires>?2 ORDER BY message_id LIMIT ?3",
             ).map_err(database)?;
-            select.query_map(params![destination, i64::try_from(limit).unwrap_or(i64::MAX)], |row| Ok((row.get(0)?, row.get(1)?)))
+            select.query_map(params![destination, now, i64::try_from(limit).unwrap_or(i64::MAX)], |row| Ok(PendingDelivery {
+                id: row.get(0)?, payload: row.get(1)?, expires: row.get(2)?,
+            }))
                 .map_err(database)?.collect::<Result<_, _>>().map_err(database)
         }).await.map_err(|error| error.to_string())
     }
