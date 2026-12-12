@@ -3,7 +3,7 @@
 use crate::{
     bridge::{
         Bridge,
-        events::{parse_time, parse_time_value},
+        events::{EventError, parse_time, parse_time_value},
     },
     store::{IdentityKind, profile::GroupProfileUpdate},
 };
@@ -20,17 +20,16 @@ use serde_json::{Map, Value};
 pub(super) async fn translate_friend(
     bridge: &Bridge,
     event_id: Option<&str>,
-    event: UserEvent,
+    event: &UserEvent,
     event_type: &'static str,
     notice_type: &'static str,
-) -> Result<Option<Event>, String> {
+) -> Result<Option<Event>, EventError> {
     let time = parse_time(event.timestamp.as_deref())?;
     let user_id = bridge
         .store
         .identities()
         .identity(IdentityKind::User, &event.openid)
-        .await
-        .map_err(|error| format!("cannot map the friend: {error}"))?;
+        .await?;
     Ok(Some(notice_event(
         bridge,
         time,
@@ -43,7 +42,7 @@ pub(super) async fn translate_friend(
             user_id,
             event_type,
             event_id,
-            serde_json::to_value(&event).unwrap_or(Value::Null),
+            serde_json::to_value(event).unwrap_or(Value::Null),
         ),
     )))
 }
@@ -51,11 +50,11 @@ pub(super) async fn translate_friend(
 pub(super) async fn translate_group_robot(
     bridge: &Bridge,
     event_id: Option<&str>,
-    event: qbridge_qq::dispatch::GroupRobotEvent,
+    event: &qbridge_qq::dispatch::GroupRobotEvent,
     event_type: &'static str,
     notice_type: &'static str,
     sub_type: &'static str,
-) -> Result<Option<Event>, String> {
+) -> Result<Option<Event>, EventError> {
     if event_type == "GROUP_DEL_ROBOT" {
         let group =
             GroupOpenId::new(event.group_openid.as_str()).map_err(|_| "invalid group OpenID")?;
@@ -63,16 +62,14 @@ pub(super) async fn translate_group_robot(
             .store
             .profiles()
             .remove_group_profiles(group, None)
-            .await
-            .map_err(|error| format!("cannot clear the group profiles: {error}"))?;
+            .await?;
     }
     let time = parse_time(event.timestamp.as_deref())?;
     let group_id = bridge
         .store
         .identities()
         .identity(IdentityKind::Group, &event.group_openid)
-        .await
-        .map_err(|error| format!("cannot map the group: {error}"))?;
+        .await?;
     let operator_openid = event
         .op_member_openid
         .as_deref()
@@ -81,8 +78,7 @@ pub(super) async fn translate_group_robot(
         .store
         .identities()
         .identity(IdentityKind::User, operator_openid)
-        .await
-        .map_err(|error| format!("cannot map the group operator: {error}"))?;
+        .await?;
     Ok(Some(notice_event(
         bridge,
         time,
@@ -95,7 +91,7 @@ pub(super) async fn translate_group_robot(
             bridge.self_id,
             event_type,
             event_id,
-            serde_json::to_value(&event).unwrap_or(Value::Null),
+            serde_json::to_value(event).unwrap_or(Value::Null),
         ),
     )))
 }
@@ -103,17 +99,16 @@ pub(super) async fn translate_group_robot(
 pub(super) async fn translate_group_message_notice(
     bridge: &Bridge,
     event_id: Option<&str>,
-    event: qbridge_qq::dispatch::GroupRobotEvent,
+    event: &qbridge_qq::dispatch::GroupRobotEvent,
     event_type: &'static str,
     notice_type: &'static str,
-) -> Result<Option<Event>, String> {
+) -> Result<Option<Event>, EventError> {
     let time = parse_time(event.timestamp.as_deref())?;
     let group_id = bridge
         .store
         .identities()
         .identity(IdentityKind::Group, &event.group_openid)
-        .await
-        .map_err(|error| format!("cannot map the group: {error}"))?;
+        .await?;
     let operator_openid = event
         .op_member_openid
         .as_deref()
@@ -122,8 +117,7 @@ pub(super) async fn translate_group_message_notice(
         .store
         .identities()
         .identity(IdentityKind::User, operator_openid)
-        .await
-        .map_err(|error| format!("cannot map the group operator: {error}"))?;
+        .await?;
     Ok(Some(notice_event(
         bridge,
         time,
@@ -136,7 +130,7 @@ pub(super) async fn translate_group_message_notice(
             operator,
             event_type,
             event_id,
-            serde_json::to_value(&event).unwrap_or(Value::Null),
+            serde_json::to_value(event).unwrap_or(Value::Null),
         ),
     )))
 }
@@ -144,17 +138,16 @@ pub(super) async fn translate_group_message_notice(
 pub(super) async fn translate_c2c_message_notice(
     bridge: &Bridge,
     event_id: Option<&str>,
-    event: UserEvent,
+    event: &UserEvent,
     event_type: &'static str,
     notice_type: &'static str,
-) -> Result<Option<Event>, String> {
+) -> Result<Option<Event>, EventError> {
     let time = parse_time(event.timestamp.as_deref())?;
     let user_id = bridge
         .store
         .identities()
         .identity(IdentityKind::User, &event.openid)
-        .await
-        .map_err(|error| format!("cannot map the C2C user: {error}"))?;
+        .await?;
     Ok(Some(notice_event(
         bridge,
         time,
@@ -167,7 +160,7 @@ pub(super) async fn translate_c2c_message_notice(
             user_id,
             event_type,
             event_id,
-            serde_json::to_value(&event).unwrap_or(Value::Null),
+            serde_json::to_value(event).unwrap_or(Value::Null),
         ),
     )))
 }
@@ -175,8 +168,8 @@ pub(super) async fn translate_c2c_message_notice(
 pub(super) async fn translate_interaction(
     bridge: &Bridge,
     event_id: Option<&str>,
-    event: Interaction,
-) -> Result<Option<Event>, String> {
+    event: &Interaction,
+) -> Result<Option<Event>, EventError> {
     let time = parse_time(event.timestamp.as_deref())?;
     let (user_id, group_id) = match event.chat_type {
         Some(1) => {
@@ -193,15 +186,13 @@ pub(super) async fn translate_interaction(
                     .store
                     .identities()
                     .identity(IdentityKind::User, member_openid)
-                    .await
-                    .map_err(|error| format!("cannot map the interaction member: {error}"))?,
+                    .await?,
                 Some(
                     bridge
                         .store
                         .identities()
                         .identity(IdentityKind::Group, group_openid)
-                        .await
-                        .map_err(|error| format!("cannot map the interaction group: {error}"))?,
+                        .await?,
                 ),
             )
         }
@@ -215,8 +206,7 @@ pub(super) async fn translate_interaction(
                     .store
                     .identities()
                     .identity(IdentityKind::User, openid)
-                    .await
-                    .map_err(|error| format!("cannot map the interaction user: {error}"))?,
+                    .await?,
                 None,
             )
         }
@@ -231,7 +221,7 @@ pub(super) async fn translate_interaction(
         user_id,
         "INTERACTION_CREATE",
         event_id,
-        serde_json::to_value(&event).unwrap_or(Value::Null),
+        serde_json::to_value(event).unwrap_or(Value::Null),
     );
     notice
         .extra
@@ -276,10 +266,10 @@ fn notice(
 pub(super) async fn translate_group_member(
     bridge: &Bridge,
     event_id: Option<&str>,
-    event: GroupMemberEvent,
+    event: &GroupMemberEvent,
     event_type: &'static str,
     added: bool,
-) -> Result<Option<Event>, String> {
+) -> Result<Option<Event>, EventError> {
     let event_time = parse_time_value(event.timestamp.as_ref()).ok();
     let time = event_time.unwrap_or_else(|| bridge.store.now());
     let group =
@@ -301,36 +291,31 @@ pub(super) async fn translate_group_member(
                 bridge.cache.profile_ttl_secs,
                 time,
             )
-            .await
-            .map_err(|error| format!("cannot cache the group member: {error}"))?;
+            .await?;
     } else {
         bridge
             .store
             .profiles()
             .remove_group_profiles(group, Some(member))
-            .await
-            .map_err(|error| format!("cannot remove the group member profile: {error}"))?;
+            .await?;
     }
     let group_id = bridge
         .store
         .identities()
         .identity(IdentityKind::Group, &event.group_openid)
-        .await
-        .map_err(|error| format!("cannot map the group: {error}"))?;
+        .await?;
     let user_id = bridge
         .store
         .identities()
         .identity(IdentityKind::User, &event.member_openid)
-        .await
-        .map_err(|error| format!("cannot map the group member: {error}"))?;
+        .await?;
     let operator = match event.op_member_openid.as_deref() {
         Some(openid) if openid != event.member_openid => Some(
             bridge
                 .store
                 .identities()
                 .identity(IdentityKind::User, openid)
-                .await
-                .map_err(|error| format!("cannot map the group operator: {error}"))?,
+                .await?,
         ),
         _ => None,
     };
@@ -353,7 +338,7 @@ pub(super) async fn translate_group_member(
             user_id,
             event_type,
             event_id,
-            serde_json::to_value(&event).unwrap_or(Value::Null),
+            serde_json::to_value(event).unwrap_or(Value::Null),
         ),
     )))
 }
@@ -361,21 +346,19 @@ pub(super) async fn translate_group_member(
 pub(super) async fn translate_group_join_request(
     bridge: &Bridge,
     event_id: Option<&str>,
-    event: GroupJoinRequest,
-) -> Result<Option<Event>, String> {
+    event: &GroupJoinRequest,
+) -> Result<Option<Event>, EventError> {
     let time = parse_time_value(event.apply_at.as_ref()).unwrap_or_else(|_| bridge.store.now());
     let group_id = bridge
         .store
         .identities()
         .identity(IdentityKind::Group, &event.group_openid)
-        .await
-        .map_err(|error| format!("cannot map the group: {error}"))?;
+        .await?;
     let user_id = bridge
         .store
         .identities()
         .identity(IdentityKind::User, &event.member_openid)
-        .await
-        .map_err(|error| format!("cannot map the group member: {error}"))?;
+        .await?;
     let flag = crate::bridge::group::join_flag(group_id, user_id, &event.join_request_id);
     let mut qq = Map::new();
     qq.insert(
@@ -387,7 +370,7 @@ pub(super) async fn translate_group_join_request(
     }
     qq.insert(
         "data".into(),
-        serde_json::to_value(&event).unwrap_or(Value::Null),
+        serde_json::to_value(event).unwrap_or(Value::Null),
     );
     let mut request = RequestEvent {
         kind: RequestKind::Group {
@@ -395,7 +378,7 @@ pub(super) async fn translate_group_join_request(
             group_id,
         },
         user_id,
-        comment: event.risk_tips.unwrap_or_default(),
+        comment: event.risk_tips.clone().unwrap_or_default(),
         flag,
         extra: Map::new(),
     };

@@ -1,6 +1,7 @@
 //! QQ 事件 → OB11 事件。
 //!
-//! 消息事件会写入本地缓存；转换失败只跳过该事件并记录 WARN。
+//! 事件内容无效时，调用方可以跳过该事件。数据库访问失败时，调用方需要重试，
+//! 不能将尚未保存的事件标记为已处理。
 
 use super::notices::{
     translate_c2c_message_notice, translate_friend, translate_group_join_request,
@@ -25,7 +26,29 @@ use qbridge_qq::{
 };
 use serde_json::{Map, Value};
 
-use std::ops::ControlFlow;
+use std::{ops::ControlFlow, sync::Arc};
+
+pub(crate) type Prepared = ControlFlow<super::commands::CommandReply, Option<Event>>;
+
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum EventError {
+    #[error("{0}")]
+    Invalid(String),
+    #[error("cannot cache QQ event: {0}")]
+    Storage(#[from] StoreError),
+}
+
+impl From<String> for EventError {
+    fn from(reason: String) -> Self {
+        Self::Invalid(reason)
+    }
+}
+
+impl From<&str> for EventError {
+    fn from(reason: &str) -> Self {
+        Self::Invalid(reason.to_owned())
+    }
+}
 
 pub async fn translate(bridge: &Bridge, envelope: Envelope) -> Option<Event> {
     translate_with_outbox(bridge, envelope, None).await
@@ -36,10 +59,14 @@ pub(crate) async fn translate_with_outbox(
     envelope: Envelope,
     outbox: Option<&crate::store::Outbox>,
 ) -> Option<Event> {
-    match prepare(bridge, envelope, outbox).await {
-        ControlFlow::Continue(event) => event,
-        ControlFlow::Break(reply) => {
+    match prepare(bridge, Arc::new(envelope), outbox).await {
+        Ok(ControlFlow::Continue(event)) => event,
+        Ok(ControlFlow::Break(reply)) => {
             reply.send(bridge).await;
+            None
+        }
+        Err(reason) => {
+            tracing::warn!(%reason, "QQ event translation failed");
             None
         }
     }
@@ -48,57 +75,41 @@ pub(crate) async fn translate_with_outbox(
 /// 完成本地处理，命中内置指令时交给事件源安排被动回复。
 pub(crate) async fn prepare(
     bridge: &Bridge,
-    envelope: Envelope,
+    envelope: Arc<Envelope>,
     outbox: Option<&crate::store::Outbox>,
-) -> ControlFlow<super::commands::CommandReply, Option<Event>> {
+) -> Result<Prepared, EventError> {
     let command = match &envelope.dispatch {
         Dispatch::C2cMessage(message) => {
-            async {
-                observe_private_message(bridge, message).await?;
-                super::commands::prepare_c2c(bridge, message).await
-            }
-            .await
+            observe_private_message(bridge, message).await?;
+            super::commands::prepare_c2c(bridge, message).await?
         }
         Dispatch::GroupAtMessage(message) | Dispatch::GroupMessage(message) => {
-            async {
-                observe_group_message(bridge, message).await?;
-                super::commands::prepare_group(bridge, message).await
-            }
-            .await
+            observe_group_message(bridge, message).await?;
+            super::commands::prepare_group(bridge, message).await?
         }
-        _ => Ok(super::commands::CommandOutcome::NotMatched),
+        _ => super::commands::CommandOutcome::NotMatched,
     };
-    match command {
-        Ok(super::commands::CommandOutcome::Reply(reply)) => ControlFlow::Break(reply),
-        Ok(super::commands::CommandOutcome::Duplicate) => {
+    Ok(match command {
+        super::commands::CommandOutcome::Reply(reply) => ControlFlow::Break(reply),
+        super::commands::CommandOutcome::Duplicate => {
             tracing::debug!("duplicate identity command event ignored");
             ControlFlow::Continue(None)
         }
-        Ok(super::commands::CommandOutcome::NotMatched) => {
-            ControlFlow::Continue(translate_event(bridge, envelope, outbox).await)
+        super::commands::CommandOutcome::NotMatched => {
+            ControlFlow::Continue(translate_event(bridge, envelope, outbox).await?)
         }
-        Err(reason) => {
-            tracing::warn!(reason, "QQ event was skipped");
-            ControlFlow::Continue(None)
-        }
-    }
+    })
 }
 
 async fn translate_event(
     bridge: &Bridge,
-    envelope: Envelope,
+    envelope: Arc<Envelope>,
     outbox: Option<&crate::store::Outbox>,
-) -> Option<Event> {
-    let Envelope {
-        id: event_id,
-        dispatch,
-        raw_message,
-    } = envelope;
-    let result = match dispatch {
-        message @ (Dispatch::C2cMessage(_)
-        | Dispatch::GroupAtMessage(_)
-        | Dispatch::GroupMessage(_)) => {
-            translate_message(bridge, event_id, message, raw_message, outbox).await
+) -> Result<Option<Event>, EventError> {
+    let event_id = &envelope.id;
+    match &envelope.dispatch {
+        Dispatch::C2cMessage(_) | Dispatch::GroupAtMessage(_) | Dispatch::GroupMessage(_) => {
+            translate_message(bridge, envelope, outbox).await
         }
         Dispatch::FriendAdd(event) => {
             translate_friend(
@@ -221,28 +232,17 @@ async fn translate_event(
                     bridge.state.set_bot_id(id).await;
                 }
             }
-            return None;
-        }
-    };
-    match result {
-        Ok(Some(event)) => Some(event),
-        Ok(None) => None,
-        Err(reason) => {
-            tracing::warn!(reason, "QQ event was skipped");
-            None
+            Ok(None)
         }
     }
 }
 
 async fn translate_message(
     bridge: &Bridge,
-    event_id: Option<String>,
-    dispatch: Dispatch,
-    raw: Option<Value>,
+    envelope: Arc<Envelope>,
     outbox: Option<&crate::store::Outbox>,
-) -> Result<Option<Event>, String> {
-    let raw = raw.ok_or("QQ message omitted its raw event body")?;
-    let bot_mention_id = match &dispatch {
+) -> Result<Option<Event>, EventError> {
+    let bot_mention_id = match &envelope.dispatch {
         Dispatch::GroupAtMessage(_) | Dispatch::GroupMessage(_) => bridge.state.bot_id().await,
         _ => None,
     };
@@ -251,6 +251,11 @@ async fn translate_message(
     let event = bridge
         .store
         .with_message_transaction(true, bridge.store.now(), move |messages| {
+            let raw = envelope
+                .raw_message
+                .as_ref()
+                .ok_or(StoreError::InvalidContent)?;
+            let event_id = envelope.id.as_deref();
             let RenderedInbound {
                 peer,
                 member,
@@ -262,8 +267,8 @@ async fn translate_message(
             } = render_inbound(
                 &options,
                 0,
-                &dispatch,
-                event_id.as_deref(),
+                &envelope.dispatch,
+                event_id,
                 bot_mention_id.as_deref(),
                 messages,
             )?;
@@ -280,9 +285,9 @@ async fn translate_message(
                 event.time,
                 expires,
                 InboundBody {
-                    data: &raw,
+                    data: raw,
                     event_type,
-                    event_id: event_id.as_deref(),
+                    event_id,
                     member: member.as_ref(),
                     bot_mention_id: bot_mention_id.as_deref(),
                     segments: &segments,
@@ -298,8 +303,7 @@ async fn translate_message(
             }
             Ok(Some(event))
         })
-        .await
-        .map_err(|error| format!("cannot cache the QQ message: {error}"))?;
+        .await?;
     if event.is_none() {
         tracing::debug!("duplicate QQ message was ignored");
     }
@@ -776,7 +780,7 @@ fn normalize_unix_timestamp(value: i64) -> i64 {
     }
 }
 
-async fn observe_private_message(bridge: &Bridge, message: &C2cMessage) -> Result<(), String> {
+async fn observe_private_message(bridge: &Bridge, message: &C2cMessage) -> Result<(), EventError> {
     let time = message_time(&message.id, &message.timestamp)?;
     let author = &message.author;
     let user = UserOpenId::new(
@@ -797,10 +801,10 @@ async fn observe_private_message(bridge: &Bridge, message: &C2cMessage) -> Resul
         .profiles()
         .observe_private(user, update, bridge.cache.profile_ttl_secs, time)
         .await
-        .map_err(|error| format!("cannot cache the C2C sender: {error}"))
+        .map_err(EventError::from)
 }
 
-async fn observe_group_message(bridge: &Bridge, message: &GroupMessage) -> Result<(), String> {
+async fn observe_group_message(bridge: &Bridge, message: &GroupMessage) -> Result<(), EventError> {
     let time = message_time(&message.id, &message.timestamp)?;
     let group =
         GroupOpenId::new(message.group_openid.as_str()).map_err(|_| "invalid group OpenID")?;
@@ -844,7 +848,7 @@ async fn observe_group_message(bridge: &Bridge, message: &GroupMessage) -> Resul
         .profiles()
         .observe_group(group, updates, bridge.cache.profile_ttl_secs, time)
         .await
-        .map_err(|error| format!("cannot cache the group profiles: {error}"))
+        .map_err(EventError::from)
 }
 
 pub(super) fn is_you(mention: &Author) -> bool {

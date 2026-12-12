@@ -3,6 +3,7 @@
 use crate::{
     bridge::{Bridge, events},
     server::Hub,
+    store::{Error as StoreError, Outbox},
 };
 use futures_util::StreamExt;
 use qbridge_qq::{
@@ -12,8 +13,10 @@ use qbridge_qq::{
 };
 use std::{
     collections::VecDeque,
+    io,
     ops::ControlFlow,
     sync::{Arc, atomic::AtomicBool},
+    time::Duration,
 };
 use tokio::task::{Id, JoinSet};
 
@@ -83,13 +86,43 @@ fn next_ready(window: &VecDeque<Entry>) -> Option<usize> {
     None
 }
 
+/// 仅在数据库访问失败时重试事件处理。内置指令的回复由调用方发送，避免重试时重复发送。
+async fn prepare_with_retry(
+    bridge: &Bridge,
+    envelope: Envelope,
+    outbox: Option<&Outbox>,
+) -> io::Result<events::Prepared> {
+    let envelope = Arc::new(envelope);
+    let mut attempt = 0;
+    loop {
+        match events::prepare(bridge, envelope.clone(), outbox).await {
+            Ok(prepared) => return Ok(prepared),
+            Err(
+                reason @ (events::EventError::Invalid(_)
+                | events::EventError::Storage(
+                    StoreError::InvalidContent | StoreError::InvalidConfig,
+                )),
+            ) => {
+                tracing::warn!(%reason, "invalid QQ event skipped");
+                return Ok(ControlFlow::Continue(None));
+            }
+            Err(reason @ events::EventError::Storage(StoreError::Database(_))) if attempt < 4 => {
+                tracing::warn!(%reason, attempt, "retrying QQ event before acknowledgement");
+                tokio::time::sleep(Duration::from_millis(100 << attempt)).await;
+                attempt += 1;
+            }
+            Err(error) => return Err(io::Error::other(error)),
+        }
+    }
+}
+
 pub(super) async fn pump(
     source: &mut EventSource,
     bridge: Arc<Bridge>,
     hub: &Hub,
-    outbox: Option<&crate::store::Outbox>,
+    outbox: Option<&Outbox>,
     capacity: usize,
-) {
+) -> io::Result<()> {
     // 已处理的事件在确认前仍占用窗口容量。仅内置指令的 QQ 回复在独立任务中执行。
     let capacity = capacity.clamp(1, 32);
     let mut window = VecDeque::<Entry>::new();
@@ -107,7 +140,7 @@ pub(super) async fn pump(
                 .envelope
                 .take()
                 .expect("next_ready returns a waiting event");
-            match events::prepare(&bridge, envelope, outbox).await {
+            match prepare_with_retry(&bridge, envelope, outbox).await? {
                 ControlFlow::Continue(Some(event)) => hub.publish_inbound(event),
                 ControlFlow::Continue(None) => {}
                 ControlFlow::Break(reply) => {
@@ -153,7 +186,7 @@ pub(super) async fn pump(
                     acknowledgement,
                 });
             }
-            else => break,
+            else => return Err(io::Error::other("QQ event source terminated unexpectedly")),
         }
     }
 }

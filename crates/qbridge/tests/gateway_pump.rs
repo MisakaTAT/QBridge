@@ -55,6 +55,172 @@ fn checkpoint(db: &rusqlite::Connection) -> Option<i64> {
     .unwrap()
 }
 
+async fn wait_checkpoint(db: &rusqlite::Connection, seq: i64) {
+    timeout(DEADLINE, async {
+        while checkpoint(db) != Some(seq) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn failed_delivery_write_blocks_checkpoint_and_retries_in_order() {
+    use qbridge::config::{Config, HttpConfig, HttpPostConfig, Secret};
+
+    let gateway = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}", gateway.local_addr().unwrap());
+    let (sender, mut received) = mpsc::unbounded_channel();
+    let permits = Arc::new(Semaphore::new(0));
+    let hold = permits.clone();
+    let router = Router::new()
+        .route(
+            "/gateway/bot",
+            get(move || async move { Json(json!({"url":url,"shards":1})) }),
+        )
+        .route(
+            "/token",
+            post(|| async { Json(json!({"access_token":"test","expires_in":7200})) }),
+        )
+        .route(
+            "/events",
+            post(move |Json(body): Json<Value>| async move {
+                if body["post_type"] == "message" {
+                    sender.send(body["raw_message"].clone()).unwrap();
+                    if body["raw_message"] == "first" {
+                        hold.acquire().await.unwrap().forget();
+                    }
+                } else if body["post_type"] == "notice" {
+                    sender.send(body["notice_type"].clone()).unwrap();
+                }
+            }),
+        );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let dir = tempfile::tempdir().unwrap();
+    let api = TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let mut config = Config::starter_template(api);
+    config.web.as_mut().unwrap().enabled = false;
+    config.qq.app_id = "1234".into();
+    config.qq.secret = Secret::Literal("test".into());
+    config.heartbeat_ms = 0;
+    config.storage.path = dir.path().join("gateway.sqlite");
+    config.identity.mapping_file = dir.path().join("mappings.toml");
+    config.http = Some(HttpConfig { bind: api });
+    config.http_post.push(HttpPostConfig {
+        url: format!("http://{addr}/events"),
+        secret: None,
+        timeout_ms: 10000,
+    });
+    let path = dir.path().join("test.toml");
+    config.save(&path).unwrap();
+    let stop = CancellationToken::new();
+    let task = tokio::spawn(app::run_until(
+        path,
+        Endpoints {
+            api_base: Some(format!("http://{addr}")),
+            token_url: Some(format!("http://{addr}/token")),
+        },
+        stop.clone(),
+    ));
+    let (mut socket, _) = handshake(&gateway).await;
+    send(
+        &mut socket,
+        json!({"op":0,"s":1,"t":"READY","d":{"session_id":"session"}}),
+    )
+    .await;
+    let db = rusqlite::Connection::open(&config.storage.path).unwrap();
+    wait_checkpoint(&db, 1).await;
+    db.execute_batch(
+        "CREATE TRIGGER refuse BEFORE INSERT ON message_destination
+        BEGIN SELECT RAISE(ABORT,'delivery unavailable'); END;",
+    )
+    .unwrap();
+    send(&mut socket, group(2, "A", "first")).await;
+    send(&mut socket, group(3, "A", "second")).await;
+    tokio::time::sleep(Duration::from_millis(220)).await;
+    assert_eq!(checkpoint(&db), Some(1));
+    db.execute_batch("DROP TRIGGER refuse").unwrap();
+    wait_checkpoint(&db, 3).await;
+    assert_eq!(
+        timeout(DEADLINE, received.recv()).await.unwrap().unwrap(),
+        "first"
+    );
+    send(
+        &mut socket,
+        json!({"op":0,"s":4,"t":"FRIEND_ADD","d":{
+            "openid":"FRIEND", "timestamp":"2026-01-01T00:00:00Z"
+        }}),
+    )
+    .await;
+    for seq in 5..=14 {
+        send(&mut socket, group(seq, "A", &format!("msg{seq}"))).await;
+    }
+    let mut expired = group(15, "A", "expired");
+    expired["d"]["timestamp"] = json!(expired["d"]["timestamp"].as_i64().unwrap() - 172800);
+    send(&mut socket, expired).await;
+    wait_checkpoint(&db, 15).await;
+    db.execute("UPDATE message_delivery SET enqueued_at=unixepoch()-10", [])
+        .unwrap();
+    let status: Value = reqwest::get(format!("http://{api}/get_status"))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let post = &status["data"]["event_delivery"]["http_post"];
+    assert_eq!(post["queued"], 1);
+    assert_eq!(post["persistent_pending"], 12);
+    assert!(post["oldest_wait_secs"].as_u64().unwrap() >= 10);
+    assert_eq!(post["targets"][0]["persistent_pending"], 12);
+    permits.add_permits(1);
+    let mut next = vec![
+        timeout(DEADLINE, received.recv()).await.unwrap().unwrap(),
+        timeout(DEADLINE, received.recv()).await.unwrap().unwrap(),
+    ];
+    let notice = next
+        .iter()
+        .position(|value| value == "friend_add")
+        .expect("notice delayed beyond first batch");
+    next.remove(notice);
+    assert_eq!(next, ["second"]);
+    for seq in 5..=14 {
+        assert_eq!(
+            timeout(DEADLINE, received.recv()).await.unwrap().unwrap(),
+            format!("msg{seq}")
+        );
+    }
+    assert!(
+        timeout(Duration::from_millis(150), received.recv())
+            .await
+            .is_err()
+    );
+    let mut invalid = group(16, "A", "invalid");
+    invalid["d"]["timestamp"] = json!("not a time");
+    send(&mut socket, invalid).await;
+    wait_checkpoint(&db, 16).await;
+    db.execute_batch(
+        "CREATE TRIGGER refuse BEFORE INSERT ON message_destination
+        BEGIN SELECT RAISE(ABORT,'delivery unavailable'); END;",
+    )
+    .unwrap();
+    send(&mut socket, group(17, "A", "failed")).await;
+    send(&mut socket, group(18, "B", "after failure")).await;
+    let outcome = timeout(Duration::from_secs(5), task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(outcome.unwrap_err().to_string().contains("cannot cache"));
+    assert_eq!(checkpoint(&db), Some(16));
+    server.abort();
+}
+
 #[tokio::test]
 async fn slow_command_preserves_peer_order_and_contiguous_resume_checkpoint() {
     let gateway_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

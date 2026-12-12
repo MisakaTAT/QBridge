@@ -220,9 +220,7 @@ impl Runtime {
             let result = tokio::select! {
                 _ = cancel.cancelled() => Ok(()),
                 _ = hub_cancel.cancelled() => Ok(()),
-                () = pump::pump(&mut source, bridge, &hub, outbox.as_deref(), capacity) => {
-                    Err(io::Error::other("QQ event source terminated unexpectedly"))
-                }
+                result = pump::pump(&mut source, bridge, &hub, outbox.as_deref(), capacity) => result,
             };
             source.stop().await;
             result
