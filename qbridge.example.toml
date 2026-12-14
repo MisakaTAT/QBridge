@@ -1,122 +1,119 @@
 # QBridge 配置示例。复制为 qbridge.toml 后按需修改。
-# 所有密钥字段都可以写字符串，或写 { env = "NAME" } 从环境变量读取。
 #
-# OB11 通用设置和四种传输分别配置：
-#   HTTP、HTTP POST、正向 WebSocket、反向 WebSocket
-# 默认四种 OB11 传输均禁用；按需取消下方对应段落的注释，或在 Web 管理面板中手动开启。
+# 密钥字段（如 secret / access_token / token / proxy）均支持明文字符串，
+# 或写成 { env = "NAME" } 从环境变量读取。
+# 注意：使用 { env = "NAME" } 时该环境变量必须已定义（设为空字符串表示不启用可选密钥）。
+#
+# 四种 OB11 下游传输默认全部禁用：
+#   [http]、[forward_ws]、[[reverse_ws]]、[[http_post]]
+# 按需取消下方对应段落的注释，或在 Web 管理面板中开启。
 
-# ---- OB11 通用设置，必须放在任何表之前 ----
-self_id = 10000                            # 机器人虚拟 QQ 号（正整数），上报给下游 OB11 的 self_id
-access_token = { env = "QBRIDGE_TOKEN" }   # OB11 鉴权密钥；留空、对应环境变量为空或删除表示不鉴权
+# ---- OB11 通用设置（必须放在任何 [表] 之前）----
+self_id = 10000                            # 机器人虚拟 QQ 号（正整数），作为下游 OB11 的 self_id
+access_token = { env = "QBRIDGE_TOKEN" }   # OB11 鉴权密钥；删除、留空或将环境变量设为空字符串表示不鉴权
 message_format = "array"                   # 事件消息格式：array（消息段数组）| string（CQ 码字符串）
-heartbeat_ms = 15000                       # 心跳事件间隔（毫秒）；0 表示关闭
+heartbeat_ms = 15000                       # 心跳间隔（毫秒）；0 表示关闭
 
 # ---- HTTP API（默认禁用）----
 # [http]
-# bind = "127.0.0.1:5700"                  # HTTP API 监听地址；容器部署需改为 0.0.0.0:5700
+# bind = "127.0.0.1:5700"                  # 监听地址；容器部署需改为 0.0.0.0:5700
 
 # ---- 正向 WebSocket（默认禁用）----
 # 提供 /（通用）、/api（仅动作）、/event（仅事件）端点。
-# bind 省略时与 [http] 共用监听地址；没有 [http] 时默认 127.0.0.1:5700。
+# 省略 bind 时与 [http] 共用监听地址；未启用 [http] 时默认 127.0.0.1:5700。
 # [forward_ws]
 # bind = "127.0.0.1:5700"                  # 可选独立监听地址；容器部署需改为 0.0.0.0:5700
 
-# ---- 反向 WebSocket（默认禁用，可以配置多条）----
+# ---- 反向 WebSocket（默认禁用，可配置多条）----
 # [[reverse_ws]]
 # url = "ws://127.0.0.1:6700/onebot/v11/ws" # 下游反向 WS 地址（ws:// 或 wss://）
 # role = "universal"                        # 连接角色：universal（通用）| api（仅动作）| event（仅事件）
 # reconnect_ms = 3000                       # 断线重连间隔（毫秒）
 
-# ---- HTTP POST 上报（默认禁用，可以配置多条）----
+# ---- HTTP POST 上报（默认禁用，可配置多条）----
 # [[http_post]]
 # url = "http://127.0.0.1:5701/"           # 事件上报地址（http:// 或 https://）
-# secret = { env = "QBRIDGE_POST_SECRET" } # HMAC-SHA1 签名密钥；留空或删除以关闭 X-Signature
-# timeout_ms = 5000                        # 单次上报请求超时时间（毫秒）
+# secret = { env = "QBRIDGE_POST_SECRET" } # HMAC-SHA1 签名密钥；删除、留空或变量为空以关闭 X-Signature
+# timeout_ms = 5000                        # 单次上报超时时间（毫秒）
 
 # ---- QQ 官方账号 ----
 [qq]
 app_id = "123456"                          # QQ 开放平台机器人 AppID
-group_member_mentions = true               # 允许 OB11 at 段以 Markdown 提及指定群成员（默认开启）
-prepend_self_mention_on_group_at = false   # 为 GROUP_AT_MESSAGE_CREATE 补 @机器人 和空格，有引用时补在引用之后
-secret = { env = "QBRIDGE_QQ_SECRET" }     # QQ 开放平台机器人 AppSecret
+secret = { env = "QBRIDGE_QQ_SECRET" }     # QQ 开放平台机器人 AppSecret（必填）
 source = "gateway"                         # 事件接收方式：gateway（WebSocket）| webhook（HTTP 回调）
 intents = ["group_and_c2c", "group_member", "interaction"] # 仅 gateway 使用；可选：group_and_c2c、group_member、interaction
-# 仅 gateway 使用："auto"（通过 /gateway/bot 自动分片）、总分片数 N 或单分片 [id, count]
-shards = "auto"
+shards = "auto"                            # 仅 gateway 使用："auto"（自动分片）、总分片数 N 或单分片 [id, count]
+group_member_mentions = true               # 允许 OB11 at 段以 Markdown 提及指定群成员（默认开启）
+prepend_self_mention_on_group_at = false   # 为 GROUP_AT_MESSAGE_CREATE 在正文前补 @机器人 和空格（有引用时补在引用后）
 
-# source = "webhook" 时必须配置。
-[qq.webhook]
-bind = "127.0.0.1:8080"                    # Webhook 监听地址；容器部署需改为 0.0.0.0:8080
-path = "/qq/webhook"                       # Webhook 回调路径，必须以 / 开头且不超过 128 字节
+# 仅 source = "webhook" 时必须配置：
+# [qq.webhook]
+# bind = "127.0.0.1:8080"                  # Webhook 监听地址；容器部署需改为 0.0.0.0:8080
+# path = "/qq/webhook"                     # Webhook 回调路径，必须以 / 开头且不超过 128 字节
 
-# ---- 图片下载（可选，默认直连。回环和私网 IP 始终直连）----
+# ---- 图片下载（可选；默认直连，回环、私网 IP 和 localhost 始终直连）----
 # [image_download]
-# force_upload_domains = ["example.com", "*.example.org"] # 在 Markdown 中转存这些域名的图片
-# memory_budget_mib = 512                  # 所有在用的远程图片正文共享此内存预算
+# force_upload_domains = ["example.com", "*.example.org"] # 在 Markdown 中强制转存这些域名的图片为 QQ 素材
+# memory_budget_mib = 512                  # 并发下载的远程图片共享内存预算（MiB）
+# 支持 http://、https://、socks5://、socks5h://（可带 user:pass@ 认证），也支持 { env = "QBRIDGE_IMAGE_DOWNLOAD_PROXY" }
 # proxy = "http://127.0.0.1:7890"
-# proxy = "https://proxy.example.com:8443"
-# proxy = "socks5://127.0.0.1:1080"
-# proxy = "socks5h://127.0.0.1:1080"        # 由代理解析域名
-# proxy = "http://proxy-user:proxy-password@127.0.0.1:7890" # HTTP 代理认证
-# proxy = "socks5h://proxy-user:proxy-password@127.0.0.1:1080" # SOCKS5 代理认证
-# proxy = { env = "QBRIDGE_IMAGE_DOWNLOAD_PROXY" } # 从环境变量读取代理 URL
 
-# ---- 本地 ID ----
-# hash 按应用、身份类型和 OpenID 计算编号；sequence 递增分配编号。self_id 为机器人保留。
-# 修改 mode / salt / bits 后，请删除 [storage].path 指向的数据库并重建。
-# 同一个数据库混用 hash 和 sequence 会导致 ID 不一致或碰撞。
+# ---- 身份映射 ----
+# hash 按应用、身份类型和 OpenID 计算确定性编号；sequence 递增分配编号。self_id 始终保留给机器人。
+# 数据库会锁定 mode / salt / bits，配置与已有数据库不一致时服务将拒绝启动。
+# 如需修改，请备份原库并更换 [storage].path（或停服删除原库重建），自定义映射会从 mapping_file 恢复。
 [identity]
-mode = "hash"                              # 自动 ID 生成方式：hash | sequence
+mode = "hash"                              # 自动 ID 模式：hash | sequence
 salt = "qbridge"                           # 哈希盐值（非空），仅 hash 模式使用
 bits = 52                                  # 哈希 ID 位宽（1~63）；默认 52 以兼容 JS 安全整数
-mapping_file = "data/mappings.toml"        # 自定义群号/QQ号独立持久化文件；手动修改后需重启（或 set_restart）生效
+mapping_file = "data/mappings.toml"        # 自定义群号/QQ 号持久化文件；手动编辑后需重启（或 set_restart）生效
 
-# 身份映射指令默认关闭，名称可自定义。
-# 权限规则：admin_openids 中的管理员可操作群、自己和他人；
-# 非管理员（含 admin_openids 为空时）默认全部拒绝，开启 allow_self_mapping 后仅允许查询、绑定或解绑自己。
+# 内置身份映射指令（默认关闭，指令名可自定义）。
+# 权限：admin_openids 中的管理员可操作群、自己和他人；
+# 非管理员（含 admin_openids 为空时）默认全部拒绝，开启 allow_self_mapping 后允许自助查询、绑定或解绑自己。
 [identity.commands]
-get_openid = false                            # 群聊：群 / me / @成员；私聊：当前用户（已绑定映射时同时输出真实号码）
+get_openid = false                            # 群聊：群 / me / @成员；私聊：当前用户（已绑定映射时同时显示真实号码）
 get_openid_command = "/getopenid"             # 查询 OpenID 指令名（不能含空格，不能与绑定指令重名）
 register_mapping = false                      # 群聊：<群号> / me <QQ号> / @成员 <QQ号> / unbind [me|@成员]；私聊：<QQ号> / unbind
 register_mapping_command = "/registermapping" # 绑定/解绑映射指令名（不能含空格）
-allow_self_mapping = false                    # 允许非管理员自助查询、绑定或解绑自己（仍不能操作群或他人）
+allow_self_mapping = false                    # 允许非管理员自助查询、绑定或解绑自己（不能操作群或他人）
 admin_openids = []                            # 管理员 OpenID 列表（支持 member_openid、user_openid、union_openid）
 
 # ---- 存储 ----
 [storage]
-path = "data/qbridge.sqlite"               # SQLite 数据库，保存映射、缓存、会话及待处理事件
+path = "data/qbridge.sqlite"               # SQLite 数据库路径，保存映射、缓存、会话与待处理事件
 
 # ---- 限流与体积上限 ----
 [limits]
 max_body_bytes = 67108864                  # HTTP API 请求体大小上限（字节，默认 64 MiB）
 max_ws_bytes = 67108864                    # WebSocket 消息与单帧大小上限（字节，默认 64 MiB）
-queue_capacity = 256                       # Webhook 待处理事件上限，也是事件广播、HTTP POST 和动作队列各自的内存容量上限
+queue_capacity = 256                       # Webhook 待处理事件上限，及事件广播、HTTP POST 与动作队列各自的内存容量
 rate_limit_ms = 500                        # _rate_limited 动作执行间隔（毫秒）
 
 # ---- 缓存策略 ----
 [cache]
-inbound_ttl_secs = 3600                    # 入站消息缓存时长（秒），不改变 QQ 被动回复窗口
+inbound_ttl_secs = 3600                    # 入站消息缓存时长（秒），不影响 QQ 被动回复窗口
 sent_ttl_secs = 3600                       # 机器人发出消息缓存时长（秒）
-profile_ttl_secs = 600                     # 群成员资料缓存时长（秒）
+profile_ttl_secs = 600                     # 用户及群成员资料缓存时长（秒）
 stream_ttl_secs = 300                      # 单聊流式消息会话空闲超时（秒）
 cleanup_interval_secs = 60                 # 定期清理过期缓存间隔（秒）
-image_url_ttl_secs = 604800                # URL 对应的宽高和内容摘要缓存时长（秒）
-media_image_sync_interval_secs = 43200     # QQ 素材清单同步间隔（秒），启动时立即同步
+image_url_ttl_secs = 604800                # 远程图片 URL 的宽高与内容摘要缓存时长（秒，默认 7 天）
+media_image_sync_interval_secs = 43200     # QQ 素材清单同步间隔（秒，默认 12 小时），启动时立即同步
 
 # ---- 日志 ----
 [logging]
-level = "info"                            # off | error | warn | info | debug | trace，默认 info
+level = "info"                             # off | error | warn | info | debug | trace
 
 [logging.file]
-enabled = true                            # 同时写入控制台和文件
-directory = "data/logs"                   # 日志目录
-rotation = "daily"                        # daily 按天 | hourly 按小时（UTC）
-max_files = 7                             # 保留文件数（含当前文件）
+enabled = true                             # 是否写入日志文件（关闭时仅输出到控制台）
+directory = "data/logs"                    # 日志目录
+rotation = "daily"                         # 日志切分周期：daily（按天）| hourly（按小时，UTC）
+max_files = 7                              # 保留日志文件数（含当前文件）
 
 # ---- Web 管理面板（可选）----
-# 配置文件不存在时，QBridge 会自动进入 Web 初始化模式（监听 QBRIDGE_WEB_BIND 或 127.0.0.1:5780）。
+# 找不到配置文件时，QBridge 会自动进入 Web 初始化模式（监听 QBRIDGE_WEB_BIND 或 127.0.0.1:5780）。
 # 省略整个 [web] 段时默认关闭（可用环境变量 QBRIDGE_WEB_ENABLED=true 开启）。
 # [web]
 # enabled = true                           # 是否启用 Web 管理面板
 # bind = "127.0.0.1:5780"                  # 面板监听地址；容器部署需改为 0.0.0.0:5780
-# token = { env = "QBRIDGE_WEB_TOKEN" }    # 面板密码；留空或省略时读取 QBRIDGE_WEB_TOKEN，均未设置则随机生成
+# token = { env = "QBRIDGE_WEB_TOKEN" }    # 面板密码；省略本行或写 "" 时自动回退读取 QBRIDGE_WEB_TOKEN（仍未设置则随机生成）；使用 { env = "..." } 时该变量必须已定义
