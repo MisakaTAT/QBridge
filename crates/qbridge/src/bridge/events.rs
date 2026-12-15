@@ -242,6 +242,10 @@ async fn translate_message(
     envelope: Arc<Envelope>,
     outbox: Option<&crate::store::Outbox>,
 ) -> Result<Option<Event>, EventError> {
+    if envelope.raw_message.is_none() {
+        return Err(EventError::Invalid("QQ message omitted raw payload".into()));
+    }
+    validate_inbound_dispatch(&envelope.dispatch)?;
     let bot_mention_id = match &envelope.dispatch {
         Dispatch::GroupAtMessage(_) | Dispatch::GroupMessage(_) => bridge.state.bot_id().await,
         _ => None,
@@ -308,6 +312,37 @@ async fn translate_message(
         tracing::debug!("duplicate QQ message was ignored");
     }
     Ok(event)
+}
+
+fn validate_inbound_dispatch(dispatch: &Dispatch) -> Result<(), EventError> {
+    match dispatch {
+        Dispatch::C2cMessage(message) => {
+            let openid = message
+                .author
+                .user_openid()
+                .ok_or("C2C message author has no user_openid")?;
+            UserOpenId::new(openid).map_err(|_| "invalid C2C sender OpenID")?;
+            message_time(&message.id, &message.timestamp)?;
+            let mut segments = Vec::new();
+            append_attachments(&mut segments, &message.attachments)?;
+            Ok(())
+        }
+        Dispatch::GroupAtMessage(message) | Dispatch::GroupMessage(message) => {
+            GroupOpenId::new(message.group_openid.as_str()).map_err(|_| "invalid group OpenID")?;
+            let member = message
+                .author
+                .member_openid()
+                .ok_or("group message author has no member_openid")?;
+            MemberOpenId::new(member).map_err(|_| "invalid group member OpenID")?;
+            message_time(&message.id, &message.timestamp)?;
+            let mut segments = Vec::new();
+            append_attachments(&mut segments, &message.attachments)?;
+            Ok(())
+        }
+        _ => Err(EventError::Invalid(
+            "unsupported QQ message dispatch".into(),
+        )),
+    }
 }
 
 pub(super) struct InboundRenderOptions {

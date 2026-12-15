@@ -35,18 +35,20 @@ pub(super) async fn run(
 ) -> Result<Outcome, AppError> {
     let mut runtime = Runtime::start(config, endpoints, web_manager).await?;
     let outcome = runtime.wait(stop, web_reload_rx).await;
-    web_manager
-        .set_runtime(RuntimeState::Setup { last_error: None })
-        .await;
     runtime.hub.publish_lifecycle(LifecycleType::Disable);
     tokio::time::sleep(Duration::from_millis(100)).await;
     runtime.stop().await;
+    let last_error = outcome.as_ref().err().map(ToString::to_string);
+    web_manager
+        .set_runtime(RuntimeState::Setup { last_error })
+        .await;
     outcome
 }
 
 struct Runtime {
     bridge: Arc<Bridge>,
     hub: Arc<Hub>,
+    store: Store,
     cancel: CancellationToken,
     tasks: JoinSet<io::Result<()>>,
     restart_rx: mpsc::Receiver<u64>,
@@ -157,6 +159,7 @@ impl Runtime {
         let mut runtime = Self {
             bridge,
             hub,
+            store: store.clone(),
             cancel: CancellationToken::new(),
             tasks: JoinSet::new(),
             restart_rx,
@@ -262,7 +265,13 @@ impl Runtime {
                 tokio::select! {
                     biased;
                     _ = cancel.cancelled() => break,
-                    _ = ticker.tick() => { let _ = bridge.sync_image_materials().await; }
+                    _ = ticker.tick() => {
+                        tokio::select! {
+                            biased;
+                            _ = cancel.cancelled() => break,
+                            _ = bridge.sync_image_materials() => {}
+                        }
+                    }
                 }
             }
             Ok(())
@@ -304,6 +313,11 @@ impl Runtime {
         {
             tracing::warn!("timed out waiting for tasks to stop; aborting remaining tasks");
             let _ = tokio::time::timeout(Duration::from_secs(1), self.tasks.shutdown()).await;
+        }
+        if let Ok(Err(error)) =
+            tokio::time::timeout(Duration::from_secs(2), self.store.flush()).await
+        {
+            tracing::warn!(reason = %error, "failed to flush SQLite writer on shutdown");
         }
     }
 
@@ -374,6 +388,7 @@ async fn bind_webhook(
 
 async fn sync_webhook_profile(bridge: Arc<Bridge>, cancel: CancellationToken) {
     let mut delay = Duration::from_secs(1);
+    let mut warned = false;
     loop {
         let result = tokio::select! {
             biased;
@@ -383,7 +398,19 @@ async fn sync_webhook_profile(bridge: Arc<Bridge>, cancel: CancellationToken) {
         match result {
             Ok(_) => return,
             Err(error) => {
-                tracing::debug!(reason = %error.log_detail(), "could not sync Webhook bot profile")
+                let auth_error = matches!(error, ActionError::Platform(qbridge_qq::Error::Auth(_)));
+                if auth_error || !warned {
+                    warned = true;
+                    tracing::warn!(
+                        reason = %error.log_detail(),
+                        "could not sync Webhook bot profile"
+                    );
+                } else {
+                    tracing::debug!(
+                        reason = %error.log_detail(),
+                        "could not sync Webhook bot profile"
+                    );
+                }
             }
         }
         tokio::select! {
@@ -414,6 +441,8 @@ impl ResolvedHttpPost {
         }
     }
 }
+
+const MAX_RESTART_DELAY_MS: u64 = 60_000;
 
 struct AppHandler {
     bridge: Arc<Bridge>,
@@ -446,6 +475,11 @@ impl Handler for AppHandler {
     async fn call(&self, call: Call, context: CallContext) -> Result<ActionOutcome, ActionError> {
         match call.action {
             Action::SetRestart(request) => {
+                if request.delay > MAX_RESTART_DELAY_MS {
+                    return Err(ActionError::BadParam(format!(
+                        "restart delay must be at most {MAX_RESTART_DELAY_MS} ms"
+                    )));
+                }
                 self.restart
                     .try_send(request.delay)
                     .map_err(|_| ActionError::ShuttingDown)?;

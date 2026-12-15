@@ -27,6 +27,13 @@ struct ActiveWeb {
     task: tokio::task::JoinHandle<()>,
 }
 
+impl Drop for ActiveWeb {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+        self.task.abort();
+    }
+}
+
 pub(super) struct WebManager {
     config: ConfigController,
     fallback_token: String,
@@ -84,6 +91,7 @@ impl WebManager {
 
         if let Some(active) = &self.active
             && active.bind == web_cfg.bind
+            && !active.task.is_finished()
         {
             let _guard = self.config.lock().await;
             if !init_mode && let Some(token) = configured_token {
@@ -95,16 +103,10 @@ impl WebManager {
             return Ok(());
         }
 
-        let prev = match &self.active {
-            Some(active) => Some((
-                active.bind,
-                active.actual_bind,
-                active.state.clone(),
-                active.state.token().await,
-                active.state.must_change_password(),
-            )),
-            None => None,
-        };
+        let prev = self
+            .active
+            .as_ref()
+            .map(|active| (active.bind, active.actual_bind, active.state.clone()));
 
         // 先尝试绑定新监听地址再停掉旧监听，避免端口冲突或非法地址把正在工作的 Web 面板一起停掉。
         // 若同端口不同 IP（例如 127.0.0.1:8080 ↔ 0.0.0.0:8080）触发 AddrInUse，先停旧监听再重试；
@@ -116,7 +118,7 @@ impl WebManager {
             }
             Err(error)
                 if error.kind() == std::io::ErrorKind::AddrInUse
-                    && prev.as_ref().is_some_and(|(_, actual_bind, _, _, _)| {
+                    && prev.as_ref().is_some_and(|(_, actual_bind, _)| {
                         actual_bind.port() == web_cfg.bind.port()
                     }) =>
             {
@@ -124,7 +126,7 @@ impl WebManager {
                 match TcpListener::bind(web_cfg.bind).await {
                     Ok(listener) => listener,
                     Err(retry_err) => {
-                        if let Some((prev_bind, prev_actual, prev_state, _, _)) = prev
+                        if let Some((prev_bind, prev_actual, prev_state)) = prev
                             && let Ok(restored) = TcpListener::bind(prev_actual).await
                         {
                             self.spawn_active(prev_bind, prev_actual, prev_state, restored);
@@ -137,10 +139,15 @@ impl WebManager {
         };
         let actual_bind = listener.local_addr()?;
 
-        let (prev_token, prev_must_change) = match prev {
-            Some((_, _, _, token, must_change)) => (Some(token), Some(must_change)),
-            None => (None, None),
+        let (prev_token, prev_must_change, prev_persist) = match prev {
+            Some((_, _, prev_state)) => (
+                Some(prev_state.token().await),
+                Some(prev_state.must_change_password()),
+                Some(prev_state.persist_session_token()),
+            ),
+            None => (None, None, None),
         };
+        let has_configured_token = configured_token.is_some();
         let token = if init_mode {
             prev_token
                 .or(configured_token)
@@ -150,8 +157,19 @@ impl WebManager {
                 .or(prev_token)
                 .unwrap_or_else(|| self.fallback_token.clone())
         };
-        let must_change_password = prev_must_change.unwrap_or(init_mode);
-        let persist_session_token = init_mode || auto_generated;
+        let using_generated = auto_generated && token == self.fallback_token;
+        let must_change_password = if !init_mode && has_configured_token {
+            false
+        } else if using_generated {
+            true
+        } else {
+            prev_must_change.unwrap_or(init_mode)
+        };
+        let persist_session_token = if !init_mode && has_configured_token {
+            false
+        } else {
+            prev_persist.unwrap_or(init_mode)
+        };
         let mode = if init_mode {
             "First-run setup"
         } else if matches!(
@@ -221,7 +239,9 @@ impl WebManager {
     }
 
     pub(super) fn is_active(&self) -> bool {
-        self.active.is_some()
+        self.active
+            .as_ref()
+            .is_some_and(|active| !active.task.is_finished())
     }
 
     pub(super) async fn set_runtime(&self, runtime: RuntimeState) {
@@ -243,7 +263,7 @@ impl WebManager {
                 .is_err()
             {
                 active.task.abort();
-                let _ = active.task.await;
+                let _ = (&mut active.task).await;
             }
         }
     }

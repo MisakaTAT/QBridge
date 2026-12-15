@@ -50,13 +50,30 @@ impl EventSource {
                 .next_dispatch()
                 .await
                 .map(|(event, ack)| (event, Acknowledgement::Gateway(ack)))),
-            Self::Webhook(server, inbox) => tokio::select! {
-                _ = server.stopped() => Ok(None),
-                item = inbox.next() => {
-                    let (event, id) = item.map_err(io::Error::other)?;
-                    Ok(Some((event, Acknowledgement::Webhook(id))))
+            Self::Webhook(server, inbox) => {
+                let mut attempt = 0u32;
+                loop {
+                    let result = tokio::select! {
+                        _ = server.stopped() => return Ok(None),
+                        item = inbox.next() => item,
+                    };
+                    match result {
+                        Ok((event, id)) => {
+                            return Ok(Some((event, Acknowledgement::Webhook(id))));
+                        }
+                        Err(reason @ StoreError::Database(_)) if attempt < 4 => {
+                            tracing::warn!(
+                                %reason,
+                                attempt,
+                                "retrying webhook inbox read after database error"
+                            );
+                            tokio::time::sleep(Duration::from_millis(100 << attempt)).await;
+                            attempt += 1;
+                        }
+                        Err(error) => return Err(io::Error::other(error)),
+                    }
                 }
-            },
+            }
         }
     }
 
@@ -67,7 +84,23 @@ impl EventSource {
             (Self::Gateway(_), Acknowledgement::Gateway(Some(ack))) => ack.acknowledge().await,
             (Self::Gateway(_), Acknowledgement::Gateway(None)) => {}
             (Self::Webhook(_, inbox), Acknowledgement::Webhook(id)) => {
-                inbox.complete(id).await.map_err(io::Error::other)?
+                let mut attempt = 0u32;
+                loop {
+                    match inbox.complete(id).await {
+                        Ok(()) => break,
+                        Err(reason @ StoreError::Database(_)) if attempt < 4 => {
+                            tracing::warn!(
+                                inbox_id = id,
+                                %reason,
+                                attempt,
+                                "retrying webhook inbox completion after database error"
+                            );
+                            tokio::time::sleep(Duration::from_millis(100 << attempt)).await;
+                            attempt += 1;
+                        }
+                        Err(error) => return Err(io::Error::other(error)),
+                    }
+                }
             }
             _ => unreachable!("event source changed during dispatch"),
         }
@@ -127,7 +160,12 @@ async fn prepare_with_retry(
             Err(
                 reason @ (events::EventError::Invalid(_)
                 | events::EventError::Storage(
-                    StoreError::InvalidContent | StoreError::InvalidConfig,
+                    StoreError::InvalidContent
+                    | StoreError::InvalidConfig
+                    | StoreError::SelfIdConflict(_)
+                    | StoreError::IdentityCollision
+                    | StoreError::IdExhausted
+                    | StoreError::Json(_),
                 )),
             ) => {
                 tracing::warn!(%reason, "invalid QQ event skipped");
@@ -156,9 +194,21 @@ pub(super) async fn pump(
     let mut replies = JoinSet::new();
     let mut open = true;
     loop {
-        while window.front().is_some_and(Entry::done) {
-            if let Some(entry) = window.pop_front() {
-                source.acknowledge(entry.acknowledgement).await?;
+        if matches!(source, EventSource::Webhook(_, _)) {
+            let mut index = 0;
+            while index < window.len() {
+                if window[index].done() {
+                    let entry = window.remove(index).expect("checked index");
+                    source.acknowledge(entry.acknowledgement).await?;
+                } else {
+                    index += 1;
+                }
+            }
+        } else {
+            while window.front().is_some_and(Entry::done) {
+                if let Some(entry) = window.pop_front() {
+                    source.acknowledge(entry.acknowledgement).await?;
+                }
             }
         }
         if let Some(index) = next_ready(&window) {

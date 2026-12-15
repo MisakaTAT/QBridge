@@ -846,10 +846,10 @@ impl Config {
             ));
         }
         if let Some(webhook) = &self.qq.webhook
-            && (!webhook.path.starts_with('/') || webhook.path.len() > 128)
+            && !qbridge_qq::webhook::is_valid_path(&webhook.path)
         {
             return Err(Error::Invalid(
-                "qq.webhook.path must start with '/' and be at most 128 bytes".into(),
+                "qq.webhook.path must start with '/', be at most 128 bytes, and contain no query, fragment, braces, or whitespace".into(),
             ));
         }
         if self.self_id <= 0 {

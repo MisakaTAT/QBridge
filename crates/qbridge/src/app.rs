@@ -109,10 +109,9 @@ async fn run_inner(
         if stop.as_ref().is_some_and(CancellationToken::is_cancelled) {
             break Ok(());
         }
-        while reload_rx.try_recv().is_ok() {}
-
         let resolved = {
             let _guard = web_manager.lock_config_write().await;
+            while reload_rx.try_recv().is_ok() {}
             let result = load_resolved(&config_path);
             if let (Ok(config), Some(logging)) = (&result, &logging)
                 && let Err(error) = logging.configure(&config.logging)
@@ -150,8 +149,12 @@ async fn run_inner(
                             match wait_for_setup_reload(&mut reload_rx, stop.as_ref()).await {
                                 Outcome::Stop => break Ok(()),
                                 Outcome::Restart(delay) => {
-                                    if sleep_or_stop(Duration::from_millis(delay), stop.as_ref())
-                                        .await
+                                    if sleep_or_stop(
+                                        Duration::from_millis(delay),
+                                        stop.as_ref(),
+                                        &mut reload_rx,
+                                    )
+                                    .await
                                     {
                                         break Ok(());
                                     }
@@ -178,7 +181,13 @@ async fn run_inner(
                     Ok(Outcome::Restart(delay)) => {
                         last_error = None;
                         tracing::info!(delay_ms = delay, "restarting QBridge in process");
-                        if sleep_or_stop(Duration::from_millis(delay), stop.as_ref()).await {
+                        if sleep_or_stop(
+                            Duration::from_millis(delay),
+                            stop.as_ref(),
+                            &mut reload_rx,
+                        )
+                        .await
+                        {
                             break Ok(());
                         }
                     }
@@ -197,8 +206,12 @@ async fn run_inner(
                             match wait_for_setup_reload(&mut reload_rx, stop.as_ref()).await {
                                 Outcome::Stop => break Ok(()),
                                 Outcome::Restart(delay) => {
-                                    if sleep_or_stop(Duration::from_millis(delay), stop.as_ref())
-                                        .await
+                                    if sleep_or_stop(
+                                        Duration::from_millis(delay),
+                                        stop.as_ref(),
+                                        &mut reload_rx,
+                                    )
+                                    .await
                                     {
                                         break Ok(());
                                     }
@@ -249,7 +262,13 @@ async fn run_inner(
                 match wait_for_setup_reload(&mut reload_rx, stop.as_ref()).await {
                     Outcome::Stop => break Ok(()),
                     Outcome::Restart(delay) => {
-                        if sleep_or_stop(Duration::from_millis(delay), stop.as_ref()).await {
+                        if sleep_or_stop(
+                            Duration::from_millis(delay),
+                            stop.as_ref(),
+                            &mut reload_rx,
+                        )
+                        .await
+                        {
                             break Ok(());
                         }
                     }
@@ -288,12 +307,17 @@ async fn wait_for_setup_reload(
     }
 }
 
-async fn sleep_or_stop(duration: Duration, stop: Option<&CancellationToken>) -> bool {
+async fn sleep_or_stop(
+    duration: Duration,
+    stop: Option<&CancellationToken>,
+    reload_rx: &mut mpsc::Receiver<u64>,
+) -> bool {
     if duration.is_zero() {
         return stop.is_some_and(CancellationToken::is_cancelled);
     }
     tokio::select! {
         _ = tokio::time::sleep(duration) => false,
+        _ = reload_rx.recv() => false,
         _ = shutdown_signal() => true,
         _ = wait_for_stop(stop) => true,
     }
