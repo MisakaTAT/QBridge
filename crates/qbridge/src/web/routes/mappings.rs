@@ -7,7 +7,7 @@ use super::super::{
 };
 use crate::{
     mappings::{Binding, EditError, MappingSummary, Removal},
-    store::{IdentityError, IdentityKind, KnownIdentity},
+    store::{IdentityError, IdentityKind, KnownIdentity, MappingError},
 };
 use axum::{
     Json,
@@ -148,13 +148,14 @@ async fn upsert_mapping(state: WebState, request: MappingUpsertRequest) -> WebRe
         .bind(kind, openid, request.id)
         .await
         .map_err(|error| match error {
-            EditError::Identity(IdentityError::Conflict) => {
+            EditError::Identity(IdentityError::Conflict)
+            | EditError::File(MappingError::Duplicate(_, _)) => {
                 WebError::conflict("目标 ID 已被其他实体占用")
             }
             EditError::Identity(IdentityError::InvalidMapping) => {
                 WebError::bad_request("OpenID 或目标 ID 无效")
             }
-            EditError::InvalidTarget { .. } | EditError::File(_) => {
+            EditError::InvalidTarget { .. } | EditError::File(MappingError::Invalid(_)) => {
                 WebError::bad_request(error.to_string())
             }
             other => WebError::internal(other),
@@ -194,6 +195,7 @@ async fn remove_mapping(state: WebState, request: MappingDeleteRequest) -> WebRe
             EditError::Identity(IdentityError::InvalidMapping) => {
                 WebError::bad_request("OpenID 无效")
             }
+            EditError::File(MappingError::Invalid(_)) => WebError::bad_request(error.to_string()),
             other => WebError::internal(other),
         })?;
     match removal {

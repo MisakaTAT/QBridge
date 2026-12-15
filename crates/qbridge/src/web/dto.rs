@@ -26,7 +26,13 @@ pub(super) mod decimal_id {
             Legacy(i64),
         }
         match Id::deserialize(deserializer)? {
-            Id::Decimal(text) => text.parse().map_err(D::Error::custom),
+            Id::Decimal(text) => {
+                let trimmed = text.trim();
+                if trimmed.is_empty() || !trimmed.bytes().all(|byte| byte.is_ascii_digit()) {
+                    return Err(D::Error::custom("ID must be a positive decimal integer"));
+                }
+                trimmed.parse().map_err(D::Error::custom)
+            }
             Id::Legacy(id) => Ok(id),
         }
     }

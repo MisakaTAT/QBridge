@@ -866,3 +866,61 @@ async fn mappings_propagates_mapping_read_error() {
     hub.shutdown();
     server.stop().await;
 }
+
+#[tokio::test]
+async fn rate_limits_failed_auth_sets_security_headers_and_gates_mappings_read() {
+    let dir = TempDir::new("web-hardening");
+    let server = TestServer::start(
+        dir.join("qbridge.toml"),
+        "initial-password",
+        true,
+        true,
+        RuntimeState::Setup { last_error: None },
+    )
+    .await;
+    let client = reqwest::Client::new();
+
+    let index = client.get(server.url("/")).send().await.unwrap();
+    assert_eq!(index.headers()["x-frame-options"], "DENY");
+    assert_eq!(index.headers()["x-content-type-options"], "nosniff");
+    assert_eq!(index.headers()["referrer-policy"], "no-referrer");
+    assert!(index.headers().contains_key("content-security-policy"));
+
+    let gated = client
+        .get(server.url("/api/mappings"))
+        .bearer_auth("initial-password")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(gated.status(), 403);
+    assert_eq!(gated.headers()["cache-control"], "no-store");
+
+    let short_cjk = client
+        .post(server.url("/api/auth/change-password"))
+        .bearer_auth("initial-password")
+        .json(&json!({"new_password": "密码"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(short_cjk.status(), 400);
+
+    for _ in 0..6 {
+        let resp = client
+            .get(server.url("/api/status"))
+            .bearer_auth("wrong-password")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 401);
+    }
+    let throttled = client
+        .get(server.url("/api/status"))
+        .bearer_auth("wrong-password")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(throttled.status(), 429);
+    assert!(throttled.headers().contains_key("retry-after"));
+
+    server.stop().await;
+}

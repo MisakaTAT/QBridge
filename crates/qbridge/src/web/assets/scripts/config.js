@@ -114,6 +114,28 @@ export function createSettings({
       .join("");
   }
 
+  const MAX_I64 = 9223372036854775807n;
+
+  function isPositiveI64(raw) {
+    if (!/^\d+$/.test(raw)) return false;
+    const value = BigInt(raw);
+    return value >= 1n && value <= MAX_I64;
+  }
+
+  function normalizePost(x) {
+    const field = x.secret || { mode: "unset" };
+    return {
+      url: x.url || "",
+      timeout_ms: x.timeout_ms || 5000,
+      source_index: x.source_index ?? null,
+      secretMode: field.mode === "env" ? "env" : "literal",
+      secretConfigured: Boolean(field.mode === "literal" && field.configured),
+      secretCleared: false,
+      secretEnv: field.mode === "env" ? field.env || "" : "",
+      newSecret: "",
+    };
+  }
+
   function renderPosts() {
     const box = $("list-post");
     if (!posts.length) {
@@ -123,23 +145,29 @@ export function createSettings({
     }
     box.innerHTML = posts
       .map((p, i) => {
-        const isEnv = p.secret && p.secret.mode === "env";
-        const kept =
-          p.secret && p.secret.mode === "literal" && p.secret.configured;
-        const ph = isEnv
-          ? `env: ${p.secret.env}`
-          : kept
-            ? "密钥已设置（留空不变）"
-            : "签名密钥（可选）";
+        const isEnv = p.secretMode === "env";
+        const kept = p.secretConfigured && !p.secretCleared;
+        const secretControl = isEnv
+          ? `<input type="text" data-k="secret-env" value="${esc(p.secretEnv || "")}" placeholder="环境变量名（如 QBRIDGE_POST_SECRET）"
+               class="w-full h-9 px-3 rounded-lg border border-stone-300 font-mono text-xs" />
+             <div class="mt-1.5 flex gap-3 text-xs text-stone-500">
+               <button type="button" data-post-act="literal" class="underline hover:text-stone-900 cursor-pointer">改为直接填写</button>
+               <button type="button" data-post-act="clear" class="underline text-red-600 cursor-pointer">清除</button>
+             </div>`
+          : `<input type="password" data-k="secret" value="${esc(p.newSecret || "")}" placeholder="${esc(kept ? "密钥已设置（留空不变）" : "签名密钥（可选）")}" autocomplete="new-password"
+               class="w-full h-9 px-3 rounded-lg border border-stone-300 text-xs" />
+             <div class="mt-1.5 flex gap-3 text-xs text-stone-500">
+               <button type="button" data-post-act="env" class="underline hover:text-stone-900 cursor-pointer">改用环境变量</button>
+               ${kept ? '<button type="button" data-post-act="clear" class="underline text-red-600 cursor-pointer">清除</button>' : ""}
+             </div>`;
         return `
-      <div class="post-item grid sm:grid-cols-12 gap-2 items-center pt-3 border-t border-stone-100" data-i="${i}">
+      <div class="post-item grid sm:grid-cols-12 gap-2 items-start pt-3 border-t border-stone-100" data-i="${i}">
         <input type="text" data-k="url" value="${esc(p.url)}" placeholder="http://127.0.0.1:5701/"
           class="sm:col-span-5 h-9 px-3 rounded-lg border border-stone-300 font-mono text-xs" />
-        <input type="password" data-k="secret" value="${esc(p.newSecret || "")}" placeholder="${esc(ph)}" autocomplete="new-password"
-          class="sm:col-span-4 h-9 px-3 rounded-lg border border-stone-300 text-xs" />
+        <div class="sm:col-span-4">${secretControl}</div>
         <input type="number" min="1" data-k="timeout" value="${esc(p.timeout_ms || 5000)}" title="超时 ms"
           class="sm:col-span-2 h-9 px-2.5 rounded-lg border border-stone-300 font-mono text-xs" />
-        <button type="button" data-del="post" class="sm:col-span-1 text-xs text-red-600 hover:underline cursor-pointer text-right">删除</button>
+        <button type="button" data-del="post" class="sm:col-span-1 h-9 text-xs text-red-600 hover:underline cursor-pointer text-right">删除</button>
       </div>`;
       })
       .join("");
@@ -158,11 +186,37 @@ export function createSettings({
       item.url = el.querySelector('[data-k="url"]').value.trim();
       item.timeout_ms =
         Number(el.querySelector('[data-k="timeout"]').value) || 5000;
-      item.newSecret = el.querySelector('[data-k="secret"]').value;
+      if (item.secretMode === "env") {
+        item.secretEnv =
+          el.querySelector('[data-k="secret-env"]')?.value.trim() || "";
+      } else {
+        item.newSecret = el.querySelector('[data-k="secret"]')?.value || "";
+      }
     });
   }
 
   document.addEventListener("click", (e) => {
+    const postAct = e.target.closest("[data-post-act]");
+    if (postAct) {
+      syncLists();
+      const idx = Number(postAct.closest("[data-i]").dataset.i);
+      const item = posts[idx];
+      const act = postAct.dataset.postAct;
+      if (act === "env") {
+        item.secretMode = "env";
+        item.secretCleared = false;
+      } else if (act === "literal") {
+        item.secretMode = "literal";
+      } else if (act === "clear") {
+        item.secretMode = "literal";
+        item.secretCleared = true;
+        item.secretEnv = "";
+        item.newSecret = "";
+      }
+      renderPosts();
+      markDirty();
+      return;
+    }
     const del = e.target.closest("[data-del]");
     if (!del) return;
     syncLists();
@@ -190,12 +244,14 @@ export function createSettings({
 
   $("btn-add-post").addEventListener("click", () => {
     syncLists();
-    posts.push({
-      url: "http://127.0.0.1:5701/",
-      timeout_ms: 5000,
-      secret: { mode: "unset" },
-      source_index: null,
-    });
+    posts.push(
+      normalizePost({
+        url: "http://127.0.0.1:5701/",
+        timeout_ms: 5000,
+        secret: { mode: "unset" },
+        source_index: null,
+      }),
+    );
     renderPosts();
     markDirty();
   });
@@ -243,7 +299,7 @@ export function createSettings({
     $("f-fws-bind").value = c.forward_ws_bind || "";
 
     rws = (c.reverse_ws || []).map((x) => ({ ...x }));
-    posts = (c.http_post || []).map((x) => ({ ...x, newSecret: "" }));
+    posts = (c.http_post || []).map(normalizePost);
     renderRws();
     renderPosts();
 
@@ -307,9 +363,17 @@ export function createSettings({
       http_post: posts
         .filter((x) => x.url)
         .map((x) => {
-          let secret = x.secret || { mode: "unset" };
-          if (x.newSecret && x.newSecret.trim()) {
+          let secret;
+          if (x.secretMode === "env") {
+            secret = x.secretEnv
+              ? { mode: "env", env: x.secretEnv }
+              : { mode: "unset" };
+          } else if (x.newSecret && x.newSecret.trim()) {
             secret = { mode: "literal", value: x.newSecret, configured: false };
+          } else if (x.secretConfigured && !x.secretCleared) {
+            secret = { mode: "literal", value: "", configured: true };
+          } else {
+            secret = { mode: "unset" };
           }
           return {
             url: x.url,
@@ -410,10 +474,17 @@ export function createSettings({
   );
 
   $("btn-validate").addEventListener("click", async () => {
+    const dto = collectSettings();
+    if (!isPositiveI64(dto.self_id)) {
+      return toast(
+        "校验失败：机器人自身 ID 必须为 1 至 9223372036854775807 的正整数",
+        true,
+      );
+    }
     try {
       await api("/api/config/validate", {
         method: "POST",
-        body: JSON.stringify(collectSettings()),
+        body: JSON.stringify(dto),
       });
       toast("配置校验通过");
     } catch (err) {
@@ -426,6 +497,12 @@ export function createSettings({
   $("btn-save").addEventListener("click", async () => {
     const prevBind = getConfig()?.config?.web?.bind;
     const dto = collectSettings();
+    if (!isPositiveI64(dto.self_id)) {
+      $("savebar-msg").textContent =
+        "保存失败：机器人自身 ID 必须为 1 至 9223372036854775807 的正整数";
+      $("savebar-msg").className = "text-xs text-red-600";
+      return;
+    }
     if (
       !dto.web.enabled &&
       !confirm("关闭 Web 面板后将无法访问此页面，确定继续？")

@@ -174,15 +174,24 @@ export function createMappings({
       }
     });
 
+  const MAX_I64 = 9223372036854775807n;
+
   $("map-form").addEventListener("submit", async (e) => {
     e.preventDefault();
+    const id = $("map-id").value.trim();
+    if (!/^\d+$/.test(id) || BigInt(id) < 1n || BigInt(id) > MAX_I64) {
+      return toast(
+        "目标编号必须为 1 至 9223372036854775807 的正整数",
+        true,
+      );
+    }
     try {
       await api("/api/mappings", {
         method: "POST",
         body: JSON.stringify({
           kind: $("map-kind").value,
           openid: $("map-openid").value.trim(),
-          id: $("map-id").value.trim(),
+          id,
         }),
       });
       $("map-openid").value = "";

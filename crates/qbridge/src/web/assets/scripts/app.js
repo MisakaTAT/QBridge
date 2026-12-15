@@ -483,6 +483,7 @@ import { createMappings } from "./mappings.js";
   function loadError(err) {
     if (err instanceof Unauthorized)
       return toLogin("管理密码无效，请重新登录。");
+    if (!configResp) return toLogin(err.message || "无法连接到 QBridge。");
     showView("app");
     location.hash = "#overview";
     route();
@@ -499,7 +500,9 @@ import { createMappings } from "./mappings.js";
       await loadAll();
       $("login-password").value = "";
     } catch (err) {
-      loadError(err);
+      if (err instanceof Unauthorized)
+        return toLogin("管理密码无效，请重新登录。");
+      toLogin(err.message || "无法连接到 QBridge。");
     }
   });
 

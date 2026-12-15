@@ -89,16 +89,21 @@ async fn persist_log_level(state: WebState, level: LogLevel) -> WebResult {
         .clone()
         .ok_or_else(|| WebError::service_unavailable("日志级别切换不可用"))?;
     let controller = state.config.clone();
-    tokio::task::spawn_blocking(move || -> Result<(), WebError> {
-        let mut config = Config::load(controller.path()).map_err(WebError::internal)?;
-        config.logging.level = level;
-        controller.save(&config).map_err(WebError::internal)?;
+    let persisted = tokio::task::spawn_blocking(move || -> Result<bool, WebError> {
+        let persisted = match Config::load(controller.path()) {
+            Ok(mut config) => {
+                config.logging.level = level;
+                controller.save(&config).map_err(WebError::internal)?;
+                true
+            }
+            Err(_) => false,
+        };
         logging.set_level(level).map_err(WebError::internal)?;
-        Ok(())
+        Ok(persisted)
     })
     .await
     .map_err(WebError::internal)??;
-    Ok(Json(json!({"level": level})))
+    Ok(Json(json!({"level": level, "persisted": persisted})))
 }
 
 pub(in crate::web) async fn restart(State(state): State<WebState>) -> WebResult {

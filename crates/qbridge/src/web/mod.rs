@@ -15,8 +15,11 @@ pub(crate) use auth::try_generate_token;
 use crate::{config::ConfigController, logging::Logging};
 use axum::{
     Router,
+    extract::Request,
     handler::Handler as _,
-    middleware,
+    http::{HeaderName, HeaderValue, header},
+    middleware::{self, Next},
+    response::Response,
     routing::{get, post, put},
 };
 use std::{
@@ -36,11 +39,7 @@ use tokio_util::sync::CancellationToken;
 #[cfg(test)]
 use {
     auth::{ChangePasswordRequest, change_password},
-    axum::{
-        Json,
-        extract::State,
-        http::{HeaderMap, header},
-    },
+    axum::{Json, extract::State, http::HeaderMap},
 };
 
 #[derive(Clone)]
@@ -52,6 +51,7 @@ pub struct WebState {
     persist_session_token: Arc<AtomicBool>,
     runtime: Arc<RwLock<RuntimeState>>,
     logging: Option<Logging>,
+    auth_limiter: Arc<auth::AuthRateLimiter>,
 }
 
 impl WebState {
@@ -90,6 +90,7 @@ impl WebState {
             persist_session_token: Arc::new(AtomicBool::new(persist_session_token)),
             runtime: Arc::new(RwLock::new(runtime)),
             logging: None,
+            auth_limiter: Arc::new(auth::AuthRateLimiter::default()),
         }
     }
 
@@ -118,6 +119,10 @@ impl WebState {
         self.persist_session_token.store(persist, Ordering::Relaxed);
     }
 
+    pub fn persist_session_token(&self) -> bool {
+        self.persist_session_token.load(Ordering::Relaxed)
+    }
+
     pub async fn token(&self) -> String {
         self.token.read().await.clone()
     }
@@ -138,6 +143,16 @@ pub fn router(state: WebState) -> Router {
             "/api/config/validate",
             post(routes::config::validate_config),
         )
+        .route(
+            "/api/mappings",
+            get(routes::mappings::get_mappings)
+                .post(routes::mappings::add_mapping)
+                .delete(routes::mappings::delete_mapping),
+        )
+        .route(
+            "/api/mappings/identities",
+            get(routes::mappings::get_known_identities),
+        )
         .route("/api/logs", get(routes::system::get_logs))
         .route("/api/logs/level", put(routes::system::save_log_level))
         .route("/api/restart", post(routes::system::restart))
@@ -148,18 +163,7 @@ pub fn router(state: WebState) -> Router {
         .route("/api/auth/change-password", post(auth::change_password))
         .route(
             "/api/config",
-            get(routes::config::get_config)
-                .put(routes::config::save_config.layer(password_gate.clone())),
-        )
-        .route(
-            "/api/mappings",
-            get(routes::mappings::get_mappings)
-                .post(routes::mappings::add_mapping.layer(password_gate.clone()))
-                .delete(routes::mappings::delete_mapping.layer(password_gate)),
-        )
-        .route(
-            "/api/mappings/identities",
-            get(routes::mappings::get_known_identities),
+            get(routes::config::get_config).put(routes::config::save_config.layer(password_gate)),
         )
         .merge(password_gated_routes)
         .route_layer(middleware::from_fn_with_state(
@@ -167,7 +171,38 @@ pub fn router(state: WebState) -> Router {
             auth::require_auth,
         ));
 
-    public.merge(authed).with_state(state)
+    public
+        .merge(authed)
+        .layer(middleware::from_fn(security_headers))
+        .with_state(state)
+}
+
+async fn security_headers(request: Request, next: Next) -> Response {
+    let is_api = request.uri().path().starts_with("/api/");
+    let mut response = next.run(request).await;
+    let headers = response.headers_mut();
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    headers.insert(
+        HeaderName::from_static("referrer-policy"),
+        HeaderValue::from_static("no-referrer"),
+    );
+    if is_api {
+        headers
+            .entry(header::CACHE_CONTROL)
+            .or_insert_with(|| HeaderValue::from_static("no-store"));
+    } else {
+        headers.insert(
+            header::CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static(
+                "default-src 'self'; script-src 'self'; style-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'",
+            ),
+        );
+    }
+    response
 }
 
 pub async fn serve(
@@ -186,9 +221,12 @@ pub async fn serve_listener(
 ) -> Result<(), std::io::Error> {
     let bind = listener.local_addr()?;
     tracing::info!(bind = %bind, "QBridge Web UI listening");
-    axum::serve(listener, router(state))
-        .with_graceful_shutdown(async move { cancel.cancelled().await })
-        .await
+    axum::serve(
+        listener,
+        router(state).into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(async move { cancel.cancelled().await })
+    .await
 }
 
 fn reload_pending(state: &WebState) -> bool {

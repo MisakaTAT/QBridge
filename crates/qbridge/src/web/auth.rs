@@ -4,16 +4,99 @@ use super::WebState;
 use crate::config::{Error as ConfigError, Secret, WebConfig};
 use axum::{
     Json,
-    extract::{Request, State},
-    http::{HeaderMap, StatusCode, header},
+    extract::{ConnectInfo, Request, State},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
     middleware::Next,
     response::{IntoResponse, Response},
 };
+use hmac::{Hmac, Mac};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::future::Future;
+use sha1::Sha1;
+use std::{
+    collections::HashMap,
+    future::Future,
+    net::{IpAddr, Ipv4Addr, SocketAddr},
+    sync::{LazyLock, Mutex},
+    time::{Duration, Instant},
+};
 
 const MIN_PASSWORD_LEN: usize = 6;
+const AUTH_FREE_FAILURES: u32 = 5;
+const AUTH_MAX_LOCKOUT_SECS: u64 = 60;
+const AUTH_FAILURE_WINDOW: Duration = Duration::from_secs(300);
+const AUTH_TRACKER_LIMIT: usize = 4096;
+
+static TOKEN_MAC_KEY: LazyLock<[u8; 32]> = LazyLock::new(|| {
+    let mut key = [0u8; 32];
+    getrandom::fill(&mut key).expect("operating system randomness is unavailable");
+    key
+});
+
+struct FailureRecord {
+    failures: u32,
+    blocked_until: Option<Instant>,
+    last_seen: Instant,
+}
+
+#[derive(Default)]
+pub(super) struct AuthRateLimiter {
+    records: Mutex<HashMap<IpAddr, FailureRecord>>,
+}
+
+impl AuthRateLimiter {
+    fn check(&self, ip: IpAddr) -> Result<(), u64> {
+        let now = Instant::now();
+        let mut records = self.records.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(record) = records.get(&ip) {
+            if let Some(until) = record.blocked_until
+                && until > now
+            {
+                let remaining = until.duration_since(now).as_secs().max(1);
+                return Err(remaining);
+            }
+            if now.duration_since(record.last_seen) >= AUTH_FAILURE_WINDOW {
+                records.remove(&ip);
+            }
+        }
+        Ok(())
+    }
+
+    fn record_failure(&self, ip: IpAddr) -> u32 {
+        let now = Instant::now();
+        let mut records = self.records.lock().unwrap_or_else(|e| e.into_inner());
+        if records.len() >= AUTH_TRACKER_LIMIT && !records.contains_key(&ip) {
+            records.retain(|_, record| now.duration_since(record.last_seen) < AUTH_FAILURE_WINDOW);
+            if records.len() >= AUTH_TRACKER_LIMIT
+                && let Some((&oldest_ip, _)) = records.iter().min_by_key(|(_, r)| r.last_seen)
+            {
+                records.remove(&oldest_ip);
+            }
+        }
+        let record = records.entry(ip).or_insert(FailureRecord {
+            failures: 0,
+            blocked_until: None,
+            last_seen: now,
+        });
+        if now.duration_since(record.last_seen) >= AUTH_FAILURE_WINDOW {
+            record.failures = 0;
+            record.blocked_until = None;
+        }
+        record.failures = record.failures.saturating_add(1);
+        record.last_seen = now;
+        if record.failures > AUTH_FREE_FAILURES {
+            let exponent = (record.failures - AUTH_FREE_FAILURES - 1).min(6);
+            let secs = (1u64 << exponent).min(AUTH_MAX_LOCKOUT_SECS);
+            record.blocked_until = Some(now + Duration::from_secs(secs));
+        }
+        record.failures
+    }
+
+    fn record_success(&self, ip: IpAddr) {
+        let mut records = self.records.lock().unwrap_or_else(|e| e.into_inner());
+        records.remove(&ip);
+    }
+}
 
 /// 生成随机初始密码。
 pub fn generate_token() -> String {
@@ -32,14 +115,13 @@ pub(crate) fn try_generate_token() -> Result<String, std::io::Error> {
 }
 
 fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
-    if left.len() != right.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (a, b) in left.iter().zip(right.iter()) {
-        diff |= a ^ b;
-    }
-    diff == 0
+    let key = &*TOKEN_MAC_KEY;
+    let mut left_mac = Hmac::<Sha1>::new_from_slice(key).expect("HMAC accepts 32-byte key");
+    left_mac.update(left);
+    let mut right_mac = Hmac::<Sha1>::new_from_slice(key).expect("HMAC accepts 32-byte key");
+    right_mac.update(right);
+    let right_tag = right_mac.finalize().into_bytes();
+    left_mac.verify_slice(&right_tag).is_ok()
 }
 
 pub(super) struct WebError {
@@ -128,9 +210,32 @@ pub(super) async fn require_auth(
     request: Request,
     next: Next,
 ) -> Response {
+    let peer_ip = request
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|info| info.0.ip())
+        .unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+    if let Err(retry_after) = state.auth_limiter.check(peer_ip) {
+        let mut response = WebError::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "登录尝试过于频繁，请稍后重试",
+        )
+        .into_response();
+        if let Ok(value) = HeaderValue::from_str(&retry_after.to_string()) {
+            response.headers_mut().insert(header::RETRY_AFTER, value);
+        }
+        return response;
+    }
     if let Err(error) = authorize(&state, request.headers()).await {
+        let failures = state.auth_limiter.record_failure(peer_ip);
+        tracing::warn!(
+            peer_ip = %peer_ip,
+            failures,
+            "QBridge Web UI authentication failed"
+        );
         return error.into_response();
     }
+    state.auth_limiter.record_success(peer_ip);
     next.run(request).await
 }
 
@@ -187,7 +292,7 @@ pub(super) async fn change_password(
 
 async fn persist_password(state: WebState, request: ChangePasswordRequest) -> WebResult {
     let new_password = request.new_password.trim().to_owned();
-    if new_password.len() < MIN_PASSWORD_LEN {
+    if new_password.chars().count() < MIN_PASSWORD_LEN {
         return Err(WebError::bad_request(format!(
             "新密码长度至少为 {MIN_PASSWORD_LEN} 位"
         )));
