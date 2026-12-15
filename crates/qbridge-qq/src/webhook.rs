@@ -7,8 +7,8 @@
 use crate::{dispatch::Envelope, error::Error, redact};
 use axum::{
     Json, Router,
-    body::Bytes,
-    extract::{DefaultBodyLimit, State},
+    body::{Bytes, to_bytes},
+    extract::{DefaultBodyLimit, Request, State},
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     routing::post,
@@ -28,15 +28,32 @@ use std::{
     task::{Context, Poll},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-use tokio::{sync::mpsc, task::JoinHandle};
+use tokio::{
+    sync::{Semaphore, mpsc},
+    task::JoinHandle,
+};
 use tokio_util::sync::CancellationToken;
 
 const BODY_LIMIT: usize = 1024 * 1024;
 const VALIDATION_BODY_LIMIT: usize = 4 * 1024;
+const VALIDATION_EVENT_TS_MAX_LEN: usize = 20;
+const VALIDATION_PLAIN_TOKEN_MAX_LEN: usize = 256;
+const MAX_CONCURRENT_REQUESTS: usize = 256;
+const BODY_READ_TIMEOUT: Duration = Duration::from_secs(15);
+const INBOX_ENQUEUE_TIMEOUT: Duration = Duration::from_secs(5);
 const SIGNATURE_MAX_AGE: u64 = 5 * 60;
 const SIGNATURE_MAX_FUTURE: u64 = 30;
 const DEDUP_TTL: Duration = Duration::from_secs(SIGNATURE_MAX_AGE + SIGNATURE_MAX_FUTURE);
 const DEDUP_CAPACITY: usize = 65_536;
+
+/// 校验 Webhook 路径是否合法且可安全注册到路由器。
+pub fn is_valid_path(path: &str) -> bool {
+    path.starts_with('/')
+        && path.len() <= 128
+        && !path.bytes().any(|byte| {
+            byte <= 0x20 || byte == 0x7f || matches!(byte, b'?' | b'#' | b'{' | b'}' | b'\\')
+        })
+}
 
 /// 保存已通过签名验证的事件。新事件保存成功或已按事件 ID 去重时返回 `Ok(())`。
 /// 保存失败时返回 `Err`，Webhook 服务将以 HTTP 503 请求 QQ 重试。
@@ -109,18 +126,16 @@ impl Webhook {
         config: WebhookConfig,
         delivery: Delivery,
     ) -> Result<WebhookListener, Error> {
-        if !config.path.starts_with('/')
-            || config.path.len() > 128
-            || config.path.contains(['?', '#'])
-        {
+        if !is_valid_path(&config.path) {
             return Err(Error::auth(
-                "webhook path must start with '/' and be at most 128 bytes",
+                "webhook path must start with '/', be at most 128 bytes, and contain no query, fragment, braces, or whitespace",
             ));
         }
         let state = WebhookState {
             signing: self.signing.clone(),
             verifying: self.verifying,
             delivery,
+            inflight: Arc::new(Semaphore::new(MAX_CONCURRENT_REQUESTS)),
         };
         let app = Router::new()
             .route(&config.path, post(handle))
@@ -169,11 +184,23 @@ impl WebhookListener {
             "QQ webhook server listening"
         );
         let task = tokio::spawn(async move {
+            struct ShutdownGuard {
+                online: Arc<AtomicBool>,
+                stopped: CancellationToken,
+            }
+            impl Drop for ShutdownGuard {
+                fn drop(&mut self) {
+                    self.online.store(false, Ordering::Release);
+                    self.stopped.cancel();
+                }
+            }
+            let _guard = ShutdownGuard {
+                online: server_online,
+                stopped,
+            };
             let result = axum::serve(listener, app)
                 .with_graceful_shutdown(async move { server_cancel.cancelled().await })
                 .await;
-            server_online.store(false, Ordering::Release);
-            stopped.cancel();
             if let Err(error) = result {
                 tracing::warn!(
                     reason = %redact::text(&error.to_string()),
@@ -260,6 +287,7 @@ struct WebhookState {
     signing: Arc<SigningKey>,
     verifying: VerifyingKey,
     delivery: Delivery,
+    inflight: Arc<Semaphore>,
 }
 
 #[derive(Clone)]
@@ -316,7 +344,41 @@ struct ValidationFields {
     event_ts: Option<String>,
 }
 
-async fn handle(State(state): State<WebhookState>, headers: HeaderMap, body: Bytes) -> Response {
+async fn handle(State(state): State<WebhookState>, request: Request) -> Response {
+    let Ok(_permit) = state.inflight.clone().try_acquire_owned() else {
+        tracing::warn!("QQ webhook rejected request due to concurrency limit");
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"error": "too many concurrent requests"})),
+        )
+            .into_response();
+    };
+    let (parts, body) = request.into_parts();
+    let headers = parts.headers;
+    let body = match tokio::time::timeout(BODY_READ_TIMEOUT, to_bytes(body, BODY_LIMIT)).await {
+        Ok(Ok(bytes)) => bytes,
+        Ok(Err(error)) => {
+            let reason = error.to_string();
+            let status = if reason.contains("length limit exceeded") {
+                StatusCode::PAYLOAD_TOO_LARGE
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            tracing::warn!(
+                reason = %redact::text(&reason),
+                "QQ webhook could not read request body"
+            );
+            return (status, Json(json!({"error": "invalid request body"}))).into_response();
+        }
+        Err(_) => {
+            tracing::warn!("QQ webhook timed out while reading request body");
+            return (
+                StatusCode::REQUEST_TIMEOUT,
+                Json(json!({"error": "request body read timed out"})),
+            )
+                .into_response();
+        }
+    };
     if !headers.contains_key("X-Signature-Ed25519") {
         if body.len() <= VALIDATION_BODY_LIMIT
             && let Ok(validation) = serde_json::from_slice::<CallbackValidation>(&body)
@@ -377,14 +439,24 @@ async fn handle(State(state): State<WebhookState>, headers: HeaderMap, body: Byt
         let (events, seen) = match &state.delivery {
             Delivery::Memory { events, seen } => (events, seen),
             Delivery::Durable(inbox) => {
-                if let Err(reason) = inbox.enqueue(event_id, body).await {
-                    tracing::warn!(
-                        reason,
-                        "QQ webhook persistence failed; asking the platform to retry"
-                    );
-                    return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                match tokio::time::timeout(INBOX_ENQUEUE_TIMEOUT, inbox.enqueue(event_id, body))
+                    .await
+                {
+                    Ok(Ok(())) => return Json(json!({"op": 12})).into_response(),
+                    Ok(Err(reason)) => {
+                        tracing::warn!(
+                            reason,
+                            "QQ webhook persistence failed; asking the platform to retry"
+                        );
+                        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                    }
+                    Err(_) => {
+                        tracing::warn!(
+                            "QQ webhook persistence timed out; asking the platform to retry"
+                        );
+                        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                    }
                 }
-                return Json(json!({"op": 12})).into_response();
             }
         };
         let envelope = Envelope::from_json(&payload).expect("event type checked");
@@ -439,6 +511,20 @@ fn invalid_signature(reason: &str) -> Response {
         .into_response()
 }
 
+fn is_valid_event_ts(event_ts: &str) -> bool {
+    !event_ts.is_empty()
+        && event_ts.len() <= VALIDATION_EVENT_TS_MAX_LEN
+        && event_ts.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+fn is_valid_plain_token(plain_token: &str) -> bool {
+    !plain_token.is_empty()
+        && plain_token.len() <= VALIDATION_PLAIN_TOKEN_MAX_LEN
+        && plain_token.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'+' | b'/' | b'=')
+        })
+}
+
 fn validation_response(
     signing: &SigningKey,
     plain_token: Option<&str>,
@@ -458,6 +544,14 @@ fn validation_response(
         )
             .into_response();
     };
+    if !is_valid_event_ts(event_ts) || !is_valid_plain_token(plain_token) {
+        tracing::warn!("QQ webhook rejected malformed callback validation payload");
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "invalid validation token or timestamp"})),
+        )
+            .into_response();
+    }
     let message = format!("{event_ts}{plain_token}");
     let signature = signing.sign(message.as_bytes());
     Json(json!({

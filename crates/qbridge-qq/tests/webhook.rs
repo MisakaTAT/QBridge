@@ -251,3 +251,55 @@ async fn reports_bind_failure() {
     assert!(message.contains(&address.to_string()));
     assert!(message.contains(&cause.to_string()), "{message}");
 }
+
+#[tokio::test]
+async fn rejects_callback_validation_signing_oracle_and_invalid_paths() {
+    let (_stream, url) = start(4).await;
+    let client = Client::new();
+    let forged_event = friend_add("forged").to_string();
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        .to_string();
+    let oracle = send(
+        &client,
+        &url,
+        &json!({
+            "op": 13,
+            "d": {"plain_token": forged_event, "event_ts": now}
+        }),
+        HeaderMap::new(),
+    )
+    .await;
+    assert_eq!(oracle.status(), 400);
+
+    let bad_ts = send(
+        &client,
+        &url,
+        &json!({
+            "op": 13,
+            "d": {"plain_token": "Arq0D5A61EgUu4OxUvOp", "event_ts": "not-a-ts"}
+        }),
+        HeaderMap::new(),
+    )
+    .await;
+    assert_eq!(bad_ts.status(), 400);
+
+    let webhook = Webhook::new(SECRET).unwrap();
+    for bad_path in ["/qq/{bad", "/qq/{}", "/qq?a=1", "/qq#frag", "/qq path"] {
+        assert!(
+            webhook
+                .serve(
+                    WebhookConfig {
+                        bind: "127.0.0.1:0".parse().unwrap(),
+                        path: bad_path.into(),
+                    },
+                    4,
+                )
+                .await
+                .is_err(),
+            "expected invalid webhook path {bad_path:?} to be rejected"
+        );
+    }
+}

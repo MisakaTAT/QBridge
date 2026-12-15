@@ -13,6 +13,7 @@ async fn closed_event_queue_reports_receiver_loss_and_keeps_event_retryable() {
             events,
             seen: seen.clone(),
         },
+        inflight: Arc::new(Semaphore::new(MAX_CONCURRENT_REQUESTS)),
     };
     let body =
         Bytes::from_static(br#"{"op":0,"t":"FRIEND_ADD","id":"one","d":{"openid":"dummy"}}"#);
@@ -30,7 +31,9 @@ async fn closed_event_queue_reports_receiver_loss_and_keeps_event_retryable() {
         "X-Signature-Ed25519",
         hex_encode(&signature.to_bytes()).parse().unwrap(),
     );
-    let response = handle(State(state), headers, body).await;
+    let mut request = Request::new(axum::body::Body::from(body));
+    *request.headers_mut() = headers;
+    let response = handle(State(state), request).await;
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
     let response = axum::body::to_bytes(response.into_body(), 256)
         .await

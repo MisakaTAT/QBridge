@@ -141,8 +141,13 @@ impl GatewayStream {
     /// 停止 Gateway 事件流并等待后台任务退出。
     pub async fn stop(mut self) {
         self.cancel.cancel();
-        self.task.abort();
-        let _ = (&mut self.task).await;
+        if tokio::time::timeout(Duration::from_secs(2), &mut self.task)
+            .await
+            .is_err()
+        {
+            self.task.abort();
+            let _ = (&mut self.task).await;
+        }
     }
 
     /// 按顺序处理事件，并在处理完成后调用确认句柄。
