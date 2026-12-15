@@ -127,11 +127,10 @@ fn prepare_with_migrations(
         verify_existing_app_id(connection, expected_app_id)?;
     }
 
-    if version == BASELINE_SCHEMA_VERSION {
-        ensure_baseline_20261206(connection)?;
-    }
-
     if version == target_version {
+        if version == BASELINE_SCHEMA_VERSION {
+            ensure_baseline_20261206(connection)?;
+        }
         return Ok(());
     }
 
@@ -144,6 +143,10 @@ fn prepare_with_migrations(
             backup = %backup.display(),
             "created pre-migration database backup"
         );
+    }
+
+    if version == BASELINE_SCHEMA_VERSION {
+        ensure_baseline_20261206(connection)?;
     }
 
     tracing::info!(

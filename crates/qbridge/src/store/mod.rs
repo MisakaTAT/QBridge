@@ -562,18 +562,17 @@ impl Readers {
                         let slot = (start + offset) % connections.len();
                         match connections[slot].try_lock() {
                             Ok(connection) => return operation(&connection),
-                            Err(std::sync::TryLockError::WouldBlock) => continue,
-                            Err(std::sync::TryLockError::Poisoned(_)) => {
-                                return Err(Error::Database(
-                                    "reader connection lock poisoned".into(),
-                                ));
-                            }
+                            Err(std::sync::TryLockError::WouldBlock)
+                            | Err(std::sync::TryLockError::Poisoned(_)) => continue,
                         }
                     }
-                    let connection = connections[start]
-                        .lock()
-                        .map_err(|_| Error::Database("reader connection lock poisoned".into()))?;
-                    operation(&connection)
+                    for offset in 0..connections.len() {
+                        let slot = (start + offset) % connections.len();
+                        if let Ok(connection) = connections[slot].lock() {
+                            return operation(&connection);
+                        }
+                    }
+                    Err(Error::Database("reader connection lock poisoned".into()))
                 })
                 .await
                 .map_err(|error| Error::Database(error.to_string()))?
@@ -599,6 +598,11 @@ pub struct Store {
 }
 
 impl Store {
+    /// 等待此前已提交到单写线程的所有 SQLite 写操作执行完毕。
+    pub(crate) async fn flush(&self) -> Result<(), Error> {
+        self.call(|_| Ok(())).await
+    }
+
     pub(crate) fn now(&self) -> i64 {
         (self.clock)()
     }

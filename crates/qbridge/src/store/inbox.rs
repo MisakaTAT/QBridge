@@ -57,7 +57,7 @@ impl WebhookInbox for Inbox {
                         .map_err(database)?;
                     match existing {
                         Some(None) => return Ok(()),
-                        Some(Some(until)) if until > now => return Ok(()),
+                        Some(Some(until)) if until >= now => return Ok(()),
                         Some(_) => {
                             transaction
                                 .execute("DELETE FROM webhook_inbox WHERE event_id=?1", [id])
@@ -112,10 +112,24 @@ impl InboxReader {
                 ).optional().map_err(database)
             }).await?;
             if let Some((id, payload)) = next {
-                let event = Envelope::from_json(&serde_json::from_slice(&payload)?)
-                    .ok_or(Error::InvalidContent)?;
-                self.cursor = id;
-                return Ok((event, id));
+                match serde_json::from_slice(&payload)
+                    .ok()
+                    .and_then(|value| Envelope::from_json(&value))
+                {
+                    Some(event) => {
+                        self.cursor = id;
+                        return Ok((event, id));
+                    }
+                    None => {
+                        tracing::error!(
+                            inbox_id = id,
+                            "invalid webhook inbox record; discarding poison row"
+                        );
+                        self.complete(id).await?;
+                        self.cursor = id;
+                        continue;
+                    }
+                }
             }
             self.changed
                 .changed()
@@ -129,12 +143,24 @@ impl InboxReader {
         self.inbox
             .store
             .call(move |connection| {
-                connection
+                let transaction = connection
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
+                    .map_err(database)?;
+                let deleted = transaction
                     .execute(
-                        "UPDATE webhook_inbox SET payload=NULL,dedup_until=?2 WHERE id=?1",
-                        params![id, until],
+                        "DELETE FROM webhook_inbox WHERE id=?1 AND event_id IS NULL",
+                        params![id],
                     )
                     .map_err(database)?;
+                if deleted == 0 {
+                    transaction
+                        .execute(
+                            "UPDATE webhook_inbox SET payload=NULL,dedup_until=?2 WHERE id=?1",
+                            params![id, until],
+                        )
+                        .map_err(database)?;
+                }
+                transaction.commit().map_err(database)?;
                 Ok(())
             })
             .await
@@ -174,5 +200,34 @@ mod tests {
             .unwrap();
         inbox.enqueue(first, body).await.unwrap();
         assert!(reader.next().await.unwrap().1 > next);
+    }
+
+    #[tokio::test]
+    async fn discards_poison_rows_and_deletes_null_event_id_on_complete() {
+        let store = Store::open(Path::new(":memory:"), "app").unwrap();
+        let inbox = Inbox::new(store.clone(), 4);
+        inbox
+            .enqueue(None, Bytes::from_static(b"{not-valid-json"))
+            .await
+            .unwrap();
+        inbox
+            .enqueue(None, Bytes::from_static(br#"{"t":"READY","d":{}}"#))
+            .await
+            .unwrap();
+        let mut reader = inbox.reader();
+        let (event, id) = reader.next().await.unwrap();
+        assert!(
+            matches!(event.dispatch, qbridge_qq::Dispatch::Unknown { ref t, .. } if t == "READY")
+        );
+        reader.complete(id).await.unwrap();
+        let remaining: i64 = store
+            .read(|connection| {
+                connection
+                    .query_row("SELECT count(*) FROM webhook_inbox", [], |row| row.get(0))
+                    .map_err(database)
+            })
+            .await
+            .unwrap();
+        assert_eq!(remaining, 0);
     }
 }

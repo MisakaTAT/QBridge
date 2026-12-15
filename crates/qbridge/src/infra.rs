@@ -95,7 +95,23 @@ pub(crate) fn stage_write(
         .and_then(|name| name.to_str())
         .unwrap_or(default_file_name);
     let tmp_path = path.with_file_name(format!(".{file_name}.{}.{id}.tmp", std::process::id()));
-    if let Err(error) = std::fs::write(&tmp_path, content) {
+    let write_result = (|| -> io::Result<()> {
+        use std::io::Write;
+        let mut file = std::fs::File::create(&tmp_path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if let Ok(metadata) = std::fs::metadata(path) {
+                let _ = file.set_permissions(metadata.permissions());
+            } else if default_file_name == "qbridge.toml" {
+                let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
+            }
+        }
+        file.write_all(content.as_ref())?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(error) = write_result {
         let _ = std::fs::remove_file(&tmp_path);
         return Err(error);
     }
@@ -119,6 +135,9 @@ pub(crate) struct Backlog {
 
 #[async_trait::async_trait]
 pub(crate) trait OutboxStore: Send + Sync {
+    fn now(&self) -> i64 {
+        unix_now()
+    }
     fn notify(&self);
     fn subscribe(&self) -> tokio::sync::watch::Receiver<()>;
     fn destination(&self, index: usize) -> Option<&str>;

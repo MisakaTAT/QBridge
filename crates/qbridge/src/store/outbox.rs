@@ -10,16 +10,28 @@ use tokio::sync::watch;
 pub(crate) struct Outbox {
     store: Store,
     format: MessageFormat,
-    destinations: Arc<[String]>,
+    post_destinations: Arc<[String]>,
+    websocket: bool,
     changed: watch::Sender<()>,
 }
 
 impl Outbox {
+    #[cfg(test)]
     pub(crate) fn new(store: Store, format: MessageFormat, destinations: Vec<String>) -> Self {
+        let mut post_destinations = Vec::with_capacity(destinations.len());
+        let mut websocket = false;
+        for destination in destinations {
+            if destination == WEBSOCKET_OUTBOX {
+                websocket = true;
+            } else {
+                post_destinations.push(destination);
+            }
+        }
         Self {
             store,
             format,
-            destinations: destinations.into(),
+            post_destinations: post_destinations.into(),
+            websocket,
             changed: watch::channel(()).0,
         }
     }
@@ -30,19 +42,22 @@ impl Outbox {
         targets: impl Iterator<Item = &'a url::Url>,
         websocket: bool,
     ) -> Option<Self> {
-        let mut destinations = Vec::new();
+        let mut post_destinations = Vec::new();
         for url in targets {
             let digest = format!("post:{:x}:", Sha1::digest(url.as_str()));
-            let number = destinations
+            let number = post_destinations
                 .iter()
                 .filter(|key: &&String| key.starts_with(&digest))
                 .count();
-            destinations.push(format!("{digest}{number}"));
+            post_destinations.push(format!("{digest}{number}"));
         }
-        if websocket {
-            destinations.push(WEBSOCKET_OUTBOX.into());
-        }
-        (!destinations.is_empty()).then(|| Self::new(store, format, destinations))
+        (!post_destinations.is_empty() || websocket).then(|| Self {
+            store,
+            format,
+            post_destinations: post_destinations.into(),
+            websocket,
+            changed: watch::channel(()).0,
+        })
     }
 }
 
@@ -53,7 +68,7 @@ impl MessageTransaction<'_> {
         id: i32,
         event: &Event,
     ) -> Result<(), Error> {
-        if outbox.destinations.is_empty() {
+        if outbox.post_destinations.is_empty() && !outbox.websocket {
             return Ok(());
         }
         let payload = serde_json::to_string(&event.to_value(outbox.format))?;
@@ -69,8 +84,13 @@ impl MessageTransaction<'_> {
                 "INSERT INTO message_destination(destination, message_id) VALUES(?1, ?2)",
             )
             .map_err(database)?;
-        for destination in outbox.destinations.iter() {
+        for destination in outbox.post_destinations.iter() {
             insert.execute(params![destination, id]).map_err(database)?;
+        }
+        if outbox.websocket {
+            insert
+                .execute(params![WEBSOCKET_OUTBOX, id])
+                .map_err(database)?;
         }
         Ok(())
     }
@@ -78,6 +98,10 @@ impl MessageTransaction<'_> {
 
 #[async_trait::async_trait]
 impl OutboxStore for Outbox {
+    fn now(&self) -> i64 {
+        self.store.now()
+    }
+
     fn notify(&self) {
         self.changed.send_replace(());
     }
@@ -87,7 +111,7 @@ impl OutboxStore for Outbox {
     }
 
     fn destination(&self, index: usize) -> Option<&str> {
-        self.destinations.get(index).map(String::as_str)
+        self.post_destinations.get(index).map(String::as_str)
     }
 
     async fn pending(
@@ -142,6 +166,9 @@ impl OutboxStore for Outbox {
     }
 
     async fn complete(&self, destination: String, ids: &[i32]) -> Result<(), String> {
+        if ids.is_empty() {
+            return Ok(());
+        }
         let ids = ids.to_vec();
         self.store
             .call(move |db| {

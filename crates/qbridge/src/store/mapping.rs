@@ -42,7 +42,7 @@ pub(crate) enum IdentityError {
 impl From<Error> for IdentityError {
     fn from(error: Error) -> Self {
         match error {
-            Error::MappingConflict => Self::Conflict,
+            Error::MappingConflict | Error::SelfIdConflict(_) => Self::Conflict,
             Error::InvalidConfig => Self::InvalidMapping,
             Error::MappingFile(reason) => Self::MappingFile(reason),
             error => Self::Storage(error),
@@ -423,9 +423,12 @@ impl Identities<'_> {
                     .transaction_with_behavior(TransactionBehavior::Immediate)
                     .map_err(database)?;
                 let id = store.ensure_mapping(&transaction, kind, &openid)?;
-                let mut cache = store.identity_cache.lock().unwrap();
                 transaction.commit().map_err(database)?;
-                cache.insert(kind, openid, id);
+                store
+                    .identity_cache
+                    .lock()
+                    .unwrap()
+                    .insert(kind, openid, id);
                 Ok(id)
             })
             .await
@@ -723,7 +726,10 @@ impl Identities<'_> {
                     (None, IdentityIdMode::Sequence) => None,
                 };
                 let onebot_id = custom.or(auto_id).ok_or(Error::UnknownTarget)?;
-                if onebot_id == self_id || mapping_openid(&transaction, kind, onebot_id)?.is_some_and(|other| other != openid) {
+                if onebot_id == self_id {
+                    return Err(Error::SelfIdConflict(self_id));
+                }
+                if mapping_openid(&transaction, kind, onebot_id)?.is_some_and(|other| other != openid) {
                     return Err(Error::MappingConflict);
                 }
                 transaction.execute(
@@ -846,10 +852,9 @@ impl Store {
         changed: &[(IdentityKind, String)],
         self_id: i64,
     ) -> Result<(), Error> {
-        let mut cache = self.identity_cache.lock().unwrap();
         transaction.commit().map_err(database)?;
         self.reserved_self_id.store(self_id, Ordering::Relaxed);
-        cache.invalidate(changed);
+        self.identity_cache.lock().unwrap().invalidate(changed);
         Ok(())
     }
 
