@@ -8,11 +8,13 @@ use serde_json::Value;
 use sha1::Sha1;
 use std::{
     sync::{Arc, atomic::Ordering},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::sync::mpsc;
 
 const MAX_ATTEMPTS: usize = 4;
+const INTERLEAVE_EVERY: usize = 2;
+const INTERLEAVE_INTERVAL: Duration = Duration::from_secs(2);
 
 pub struct Delivery {
     pub text: Arc<str>,
@@ -31,7 +33,9 @@ pub fn spawn(
     let destination = outbox
         .as_ref()
         .and_then(|outbox| outbox.destination(index).map(str::to_owned));
-    let mut changed = outbox.as_ref().map(|outbox| outbox.subscribe());
+    let mut changed = destination
+        .as_ref()
+        .and_then(|_| outbox.as_ref().map(|outbox| outbox.subscribe()));
     hub.spawn_background(async move {
         loop {
             if cancel.is_cancelled() {
@@ -74,7 +78,12 @@ pub fn spawn(
             let Some(hub) = weak.upgrade() else { break };
             let Some((outbox, destination)) = outbox.as_ref().zip(destination.as_ref()) else { break };
             let mut completed = Vec::with_capacity(pending.len());
+            let mut since_flush = Instant::now();
+            let mut sent_since_memory = 0usize;
             for item in pending {
+                if cancel.is_cancelled() {
+                    break;
+                }
                 let value = match serde_json::from_str(&item.payload) {
                     Ok(value) => value,
                     Err(error) => {
@@ -84,24 +93,51 @@ pub fn spawn(
                     }
                 };
                 let delivery = Delivery { text: item.payload.into(), value: Arc::new(value) };
-                let Ok(operation) = send_with_retry(&hub, &config, &delivery, index, Some(item.expires)).await else {
+                let Ok(operation) = send_with_retry(
+                    &hub,
+                    &config,
+                    &delivery,
+                    index,
+                    Some((item.expires, outbox.as_ref())),
+                )
+                .await
+                else {
                     break;
                 };
                 completed.push(item.id);
+                sent_since_memory += 1;
                 if let Some(operation) = operation {
                     if !complete(outbox.as_ref(), destination, &mut completed, &cancel).await {
                         return;
                     }
+                    since_flush = Instant::now();
                     tokio::select! {
                         _ = cancel.cancelled() => break,
                         () = hub.quick_operation(&delivery.value, &operation) => {}
+                    }
+                } else if since_flush.elapsed() >= INTERLEAVE_INTERVAL {
+                    if !complete(outbox.as_ref(), destination, &mut completed, &cancel).await {
+                        return;
+                    }
+                    since_flush = Instant::now();
+                }
+                if !cancel.is_cancelled()
+                    && (sent_since_memory >= INTERLEAVE_EVERY
+                        || since_flush.elapsed() >= INTERLEAVE_INTERVAL)
+                {
+                    sent_since_memory = 0;
+                    if let Ok(delivery) = receiver.try_recv() {
+                        send_memory(&hub, &config, &delivery, index).await;
                     }
                 }
             }
             if !complete(outbox.as_ref(), destination, &mut completed, &cancel).await {
                 break;
             }
-            if let Ok(delivery) = receiver.try_recv() {
+            if !cancel.is_cancelled()
+                && sent_since_memory > 0
+                && let Ok(delivery) = receiver.try_recv()
+            {
                 send_memory(&hub, &config, &delivery, index).await;
             }
         }
@@ -144,7 +180,7 @@ async fn send_with_retry(
     config: &PostTargetConfig,
     delivery: &Delivery,
     index: usize,
-    expires: Option<i64>,
+    expires: Option<(i64, &dyn crate::infra::OutboxStore)>,
 ) -> Result<Option<Value>, ()> {
     let cancel = hub.cancellation();
     for attempt in 0..MAX_ATTEMPTS {
@@ -155,7 +191,14 @@ async fn send_with_retry(
                 _ = tokio::time::sleep(delay) => {}
             }
         }
-        if expires.is_some_and(|until| until <= crate::infra::unix_now()) {
+        if let Some((until, outbox)) = expires
+            && until <= outbox.now()
+        {
+            tracing::debug!(
+                target = index,
+                expires = until,
+                "skipping expired POST message delivery"
+            );
             return Ok(None);
         }
         let result = tokio::select! {

@@ -25,13 +25,14 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use tokio::sync::{Semaphore, broadcast, mpsc};
+use tokio::sync::{Notify, Semaphore, broadcast, mpsc};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use tracing::Instrument;
 use url::Url;
 
 const ASYNC_CONCURRENCY: usize = 16;
 const OUTBOX_POLL: Duration = Duration::from_secs(1);
+const WS_BACKPRESSURE_POLL: Duration = Duration::from_millis(50);
 const OUTBOX_BATCH: usize = 8;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -158,6 +159,8 @@ pub struct Hub {
     max_body_bytes: usize,
     max_ws_bytes: usize,
     events: broadcast::Sender<Arc<str>>,
+    events_capacity: usize,
+    ws_consumed: Arc<Notify>,
     post_targets: Vec<PostTarget>,
     outbox: Option<Arc<dyn OutboxStore>>,
     async_tx: mpsc::Sender<Queued>,
@@ -185,16 +188,26 @@ struct ActionIds {
 
 impl ActionIds {
     fn from_params(params: &Map<String, Value>) -> Self {
-        let id = |key: &str| {
-            let value = params.get(key)?;
-            value
-                .as_i64()
-                .or_else(|| value.as_str()?.trim().parse().ok())
+        let extract = |map: &Map<String, Value>| {
+            let id = |key: &str| {
+                let value = map.get(key)?;
+                value
+                    .as_i64()
+                    .or_else(|| value.as_str()?.trim().parse().ok())
+            };
+            Self {
+                user_id: id("user_id"),
+                group_id: id("group_id"),
+            }
         };
-        Self {
-            user_id: id("user_id"),
-            group_id: id("group_id"),
+        let ids = extract(params);
+        if ids.user_id.is_none()
+            && ids.group_id.is_none()
+            && let Some(context) = params.get("context").and_then(Value::as_object)
+        {
+            return extract(context);
         }
+        ids
     }
 
     fn from_action(action: &Action) -> Self {
@@ -241,7 +254,9 @@ impl Hub {
         outbox: Option<Arc<dyn OutboxStore>>,
     ) -> Arc<Self> {
         let capacity = options.queue_capacity.max(1);
-        let (events, _) = broadcast::channel(capacity.max(16));
+        let events_capacity = capacity.max(16);
+        let (events, _) = broadcast::channel(events_capacity);
+        let ws_consumed = Arc::new(Notify::new());
         let (async_tx, async_rx) = mpsc::channel(capacity);
         let (rate_tx, rate_rx) = mpsc::channel(capacity);
         let mut post_targets = Vec::new();
@@ -271,6 +286,8 @@ impl Hub {
             max_body_bytes: options.max_body_bytes,
             max_ws_bytes: options.max_ws_bytes,
             events,
+            events_capacity,
+            ws_consumed,
             post_targets,
             outbox,
             async_tx,
@@ -318,6 +335,10 @@ impl Hub {
         receiver
     }
 
+    pub(crate) fn notify_ws_consumed(&self) {
+        self.ws_consumed.notify_one();
+    }
+
     pub(crate) fn outbox(&self) -> Option<&Arc<dyn OutboxStore>> {
         self.outbox.as_ref()
     }
@@ -342,6 +363,8 @@ impl Hub {
         };
         let mut changed = outbox.subscribe();
         let events = self.events.clone();
+        let watermark = (self.events_capacity / 2).max(1);
+        let ws_consumed = self.ws_consumed.clone();
         let cancel = self.cancellation();
         self.spawn_background(async move {
             let mut completed = Vec::with_capacity(OUTBOX_BATCH);
@@ -351,12 +374,27 @@ impl Hub {
                 }
                 let _ = changed.borrow_and_update();
                 let mut retry_poll = false;
+                let mut backpressured = false;
                 if !completed.is_empty() || events.receiver_count() > 0 {
                     let result = async {
                         if completed.is_empty() {
-                            for item in outbox.pending(WEBSOCKET_OUTBOX.into(), OUTBOX_BATCH).await? {
-                                if cancel.is_cancelled() || (item.expires > unix_now() && events.send(item.payload.into()).is_err()) {
+                            if events.len() >= watermark {
+                                backpressured = true;
+                                return Ok(false);
+                            }
+                            let budget = (watermark - events.len()).clamp(1, OUTBOX_BATCH);
+                            for item in outbox.pending(WEBSOCKET_OUTBOX.into(), budget).await? {
+                                if cancel.is_cancelled() {
                                     break;
+                                }
+                                if item.expires > outbox.now() {
+                                    if events.len() >= watermark {
+                                        backpressured = true;
+                                        break;
+                                    }
+                                    if events.send(item.payload.into()).is_err() {
+                                        break;
+                                    }
                                 }
                                 completed.push(item.id);
                                 tokio::task::yield_now().await;
@@ -367,7 +405,7 @@ impl Hub {
                         }
                         outbox.complete(WEBSOCKET_OUTBOX.into(), &completed).await?;
                         completed.clear();
-                        Ok::<_, String>(true)
+                        Ok::<_, String>(!backpressured)
                     }
                     .await;
                     match result {
@@ -381,7 +419,9 @@ impl Hub {
                 }
                 tokio::select! {
                     _ = cancel.cancelled() => break,
-                    _ = changed.changed() => {},
+                    _ = changed.changed(), if !backpressured => {},
+                    _ = ws_consumed.notified(), if backpressured => {},
+                    _ = tokio::time::sleep(WS_BACKPRESSURE_POLL), if backpressured => {},
                     _ = tokio::time::sleep(OUTBOX_POLL), if retry_poll => {},
                 }
             }
@@ -534,7 +574,9 @@ impl Hub {
     }
 
     async fn dispatch_with_ids(self: &Arc<Self>, call: Call, ids: ActionIds) -> Response {
-        let ids = if ids.user_id.is_none() && ids.group_id.is_none() {
+        let ids = if matches!(&call.action, Action::HandleQuickOperation(_))
+            || (ids.user_id.is_none() && ids.group_id.is_none())
+        {
             ActionIds::from_action(&call.action)
         } else {
             ids

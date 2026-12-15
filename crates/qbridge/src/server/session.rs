@@ -101,6 +101,7 @@ async fn run_with_observer(
                         if !ws.send_text(&text).await {
                             break;
                         }
+                        hub.notify_ws_consumed();
                     }
                     EventResult::Lagged => {
                         tracing::warn!("OB11 WebSocket client fell behind the event broadcast; closing the connection");
