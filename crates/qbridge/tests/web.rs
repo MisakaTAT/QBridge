@@ -236,7 +236,7 @@ async fn serves_offline_tailwind_and_enforces_initial_password_change() {
             .contains("javascript")
     );
     let js = js.text().await.unwrap();
-    for name in ["api", "config", "logs", "mappings"] {
+    for name in ["api", "config", "logs", "mappings", "secret"] {
         let prefix = format!("./{name}.js?v=");
         let import = js
             .split('"')

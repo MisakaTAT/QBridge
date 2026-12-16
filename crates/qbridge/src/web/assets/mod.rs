@@ -41,9 +41,13 @@ impl Script {
 }
 
 static CSS_VERSION: LazyLock<String> = LazyLock::new(|| format!("{:x}", Sha1::digest(APP_CSS)));
-static SCRIPTS: LazyLock<[(&str, Script); 5]> = LazyLock::new(|| {
+static SCRIPTS: LazyLock<[(&str, Script); 6]> = LazyLock::new(|| {
     let api = Script::new(include_str!("scripts/api.js"));
-    let config = Script::with_imports(include_str!("scripts/config.js"), &[("api.js", &api)]);
+    let secret = Script::new(include_str!("scripts/secret.js"));
+    let config = Script::with_imports(
+        include_str!("scripts/config.js"),
+        &[("api.js", &api), ("secret.js", &secret)],
+    );
     let logs = Script::with_imports(include_str!("scripts/logs.js"), &[("api.js", &api)]);
     let mappings = Script::with_imports(include_str!("scripts/mappings.js"), &[("api.js", &api)]);
     let app = Script::with_imports(
@@ -53,6 +57,7 @@ static SCRIPTS: LazyLock<[(&str, Script); 5]> = LazyLock::new(|| {
             ("config.js", &config),
             ("logs.js", &logs),
             ("mappings.js", &mappings),
+            ("secret.js", &secret),
         ],
     );
     [
@@ -61,6 +66,7 @@ static SCRIPTS: LazyLock<[(&str, Script); 5]> = LazyLock::new(|| {
         ("config.js", config),
         ("logs.js", logs),
         ("mappings.js", mappings),
+        ("secret.js", secret),
     ]
 });
 static VERSIONED_INDEX: LazyLock<String> = LazyLock::new(|| {
@@ -127,4 +133,44 @@ pub(super) async fn script_asset(
         script.body.as_str(),
     )
         .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rewrites_all_local_module_imports_with_matching_content_hashes() {
+        let lookup = |name: &str| {
+            SCRIPTS
+                .iter()
+                .find(|(file, _)| *file == name)
+                .map(|(_, script)| script)
+                .unwrap_or_else(|| panic!("missing script {name}"))
+        };
+
+        for (file, script) in SCRIPTS.iter() {
+            assert_eq!(
+                script.version,
+                format!("{:x}", Sha1::digest(&script.body)),
+                "{file} version hash mismatch"
+            );
+            for part in script.body.split('"').skip(1).step_by(2) {
+                let Some(rest) = part.strip_prefix("./") else {
+                    continue;
+                };
+                if !rest.contains(".js") {
+                    continue;
+                }
+                let (target, version) = rest
+                    .split_once("?v=")
+                    .unwrap_or_else(|| panic!("{file} has unversioned import {part}"));
+                assert_eq!(
+                    version,
+                    lookup(target).version,
+                    "{file} import {part} has stale version hash"
+                );
+            }
+        }
+    }
 }

@@ -1,4 +1,12 @@
-import { Unauthorized } from "./api.js";
+import { isPositiveI64, Unauthorized } from "./api.js";
+import {
+  applySecretAction,
+  createSecretState,
+  mountSecretField,
+  readSecretState,
+  renderSecretHtml,
+  syncSecretFromDom,
+} from "./secret.js";
 
 export function createSettings({
   $,
@@ -6,7 +14,6 @@ export function createSettings({
   api,
   toast,
   getConfig,
-  toLogin,
   waitForReload,
 }) {
   let rws = [];
@@ -16,75 +23,15 @@ export function createSettings({
 
   /* ---------- 密钥字段组件 ---------- */
   function mountSecret(name, field) {
-    const host = document.querySelector(`[data-secret="${name}"]`);
-    const optional = host.hasAttribute("data-optional");
-    const s = {
-      host,
-      optional,
-      defaultEnv: host.dataset.defaultEnv || "",
-      mode: field && field.mode === "env" ? "env" : "literal",
-      configured: Boolean(field && field.configured),
-      cleared: false,
-      env: (field && field.env) || "",
-    };
-    secrets[name] = s;
-    renderSecret(s);
-  }
-
-  function renderSecret(s) {
-    const kept = s.configured && !s.cleared;
-    if (s.mode === "env") {
-      const envVal = s.env || s.defaultEnv;
-      s.host.innerHTML = `
-        <input type="text" data-role="env" value="${esc(envVal)}" placeholder="${esc(s.defaultEnv || "环境变量名")}"
-          class="w-full h-9 px-3 rounded-lg border border-stone-300 font-mono" />
-        <div class="mt-1.5 flex gap-3 text-xs text-stone-500">
-          <button type="button" data-act="literal" class="underline hover:text-stone-900 cursor-pointer">改为直接填写</button>
-        </div>`;
-    } else {
-      const ph = kept
-        ? "已设置（留空保持不变）"
-        : s.optional
-          ? "未设置"
-          : "输入密钥";
-      s.host.innerHTML = `
-        <input type="password" data-role="value" placeholder="${ph}" autocomplete="new-password"
-          class="w-full h-9 px-3 rounded-lg border border-stone-300" />
-        <div class="mt-1.5 flex gap-3 text-xs text-stone-500">
-          <button type="button" data-act="env" class="underline hover:text-stone-900 cursor-pointer">改用环境变量</button>
-          ${kept && s.optional ? '<button type="button" data-act="clear" class="underline text-red-600 cursor-pointer">清除</button>' : ""}
-        </div>`;
-    }
-    s.host.querySelectorAll("[data-act]").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        const act = btn.dataset.act;
-        if (act === "env") {
-          s.mode = "env";
-          if (!s.env) s.env = s.defaultEnv;
-        }
-        if (act === "literal") s.mode = "literal";
-        if (act === "clear") s.cleared = true;
-        renderSecret(s);
-        markDirty();
-      });
+    const host = $("settings-root").querySelector(`[data-secret="${name}"]`);
+    secrets[name] = mountSecretField(host, field, {
+      esc,
+      onChange: markDirty,
     });
   }
 
   function readSecret(name) {
-    const s = secrets[name];
-    if (s.mode === "env") {
-      return {
-        mode: "env",
-        env: (s.host.querySelector('[data-role="env"]')?.value || "").trim(),
-      };
-    }
-    const value = s.host.querySelector('[data-role="value"]')?.value || "";
-    if (value.trim()) return { mode: "literal", value, configured: false };
-    if (s.configured && !s.cleared)
-      return { mode: "literal", value: "", configured: true };
-    return s.optional
-      ? { mode: "unset" }
-      : { mode: "literal", value: "", configured: false };
+    return secrets[name].read();
   }
 
   /* ---------- 反向 WS 与 HTTP POST 列表 ---------- */
@@ -114,25 +61,12 @@ export function createSettings({
       .join("");
   }
 
-  const MAX_I64 = 9223372036854775807n;
-
-  function isPositiveI64(raw) {
-    if (!/^\d+$/.test(raw)) return false;
-    const value = BigInt(raw);
-    return value >= 1n && value <= MAX_I64;
-  }
-
   function normalizePost(x) {
-    const field = x.secret || { mode: "unset" };
     return {
       url: x.url || "",
       timeout_ms: x.timeout_ms || 5000,
       source_index: x.source_index ?? null,
-      secretMode: field.mode === "env" ? "env" : "literal",
-      secretConfigured: Boolean(field.mode === "literal" && field.configured),
-      secretCleared: false,
-      secretEnv: field.mode === "env" ? field.env || "" : "",
-      newSecret: "",
+      secret: createSecretState(x.secret, { optional: true }),
     };
   }
 
@@ -145,21 +79,15 @@ export function createSettings({
     }
     box.innerHTML = posts
       .map((p, i) => {
-        const isEnv = p.secretMode === "env";
-        const kept = p.secretConfigured && !p.secretCleared;
-        const secretControl = isEnv
-          ? `<input type="text" data-k="secret-env" value="${esc(p.secretEnv || "")}" placeholder="环境变量名（如 QBRIDGE_POST_SECRET）"
-               class="w-full h-9 px-3 rounded-lg border border-stone-300 font-mono text-xs" />
-             <div class="mt-1.5 flex gap-3 text-xs text-stone-500">
-               <button type="button" data-post-act="literal" class="underline hover:text-stone-900 cursor-pointer">改为直接填写</button>
-               <button type="button" data-post-act="clear" class="underline text-red-600 cursor-pointer">清除</button>
-             </div>`
-          : `<input type="password" data-k="secret" value="${esc(p.newSecret || "")}" placeholder="${esc(kept ? "密钥已设置（留空不变）" : "签名密钥（可选）")}" autocomplete="new-password"
-               class="w-full h-9 px-3 rounded-lg border border-stone-300 text-xs" />
-             <div class="mt-1.5 flex gap-3 text-xs text-stone-500">
-               <button type="button" data-post-act="env" class="underline hover:text-stone-900 cursor-pointer">改用环境变量</button>
-               ${kept ? '<button type="button" data-post-act="clear" class="underline text-red-600 cursor-pointer">清除</button>' : ""}
-             </div>`;
+        const secretControl = renderSecretHtml(p.secret, {
+          esc,
+          actionAttr: "data-post-act",
+          inputClass:
+            "w-full h-9 px-3 rounded-lg border border-stone-300 text-xs",
+          envPlaceholder: "环境变量名（如 QBRIDGE_POST_SECRET）",
+          literalPlaceholder: "签名密钥（可选）",
+          keptPlaceholder: "密钥已设置（留空不变）",
+        });
         return `
       <div class="post-item grid sm:grid-cols-12 gap-2 items-start pt-3 border-t border-stone-100" data-i="${i}">
         <input type="text" data-k="url" value="${esc(p.url)}" placeholder="http://127.0.0.1:5701/"
@@ -174,45 +102,32 @@ export function createSettings({
   }
 
   function syncLists() {
-    document.querySelectorAll(".rws-item").forEach((el) => {
-      const item = rws[Number(el.dataset.i)];
-      item.url = el.querySelector('[data-k="url"]').value.trim();
-      item.role = el.querySelector('[data-k="role"]').value;
-      item.reconnect_ms =
-        Number(el.querySelector('[data-k="reconnect"]').value) || 3000;
-    });
-    document.querySelectorAll(".post-item").forEach((el) => {
-      const item = posts[Number(el.dataset.i)];
-      item.url = el.querySelector('[data-k="url"]').value.trim();
-      item.timeout_ms =
-        Number(el.querySelector('[data-k="timeout"]').value) || 5000;
-      if (item.secretMode === "env") {
-        item.secretEnv =
-          el.querySelector('[data-k="secret-env"]')?.value.trim() || "";
-      } else {
-        item.newSecret = el.querySelector('[data-k="secret"]')?.value || "";
-      }
-    });
+    $("list-rws")
+      .querySelectorAll(".rws-item")
+      .forEach((el) => {
+        const item = rws[Number(el.dataset.i)];
+        item.url = el.querySelector('[data-k="url"]').value.trim();
+        item.role = el.querySelector('[data-k="role"]').value;
+        item.reconnect_ms =
+          Number(el.querySelector('[data-k="reconnect"]').value) || 3000;
+      });
+    $("list-post")
+      .querySelectorAll(".post-item")
+      .forEach((el) => {
+        const item = posts[Number(el.dataset.i)];
+        item.url = el.querySelector('[data-k="url"]').value.trim();
+        item.timeout_ms =
+          Number(el.querySelector('[data-k="timeout"]').value) || 5000;
+        syncSecretFromDom(item.secret, el);
+      });
   }
 
-  document.addEventListener("click", (e) => {
+  $("settings-root").addEventListener("click", (e) => {
     const postAct = e.target.closest("[data-post-act]");
     if (postAct) {
       syncLists();
       const idx = Number(postAct.closest("[data-i]").dataset.i);
-      const item = posts[idx];
-      const act = postAct.dataset.postAct;
-      if (act === "env") {
-        item.secretMode = "env";
-        item.secretCleared = false;
-      } else if (act === "literal") {
-        item.secretMode = "literal";
-      } else if (act === "clear") {
-        item.secretMode = "literal";
-        item.secretCleared = true;
-        item.secretEnv = "";
-        item.newSecret = "";
-      }
+      applySecretAction(posts[idx].secret, postAct.dataset.postAct);
       renderPosts();
       markDirty();
       return;
@@ -362,26 +277,12 @@ export function createSettings({
         })),
       http_post: posts
         .filter((x) => x.url)
-        .map((x) => {
-          let secret;
-          if (x.secretMode === "env") {
-            secret = x.secretEnv
-              ? { mode: "env", env: x.secretEnv }
-              : { mode: "unset" };
-          } else if (x.newSecret && x.newSecret.trim()) {
-            secret = { mode: "literal", value: x.newSecret, configured: false };
-          } else if (x.secretConfigured && !x.secretCleared) {
-            secret = { mode: "literal", value: "", configured: true };
-          } else {
-            secret = { mode: "unset" };
-          }
-          return {
-            url: x.url,
-            timeout_ms: x.timeout_ms || 5000,
-            secret,
-            source_index: x.source_index ?? null,
-          };
-        }),
+        .map((x) => ({
+          url: x.url,
+          timeout_ms: x.timeout_ms || 5000,
+          secret: readSecretState(x.secret),
+          source_index: x.source_index ?? null,
+        })),
       qq: {
         app_id: $("f-appid").value.trim(),
         group_member_mentions: $("f-group-member-mentions").checked,
@@ -485,11 +386,11 @@ export function createSettings({
       await api("/api/config/validate", {
         method: "POST",
         body: JSON.stringify(dto),
+        unauthorizedMessage: "密码已失效，请重新登录。",
       });
       toast("配置校验通过");
     } catch (err) {
-      if (err instanceof Unauthorized)
-        return toLogin("密码已失效，请重新登录。");
+      if (err instanceof Unauthorized) return;
       toast("校验失败：" + err.message, true);
     }
   });
@@ -514,6 +415,7 @@ export function createSettings({
       const res = await api("/api/config", {
         method: "PUT",
         body: JSON.stringify(dto),
+        unauthorizedMessage: "密码已失效，请重新登录。",
       });
       setDirty(false);
       if (!res.web_enabled) {
@@ -524,8 +426,7 @@ export function createSettings({
       const pendingBind = res.web_bind !== prevBind ? res.web_bind : undefined;
       await waitForReload(pendingBind);
     } catch (err) {
-      if (err instanceof Unauthorized)
-        return toLogin("密码已失效，请重新登录。");
+      if (err instanceof Unauthorized) return;
       if (err.saved) {
         setDirty(false);
         return toast(err.message, true);

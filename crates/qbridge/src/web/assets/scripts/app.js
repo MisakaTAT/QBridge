@@ -1,7 +1,8 @@
-import { createApi, Unauthorized } from "./api.js";
+import { createApi, Unauthorized, validateNewPassword } from "./api.js";
 import { createSettings } from "./config.js";
 import { createLogs } from "./logs.js";
 import { createMappings } from "./mappings.js";
+import { mountSecretField } from "./secret.js";
 
 (() => {
   const TOKEN_KEY = "qbridge_web_token";
@@ -26,15 +27,20 @@ import { createMappings } from "./mappings.js";
   let statusTimer;
   let refreshingStatus = false;
   let configResp = null;
-  let initSecretMode = "literal";
 
   const getConfig = () => configResp;
-  const api = createApi(() => token);
+  const api = createApi(() => token, { onUnauthorized: toLogin });
+  const initSecret = mountSecretField($("init-secret"), null, {
+    esc,
+    required: true,
+    inputClass:
+      "w-full h-10 px-3 rounded-lg border border-stone-300 bg-white focus:outline-none focus:ring-2 focus:ring-stone-900/15 focus:border-stone-500",
+    literalPlaceholder: "输入机器人 AppSecret",
+  });
   const { refreshLogs, resetLogs } = createLogs({
     $,
     api,
     getConfig,
-    toLogin,
     toast,
   });
   const { refreshMappings, cancelMappingRequests } = createMappings({
@@ -43,7 +49,6 @@ import { createMappings } from "./mappings.js";
     api,
     getConfig,
     getStatus: () => status,
-    toLogin,
     toast,
   });
   const settings = createSettings({
@@ -52,7 +57,6 @@ import { createMappings } from "./mappings.js";
     api,
     toast,
     getConfig,
-    toLogin,
     waitForReload,
   });
 
@@ -91,7 +95,9 @@ import { createMappings } from "./mappings.js";
     for (let i = 0; i < 16; i++) {
       await sleep(i === 0 ? 500 : 400);
       try {
-        const s = await api("/api/status");
+        const s = await api("/api/status", {
+          unauthorizedMessage: "密码已更新，请重新登录。",
+        });
         if (s.last_error) {
           toast(s.last_error, true);
           break;
@@ -105,8 +111,7 @@ import { createMappings } from "./mappings.js";
           toast(`Web 面板当前监听 ${s.web_bind}`);
         }
       } catch (err) {
-        if (err instanceof Unauthorized)
-          return toLogin("密码已更新，请重新登录。");
+        if (err instanceof Unauthorized) return;
         if (pendingBind && i === 15) {
           toast(
             `旧地址不可达，请尝试新配置地址 ${pendingBind} 并检查运行状态`,
@@ -137,14 +142,16 @@ import { createMappings } from "./mappings.js";
     const isCurrent = () => token === session && configResp === config;
     refreshingStatus = true;
     try {
-      const next = await api("/api/status", { cache: "no-store" });
+      const next = await api("/api/status", {
+        cache: "no-store",
+        unauthorizedMessage: "管理密码已失效，请重新登录。",
+        shouldHandleUnauthorized: isCurrent,
+      });
       if (!isCurrent()) return;
       status = next;
       renderOverview();
     } catch (err) {
-      if (!isCurrent()) return;
-      if (err instanceof Unauthorized)
-        return toLogin("管理密码已失效，请重新登录。");
+      if (!isCurrent() || err instanceof Unauthorized) return;
       $("side-status-text").textContent = "状态更新失败";
       $("side-dot").className = "w-2 h-2 rounded-full bg-stone-400";
       $("ov-error").hidden = false;
@@ -263,9 +270,12 @@ import { createMappings } from "./mappings.js";
   $("sys-pwd-form").addEventListener("submit", async (e) => {
     e.preventDefault();
     const p1 = $("sys-new-pwd").value.trim();
-    const p2 = $("sys-confirm-pwd").value.trim();
-    if (p1 !== p2) {
-      toast("两次输入的密码不一致", true);
+    const validationError = validateNewPassword(
+      p1,
+      $("sys-confirm-pwd").value,
+    );
+    if (validationError) {
+      toast(validationError, true);
       return;
     }
     try {
@@ -280,7 +290,7 @@ import { createMappings } from "./mappings.js";
       toast("密码已更新");
       await loadAll();
     } catch (err) {
-      if (err instanceof Unauthorized) return toLogin();
+      if (err instanceof Unauthorized) return;
       toast(err.message, true);
     }
   });
@@ -312,24 +322,10 @@ import { createMappings } from "./mappings.js";
         configResp.config.qq.webhook_bind || "127.0.0.1:8080";
       $("init-wh-path").value =
         configResp.config.qq.webhook_path || "/qq/webhook";
+      initSecret.reset(configResp.config.qq.secret);
       $("init-appid").focus();
     }
   }
-
-  $("init-secret-mode-btn").addEventListener("click", () => {
-    initSecretMode = initSecretMode === "literal" ? "env" : "literal";
-    const isEnv = initSecretMode === "env";
-    $("init-secret-val").hidden = isEnv;
-    $("init-secret-val").required = !isEnv;
-    $("init-secret-env").hidden = !isEnv;
-    $("init-secret-env").required = isEnv;
-    if (isEnv && !$("init-secret-env").value.trim()) {
-      $("init-secret-env").value = "QBRIDGE_QQ_SECRET";
-    }
-    $("init-secret-mode-btn").textContent = isEnv
-      ? "改为直接填写"
-      : "改用环境变量";
-  });
 
   $("init-source").addEventListener("change", () => {
     const isWebhook = $("init-source").value === "webhook";
@@ -340,15 +336,13 @@ import { createMappings } from "./mappings.js";
   $("init-pwd-form").addEventListener("submit", async (e) => {
     e.preventDefault();
     const p1 = $("init-new-pwd").value.trim();
-    const p2 = $("init-confirm-pwd").value.trim();
     $("init-pwd-error").hidden = true;
-    if (p1.length < 6) {
-      $("init-pwd-error").textContent = "新密码长度至少为 6 位。";
-      $("init-pwd-error").hidden = false;
-      return;
-    }
-    if (p1 !== p2) {
-      $("init-pwd-error").textContent = "两次输入的密码不一致。";
+    const validationError = validateNewPassword(
+      p1,
+      $("init-confirm-pwd").value,
+    );
+    if (validationError) {
+      $("init-pwd-error").textContent = validationError;
       $("init-pwd-error").hidden = false;
       return;
     }
@@ -367,7 +361,7 @@ import { createMappings } from "./mappings.js";
       toast("密码已修改，请继续配置 QQ 官方参数");
       showInitStep(2);
     } catch (err) {
-      if (err instanceof Unauthorized) return toLogin();
+      if (err instanceof Unauthorized) return;
       $("init-pwd-error").textContent = err.message;
       $("init-pwd-error").hidden = false;
     } finally {
@@ -384,14 +378,7 @@ import { createMappings } from "./mappings.js";
     c.reverse_ws = [];
     c.http_post = [];
     c.qq.app_id = $("init-appid").value.trim();
-    c.qq.secret =
-      initSecretMode === "env"
-        ? { mode: "env", env: $("init-secret-env").value.trim() }
-        : {
-            mode: "literal",
-            value: $("init-secret-val").value,
-            configured: false,
-          };
+    c.qq.secret = initSecret.read();
     c.qq.source = $("init-source").value;
     c.qq.intents = [...document.querySelectorAll("[data-init-intent]")]
       .filter((cb) => cb.checked)
@@ -409,7 +396,7 @@ import { createMappings } from "./mappings.js";
       await waitForReload();
       location.hash = "#overview";
     } catch (err) {
-      if (err instanceof Unauthorized) return toLogin();
+      if (err instanceof Unauthorized) return;
       $("init-qq-error").textContent = err.message;
       $("init-qq-error").hidden = false;
     } finally {
@@ -442,7 +429,11 @@ import { createMappings } from "./mappings.js";
   window.addEventListener("hashchange", route);
 
   async function loadAll() {
-    const [s, c] = await Promise.all([api("/api/status"), api("/api/config")]);
+    const opts = { unauthorizedMessage: "管理密码无效，请重新登录。" };
+    const [s, c] = await Promise.all([
+      api("/api/status", opts),
+      api("/api/config", opts),
+    ]);
     sessionStorage.setItem(TOKEN_KEY, token);
     status = s;
     configResp = c;
@@ -481,8 +472,7 @@ import { createMappings } from "./mappings.js";
   }
 
   function loadError(err) {
-    if (err instanceof Unauthorized)
-      return toLogin("管理密码无效，请重新登录。");
+    if (err instanceof Unauthorized) return;
     if (!configResp) return toLogin(err.message || "无法连接到 QBridge。");
     showView("app");
     location.hash = "#overview";
@@ -500,8 +490,7 @@ import { createMappings } from "./mappings.js";
       await loadAll();
       $("login-password").value = "";
     } catch (err) {
-      if (err instanceof Unauthorized)
-        return toLogin("管理密码无效，请重新登录。");
+      if (err instanceof Unauthorized) return;
       toLogin(err.message || "无法连接到 QBridge。");
     }
   });
@@ -521,7 +510,7 @@ import { createMappings } from "./mappings.js";
       toast("正在重新加载");
       await waitForReload();
     } catch (err) {
-      if (err instanceof Unauthorized) return toLogin();
+      if (err instanceof Unauthorized) return;
       toast(err.message, true);
     }
   });

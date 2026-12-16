@@ -1,4 +1,4 @@
-import { Unauthorized } from "./api.js";
+import { isPositiveI64, Unauthorized } from "./api.js";
 
 export function createMappings({
   $,
@@ -6,7 +6,6 @@ export function createMappings({
   api,
   getConfig,
   getStatus,
-  toLogin,
   toast,
 }) {
   const knownPageSize = 50;
@@ -85,8 +84,7 @@ export function createMappings({
       });
       if (!signal.aborted) renderMappings(mappings);
     } catch (err) {
-      if (signal.aborted) return;
-      if (err instanceof Unauthorized) return toLogin();
+      if (signal.aborted || err instanceof Unauthorized) return;
       $("map-bound").innerHTML = mappingRowMessage(err.message);
     }
   }
@@ -119,8 +117,7 @@ export function createMappings({
           `第 ${offset + 1}–${offset + rows.length} 条`;
       $("map-next").disabled = !page.has_more;
     } catch (err) {
-      if (signal.aborted) return;
-      if (err instanceof Unauthorized) return toLogin();
+      if (signal.aborted || err instanceof Unauthorized) return;
       $("map-known").innerHTML = mappingRowMessage(err.message);
     }
     $("map-prev").disabled = offset === 0;
@@ -168,18 +165,16 @@ export function createMappings({
           toast("已解除映射");
           await refreshMappings();
         } catch (err) {
-          if (err instanceof Unauthorized) return toLogin();
+          if (err instanceof Unauthorized) return;
           toast(err.message, true);
         }
       }
     });
 
-  const MAX_I64 = 9223372036854775807n;
-
   $("map-form").addEventListener("submit", async (e) => {
     e.preventDefault();
     const id = $("map-id").value.trim();
-    if (!/^\d+$/.test(id) || BigInt(id) < 1n || BigInt(id) > MAX_I64) {
+    if (!isPositiveI64(id)) {
       return toast(
         "目标编号必须为 1 至 9223372036854775807 的正整数",
         true,
@@ -199,7 +194,7 @@ export function createMappings({
       toast("绑定已生效");
       await refreshMappings();
     } catch (err) {
-      if (err instanceof Unauthorized) return toLogin();
+      if (err instanceof Unauthorized) return;
       toast(err.message, true);
     }
   });

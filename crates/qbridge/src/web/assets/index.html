@@ -187,37 +187,13 @@
             </div>
 
             <div>
-              <div class="flex items-center justify-between mb-1.5">
-                <label
-                  for="init-secret-val"
-                  class="text-sm font-medium text-stone-700"
-                  >AppSecret</label
-                >
-                <button
-                  type="button"
-                  id="init-secret-mode-btn"
-                  class="text-xs text-stone-500 hover:text-stone-900 underline cursor-pointer"
-                >
-                  改用环境变量
-                </button>
-              </div>
-              <input
-                id="init-secret-val"
-                type="password"
-                autocomplete="new-password"
-                required
-                placeholder="输入机器人 AppSecret"
-                class="w-full h-10 px-3 rounded-lg border border-stone-300 bg-white focus:outline-none focus:ring-2 focus:ring-stone-900/15 focus:border-stone-500"
-              />
-              <input
-                id="init-secret-env"
-                type="text"
-                autocomplete="off"
-                hidden
-                value="QBRIDGE_QQ_SECRET"
-                placeholder="QBRIDGE_QQ_SECRET"
-                class="w-full h-10 px-3 rounded-lg border border-stone-300 bg-white font-mono focus:outline-none focus:ring-2 focus:ring-stone-900/15 focus:border-stone-500"
-              />
+              <span class="block text-sm font-medium text-stone-700 mb-1.5"
+                >AppSecret</span
+              >
+              <div
+                id="init-secret"
+                data-default-env="QBRIDGE_QQ_SECRET"
+              ></div>
             </div>
 
             <div>
