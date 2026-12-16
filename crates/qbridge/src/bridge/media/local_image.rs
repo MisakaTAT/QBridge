@@ -87,11 +87,11 @@ impl LocalImage {
         if key.version.len <= MARKDOWN_IMAGE_MAX_BYTES as u64 {
             let mut bytes = Vec::with_capacity(key.version.len as usize);
             limited.read_to_end(&mut bytes).await.map_err(file_error)?;
-            key.check(&file, bytes.len() as u64).await?;
+            key.check_fd(&file, bytes.len() as u64).await?;
             Ok(Self::Memory(ImageBytes::new(Bytes::from(bytes))))
         } else {
             let hashes = MediaHashes::read(&mut limited).await?;
-            key.check(&file, hashes.size).await?;
+            key.check_fd(&file, hashes.size).await?;
             Ok(Self::File {
                 key,
                 file: Box::new(Mutex::new(file)),
@@ -102,17 +102,20 @@ impl LocalImage {
 }
 
 impl FileKey {
-    async fn check(&self, file: &File, read: u64) -> Result<(), ActionError> {
+    async fn check_fd(&self, file: &File, read: u64) -> Result<(), ActionError> {
         if read != self.version.len
             || FileVersion::new(&file.metadata().await.map_err(file_error)?) != self.version
         {
             return Err(ActionError::LocalImageChanged);
         }
-        self.check_path().await
+        Ok(())
     }
 
-    pub(super) async fn check_path(&self) -> Result<(), ActionError> {
-        let metadata = fs::metadata(&self.path)
+    pub(super) async fn check_open_file(&self, file: &Mutex<File>) -> Result<(), ActionError> {
+        let metadata = file
+            .lock()
+            .await
+            .metadata()
             .await
             .map_err(|_| ActionError::LocalImageChanged)?;
         if FileVersion::new(&metadata) != self.version {

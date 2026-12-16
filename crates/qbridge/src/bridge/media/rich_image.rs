@@ -50,12 +50,11 @@ impl Image {
             Self::Local(image) => match &***image {
                 LocalImage::Memory(image) => (image, name),
                 LocalImage::File { key, file, hashes } => {
-                    key.check_path().await?;
                     let result = qq
                         .upload_open_file_chunked(peer, 1, name, file, hashes)
                         .await;
-                    // 文件变化时丢弃本次凭据，再用新版本重新计算摘要
-                    key.check_path().await?;
+                    // 上传期间若已打开的文件被原地改动，丢弃本次凭据并重算摘要
+                    key.check_open_file(file).await?;
                     return Ok(result?);
                 }
             },
@@ -122,20 +121,13 @@ impl RichImages {
                 ),
             };
             let md5 = image.md5().to_owned();
-            if let Some(info) = store
-                .images()
-                .image_file_info(scene, &md5, store.now())
-                .await?
-            {
-                tracing::debug!(scene = scene_name, cache_hit = true, "rich image file_info");
-                return Ok(info);
-            }
             let store = store.clone();
             let qq = bridge.qq.clone();
             let peer = peer.clone();
             let name = media.file_name.clone();
             let result = flights.run(&bridge.media.tasks, scene_name, md5.clone(), false, move || async move {
                 if let Some(info) = store.images().image_file_info(scene, &md5, store.now()).await? {
+                    tracing::debug!(scene = scene_name, cache_hit = true, "rich image file_info");
                     return Ok(info);
                 }
                 let uploaded = image.upload(&qq, &peer, &name).await?;

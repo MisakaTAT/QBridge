@@ -50,8 +50,13 @@ async fn resolve_remote(bridge: &Bridge, url: &str) -> Result<MarkdownImage, Act
     let remote = &bridge.media.remote_images;
     if remote.uses_material(url)? {
         let image = remote.download(url).await?;
-        check_download_size(&image)?;
-        return upload(bridge, &image, image.file_name).await;
+        return upload_with_origin(
+            bridge,
+            &image,
+            image.file_name,
+            super::materials::ImageOrigin::Downloaded,
+        )
+        .await;
     }
     let dimensions = match remote.probe(url).await {
         Ok(Some(size)) => Some(size),
@@ -70,16 +75,6 @@ async fn resolve_remote(bridge: &Bridge, url: &str) -> Result<MarkdownImage, Act
         url: url.to_owned(),
         dimensions,
     })
-}
-
-pub(super) fn check_download_size(image: &ImageBytes) -> Result<(), ActionError> {
-    if image.bytes.len() > MARKDOWN_IMAGE_MAX_BYTES {
-        return Err(ActionError::ImageTooLarge {
-            bytes: image.bytes.len() as u64,
-            limit_bytes: MARKDOWN_IMAGE_MAX_BYTES,
-        });
-    }
-    Ok(())
 }
 
 pub(in crate::bridge) async fn resolve(
@@ -119,10 +114,25 @@ pub(in crate::bridge) async fn upload(
     image: &ImageBytes,
     file_name: &str,
 ) -> Result<MarkdownImage, ActionError> {
+    upload_with_origin(
+        bridge,
+        image,
+        file_name,
+        super::materials::ImageOrigin::LocalOrInline,
+    )
+    .await
+}
+
+async fn upload_with_origin(
+    bridge: &Bridge,
+    image: &ImageBytes,
+    file_name: &str,
+    origin: super::materials::ImageOrigin,
+) -> Result<MarkdownImage, ActionError> {
     let url = bridge
         .media
         .materials
-        .reuse_or_upload(image, file_name)
+        .reuse_or_upload(image, file_name, origin)
         .await?;
     Ok(MarkdownImage {
         url,

@@ -59,13 +59,6 @@ pub(super) async fn send_bound(
     if dropped_faces != 0 && !actions_only && !has_body(&message) {
         return Err(ActionError::Unsupported(UnsupportedKind::Segment));
     }
-    for segment in &message.0 {
-        if let Segment::Reply(id) = segment
-            && bridge.store.messages().is_snapshot(*id).await?
-        {
-            return Err(crate::store::Error::QuoteReferenceUnavailable.into());
-        }
-    }
     if !bridge.group_member_mentions
         && matches!(request.target, Target::Group(_))
         && message

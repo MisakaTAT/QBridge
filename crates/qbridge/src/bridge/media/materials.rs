@@ -136,17 +136,9 @@ impl Materials {
         self: &Arc<Self>,
         image: &ImageBytes,
         file_name: &str,
+        origin: ImageOrigin,
     ) -> Result<String, ActionError> {
-        check_size(&image.bytes)?;
-        if let Some(url) = self
-            .store
-            .images()
-            .material_url(&image.md5, self.store.now())
-            .await?
-        {
-            tracing::debug!(cache_hit = true, "material image");
-            return Ok(url);
-        }
+        check_size(&image.bytes, origin)?;
         let state = self.clone();
         let bytes = image.bytes.clone();
         let md5 = image.md5.clone();
@@ -166,6 +158,7 @@ impl Materials {
                         .material_url(&md5, state.store.now())
                         .await?
                     {
+                        tracing::debug!(cache_hit = true, "material image");
                         return Ok(url);
                     }
                     Ok(state.upload(permit, &bytes, &md5, &file_name).await?.url)
@@ -180,7 +173,17 @@ impl Materials {
         image: &ImageBytes,
         file_name: &str,
     ) -> Result<UploadedMediaImage, ActionError> {
-        check_size(&image.bytes)?;
+        self.upload_explicit_with_origin(image, file_name, ImageOrigin::LocalOrInline)
+            .await
+    }
+
+    pub(super) async fn upload_explicit_with_origin(
+        self: &Arc<Self>,
+        image: &ImageBytes,
+        file_name: &str,
+        origin: ImageOrigin,
+    ) -> Result<UploadedMediaImage, ActionError> {
+        check_size(&image.bytes, origin)?;
         self.upload(
             self.maintenance.read().await,
             &image.bytes,
@@ -531,11 +534,28 @@ fn is_transient_delete_error(error: &QqError) -> bool {
     matches!(error, QqError::Network(_)) || matches!(error.http_status(), Some(408 | 500..))
 }
 
-fn check_size(bytes: &[u8]) -> Result<(), ActionError> {
-    if bytes.is_empty() || bytes.len() > MARKDOWN_IMAGE_MAX_BYTES {
+#[derive(Clone, Copy)]
+pub(super) enum ImageOrigin {
+    Downloaded,
+    LocalOrInline,
+}
+
+fn check_size(bytes: &[u8], origin: ImageOrigin) -> Result<(), ActionError> {
+    if bytes.is_empty() {
         return Err(ActionError::BadParam(
             "media image must be between 1 byte and 10 MB".into(),
         ));
+    }
+    if bytes.len() > MARKDOWN_IMAGE_MAX_BYTES {
+        return match origin {
+            ImageOrigin::Downloaded => Err(ActionError::ImageTooLarge {
+                bytes: bytes.len() as u64,
+                limit_bytes: MARKDOWN_IMAGE_MAX_BYTES,
+            }),
+            ImageOrigin::LocalOrInline => Err(ActionError::BadParam(
+                "media image must be between 1 byte and 10 MB".into(),
+            )),
+        };
     }
     Ok(())
 }

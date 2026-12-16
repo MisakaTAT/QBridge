@@ -127,9 +127,12 @@ impl MediaPipeline {
         name: Option<&str>,
     ) -> Result<UploadedMediaImage, ActionError> {
         let image = self.remote_images.download(url).await?;
-        markdown_image::check_download_size(&image)?;
         self.materials
-            .upload_explicit(&image, name.unwrap_or(image.file_name))
+            .upload_explicit_with_origin(
+                &image,
+                name.unwrap_or(image.file_name),
+                materials::ImageOrigin::Downloaded,
+            )
             .await
     }
 
