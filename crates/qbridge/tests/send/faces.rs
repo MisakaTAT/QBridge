@@ -7,7 +7,11 @@ const BARE: &str = "[CQ:face,id=2]";
 async fn sends_and_caches_face_names_as_merged_text() {
     let service = service().await;
     let store = memory_store();
-    let user = store.identity(IdentityKind::User, "USER").await.unwrap();
+    let user = store
+        .identities()
+        .identity(IdentityKind::User, "USER")
+        .await
+        .unwrap();
     let bridge = service.bridge(store);
     let cases = [
         (
@@ -57,8 +61,16 @@ async fn sends_and_caches_face_names_as_merged_text() {
 async fn pure_face_fails_but_set_group_can_execute_without_sending_a_message() {
     let service = service().await;
     let store = memory_store();
-    let group = store.identity(IdentityKind::Group, "GROUP").await.unwrap();
-    let member = store.identity(IdentityKind::User, "MEMBER").await.unwrap();
+    let group = store
+        .identities()
+        .identity(IdentityKind::Group, "GROUP")
+        .await
+        .unwrap();
+    let member = store
+        .identities()
+        .identity(IdentityKind::User, "MEMBER")
+        .await
+        .unwrap();
     let bridge = service.bridge(store);
     for message in [
         json!(BARE),
@@ -97,8 +109,16 @@ async fn pure_face_fails_but_set_group_can_execute_without_sending_a_message() {
 async fn quick_reply_requires_content_besides_the_automatic_mention() {
     let service = service().await;
     let store = memory_store();
-    let group = store.identity(IdentityKind::Group, "GROUP").await.unwrap();
-    let member = store.identity(IdentityKind::User, "MEMBER").await.unwrap();
+    let group = store
+        .identities()
+        .identity(IdentityKind::Group, "GROUP")
+        .await
+        .unwrap();
+    let member = store
+        .identities()
+        .identity(IdentityKind::User, "MEMBER")
+        .await
+        .unwrap();
     let id = cached_inbound(&store, group, "IN", None, now()).await;
     let bridge = service.bridge(store);
     let quick = |reply: Value| {

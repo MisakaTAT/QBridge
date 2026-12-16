@@ -232,6 +232,7 @@ async fn a_private_event_wins_over_a_request_started_in_the_same_second() {
     let store = store();
     let user = UserOpenId::new("USER").unwrap();
     store
+        .identities()
         .identity(IdentityKind::User, user.as_str())
         .await
         .unwrap();

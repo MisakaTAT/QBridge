@@ -128,13 +128,9 @@ fn read_health_response(stream: &mut impl std::io::Read) -> std::io::Result<()> 
             return Ok(());
         }
     }
-    if buf[..total] == *HEALTH_RESPONSE {
-        Ok(())
-    } else {
-        Err(std::io::Error::other(
-            "local healthcheck socket returned an unexpected response",
-        ))
-    }
+    Err(std::io::Error::other(
+        "local healthcheck socket returned an unexpected response",
+    ))
 }
 
 #[cfg(target_os = "linux")]

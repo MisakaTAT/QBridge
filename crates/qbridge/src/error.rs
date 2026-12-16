@@ -226,3 +226,9 @@ impl From<QqError> for ActionError {
         Self::Platform(error)
     }
 }
+
+impl From<ActionError> for qbridge_ob11::Response {
+    fn from(error: ActionError) -> Self {
+        Self::failed(error.retcode(), error.reason(), error.message())
+    }
+}

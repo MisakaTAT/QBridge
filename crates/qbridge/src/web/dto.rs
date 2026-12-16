@@ -362,15 +362,11 @@ impl ConfigDto {
         };
         let webhook =
             if self.qq.source == QqSource::Webhook || !self.qq.webhook_bind.trim().is_empty() {
-                if self.qq.webhook_bind.trim().is_empty() && self.qq.source != QqSource::Webhook {
-                    None
-                } else {
-                    let bind = parse_socket_addr("qq.webhook.bind", &self.qq.webhook_bind)?;
-                    Some(WebhookConfig {
-                        bind,
-                        path: self.qq.webhook_path.trim().to_owned(),
-                    })
-                }
+                let bind = parse_socket_addr("qq.webhook.bind", &self.qq.webhook_bind)?;
+                Some(WebhookConfig {
+                    bind,
+                    path: self.qq.webhook_path.trim().to_owned(),
+                })
             } else {
                 None
             };

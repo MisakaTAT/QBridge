@@ -72,7 +72,11 @@ async fn five_face_samples_render_and_reread_in_both_onebot_formats() {
 async fn face_priority_fallback_and_group_mentions_preserve_original_order() {
     let service = service().await;
     let store = memory_store();
-    let target = store.identity(IdentityKind::User, "MENTION").await.unwrap();
+    let target = store
+        .identities()
+        .identity(IdentityKind::User, "MENTION")
+        .await
+        .unwrap();
     let bridge = service.bridge(store);
     let literal = "<@MENTION>[CQ:at,qq=all]";
     let ext = STANDARD.encode(json!({"text":literal}).to_string());

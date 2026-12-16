@@ -34,7 +34,6 @@ pub(super) async fn translate_friend(
         bridge,
         time,
         notice(
-            time,
             notice_type,
             None,
             None,
@@ -83,7 +82,6 @@ pub(super) async fn translate_group_robot(
         bridge,
         time,
         notice(
-            time,
             notice_type,
             Some(sub_type),
             Some(group_id),
@@ -122,7 +120,6 @@ pub(super) async fn translate_group_message_notice(
         bridge,
         time,
         notice(
-            time,
             notice_type,
             Some("create"),
             Some(group_id),
@@ -152,7 +149,6 @@ pub(super) async fn translate_c2c_message_notice(
         bridge,
         time,
         notice(
-            time,
             notice_type,
             Some("create"),
             None,
@@ -213,7 +209,6 @@ pub(super) async fn translate_interaction(
         _ => return Ok(None),
     };
     let mut notice = notice(
-        time,
         "interaction",
         Some("button"),
         group_id,
@@ -239,7 +234,6 @@ pub(super) fn notice_event(bridge: &Bridge, time: i64, notice: NoticeEvent) -> E
 
 #[allow(clippy::too_many_arguments)]
 fn notice(
-    _time: i64,
     notice_type: &'static str,
     sub_type: Option<&'static str>,
     group_id: Option<i64>,
@@ -330,7 +324,6 @@ pub(super) async fn translate_group_member(
         bridge,
         time,
         notice(
-            time,
             notice_type,
             Some(sub_type),
             Some(group_id),

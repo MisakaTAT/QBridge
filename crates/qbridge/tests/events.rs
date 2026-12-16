@@ -29,6 +29,7 @@ async fn rereads_inbound_numbers_after_reopen_and_old_number_reuse() {
     mappings.users.insert("AUTHOR".into(), 31);
     mappings.users.insert("MENTION".into(), 32);
     store
+        .identities()
         .apply_custom_mappings(&mappings, 10_000)
         .await
         .unwrap();
@@ -62,6 +63,7 @@ async fn rereads_inbound_numbers_after_reopen_and_old_number_reuse() {
         ("OTHER".into(), 32),
     ]);
     store
+        .identities()
         .apply_custom_mappings(&mappings, 10_000)
         .await
         .unwrap();
@@ -143,9 +145,17 @@ async fn translates_c2c_messages_and_caches_content() {
     .unwrap();
     assert_eq!(cached["message_id"], id);
     assert_eq!(cached["message"][0]["data"]["text"], "hello");
-    let user = store.identity(IdentityKind::User, "USER").await.unwrap();
+    let user = store
+        .identities()
+        .identity(IdentityKind::User, "USER")
+        .await
+        .unwrap();
     assert_eq!(value["user_id"], user);
-    let quote = store.quote(&private_peer("USER"), id, 0).await.unwrap();
+    let quote = store
+        .messages()
+        .quote(&private_peer("USER"), id, 0)
+        .await
+        .unwrap();
     assert_eq!(quote.reference.as_deref(), Some("REF"));
 }
 
@@ -353,9 +363,14 @@ async fn expired_quotes_rebuild_once_for_concurrent_reads_without_extending_the_
         )
         .with_prepend_self_mention_on_group_at(true);
     let time = now();
-    let group = store.identity(IdentityKind::Group, "GROUP").await.unwrap();
+    let group = store
+        .identities()
+        .identity(IdentityKind::Group, "GROUP")
+        .await
+        .unwrap();
     let original = json!([{"type": "text", "data": {"text": "original"}}]);
     let real_id = store
+        .messages()
         .save_outbound(
             &group_peer("GROUP"),
             "A",
@@ -407,6 +422,7 @@ async fn expired_quotes_rebuild_once_for_concurrent_reads_without_extending_the_
 
     // An existing outbound message can acquire a fresh expiry on stream updates.
     store
+        .messages()
         .update_outbound(real_id, time + 11, time + 20, &original, None)
         .await
         .unwrap();
@@ -441,7 +457,11 @@ async fn group_replies_select_the_latest_unexpired_message_in_the_same_conversat
     let store = memory_store();
     let bridge = service.bridge(store.clone());
     let time = now();
-    let group = store.identity(IdentityKind::Group, "GROUP").await.unwrap();
+    let group = store
+        .identities()
+        .identity(IdentityKind::Group, "GROUP")
+        .await
+        .unwrap();
     let peer = group_peer("GROUP");
     let reference = Some("REFIDX_SHARED");
     let original = message_event("group", group, "original", time);
@@ -458,6 +478,7 @@ async fn group_replies_select_the_latest_unexpired_message_in_the_same_conversat
     .unwrap()
     .unwrap();
     let bot_id = store
+        .messages()
         .save_outbound(
             &peer,
             "BOT",
@@ -484,8 +505,13 @@ async fn group_replies_select_the_latest_unexpired_message_in_the_same_conversat
             time + 300,
         ),
     ] {
-        store.identity(kind, scope.openid()).await.unwrap();
         store
+            .identities()
+            .identity(kind, scope.openid())
+            .await
+            .unwrap();
+        store
+            .messages()
             .save_outbound(
                 &scope,
                 id,
@@ -549,12 +575,24 @@ async fn translates_group_messages_with_member_identity_and_reference() {
     assert_eq!(value["sender"]["role"], "admin");
     assert_eq!(value["to_me"], true);
     assert_eq!(value["qq"]["event_type"], "GROUP_AT_MESSAGE_CREATE");
-    let group = store.identity(IdentityKind::Group, "GROUP").await.unwrap();
-    let member = store.identity(IdentityKind::User, "MEMBER").await.unwrap();
+    let group = store
+        .identities()
+        .identity(IdentityKind::Group, "GROUP")
+        .await
+        .unwrap();
+    let member = store
+        .identities()
+        .identity(IdentityKind::User, "MEMBER")
+        .await
+        .unwrap();
     assert_eq!(value["group_id"], group);
     assert_eq!(value["user_id"], member);
     let id = value["message_id"].as_i64().unwrap() as i32;
-    let quote = store.quote(&group_peer("GROUP"), id, 0).await.unwrap();
+    let quote = store
+        .messages()
+        .quote(&group_peer("GROUP"), id, 0)
+        .await
+        .unwrap();
     assert_eq!(quote.reference.as_deref(), Some("REF-G"));
 }
 
@@ -604,8 +642,16 @@ async fn translates_group_and_friend_notices() {
     assert_eq!(value["sub_type"], "invite");
     assert_eq!(value["qq"]["event_type"], "GROUP_ADD_ROBOT");
     assert_eq!(value["qq"]["event_id"], "E1");
-    let group = store.identity(IdentityKind::Group, "GROUP").await.unwrap();
-    let member = store.identity(IdentityKind::User, "MEMBER").await.unwrap();
+    let group = store
+        .identities()
+        .identity(IdentityKind::Group, "GROUP")
+        .await
+        .unwrap();
+    let member = store
+        .identities()
+        .identity(IdentityKind::User, "MEMBER")
+        .await
+        .unwrap();
     assert_eq!(value["group_id"], group);
     assert_eq!(value["user_id"], value["self_id"]);
     assert_eq!(value["operator_id"], member);
@@ -711,8 +757,16 @@ async fn translates_group_member_and_join_request_events() {
     assert_eq!(value["notice_type"], "group_increase");
     assert_eq!(value["sub_type"], "approve");
     assert_eq!(value["qq"]["event_type"], "GROUP_MEMBER_ADD");
-    let group = store.identity(IdentityKind::Group, "GROUP").await.unwrap();
-    let member = store.identity(IdentityKind::User, "MEMBER").await.unwrap();
+    let group = store
+        .identities()
+        .identity(IdentityKind::Group, "GROUP")
+        .await
+        .unwrap();
+    let member = store
+        .identities()
+        .identity(IdentityKind::User, "MEMBER")
+        .await
+        .unwrap();
     assert_eq!(value["group_id"], group);
     assert_eq!(value["user_id"], member);
     assert_eq!(
@@ -761,6 +815,7 @@ async fn translates_group_member_and_join_request_events() {
     assert_eq!(value["sub_type"], "add");
     assert_eq!(value["comment"], "注意安全");
     let applicant = store
+        .identities()
         .identity(IdentityKind::User, "APPLICANT")
         .await
         .unwrap();
@@ -902,6 +957,7 @@ async fn group_message_scene_reference_is_stored_for_quotes() {
         panic!("unexpected event")
     };
     let quote = store
+        .messages()
         .quote(&group_peer("GROUP"), message.message_id, 0)
         .await
         .unwrap();
@@ -934,6 +990,7 @@ async fn group_messages_preserve_explicit_mentions_and_whitespace() {
     .unwrap();
     let value = event_value(&bridge.translate(at_msg).await.unwrap());
     let other_id = store
+        .identities()
         .identity(IdentityKind::User, "OTHER_MEMBER")
         .await
         .unwrap();
@@ -1123,7 +1180,12 @@ async fn cached_group_at_reply_and_attachment_use_current_prefix_option_and_pres
         cached["raw_message"],
         format!("{cq_reply}[CQ:at,qq=10000] {cq_attachment}")
     );
-    let record = store.message(message_id, time).await.unwrap().unwrap();
+    let record = store
+        .messages()
+        .message(message_id, time)
+        .await
+        .unwrap()
+        .unwrap();
     let qbridge::store::CachedContent::Inbound { data: stored, .. } = record.content else {
         panic!("expected inbound message");
     };
@@ -1209,10 +1271,12 @@ async fn inbound_messages_capture_member_nickname_avatar_and_union_group_openid(
     assert_eq!(member_profile(&bridge, group_id, member_id).await, profile);
 
     store
+        .identities()
         .register_custom_mapping(IdentityKind::Group, "GROUP", 25, None, 10_000)
         .await
         .unwrap();
     store
+        .identities()
         .register_custom_mapping(IdentityKind::User, "MEMBER", 25, None, 10_000)
         .await
         .unwrap();
@@ -1243,8 +1307,16 @@ async fn group_messages_map_angle_bracket_and_qqbot_at_user_mentions() {
     }))
     .unwrap();
     let value = event_value(&bridge.translate(envelope).await.unwrap());
-    let mem_a = store.identity(IdentityKind::User, "MEM_A").await.unwrap();
-    let mem_b = store.identity(IdentityKind::User, "MEM_B").await.unwrap();
+    let mem_a = store
+        .identities()
+        .identity(IdentityKind::User, "MEM_A")
+        .await
+        .unwrap();
+    let mem_b = store
+        .identities()
+        .identity(IdentityKind::User, "MEM_B")
+        .await
+        .unwrap();
     assert_eq!(
         value["message"],
         json!([
@@ -1349,10 +1421,12 @@ async fn group_message_caches_all_group_user_fields_for_author_and_mentions() {
     let group_id = event["group_id"].as_i64().unwrap();
     let author_id = event["user_id"].as_i64().unwrap();
     let mention_id = store
+        .identities()
         .identity(IdentityKind::User, "MENTION_MEMBER")
         .await
         .unwrap();
     let id_only = store
+        .identities()
         .identity(IdentityKind::User, "ID_ONLY")
         .await
         .unwrap()

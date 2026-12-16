@@ -5,8 +5,16 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 async fn sends_cq_mentions_and_multiple_images_in_order_with_native_reply() {
     let service = service().await;
     let store = memory_store();
-    let group = store.identity(IdentityKind::Group, "GROUP").await.unwrap();
-    let member = store.identity(IdentityKind::User, "MEMBER").await.unwrap();
+    let group = store
+        .identities()
+        .identity(IdentityKind::Group, "GROUP")
+        .await
+        .unwrap();
+    let member = store
+        .identities()
+        .identity(IdentityKind::User, "MEMBER")
+        .await
+        .unwrap();
     let reply = cached_inbound(&store, group, "IN", Some("REF"), now()).await;
     let bridge = service.bridge(store);
     let image = format!("{}/image", service.base);
@@ -54,7 +62,11 @@ async fn sends_cq_mentions_and_multiple_images_in_order_with_native_reply() {
 async fn uploads_file_and_base64_before_sending_markdown_with_at_all() {
     let service = service().await;
     let store = memory_store();
-    let group = store.identity(IdentityKind::Group, "GROUP").await.unwrap();
+    let group = store
+        .identities()
+        .identity(IdentityKind::Group, "GROUP")
+        .await
+        .unwrap();
     let bridge = service.bridge(store).with_group_member_mentions(false);
     let path = concat!(env!("CARGO_MANIFEST_DIR"), "/examples/assets/test.png");
     let bytes = include_bytes!("../../examples/assets/test.png");

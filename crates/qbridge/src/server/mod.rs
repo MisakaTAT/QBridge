@@ -594,7 +594,7 @@ impl Hub {
         );
         if self.is_shutting_down() {
             span.in_scope(|| tracing::warn!("OB11 action rejected while shutting down"));
-            return failure(ActionError::ShuttingDown);
+            return ActionError::ShuttingDown.into();
         }
         match call.mode {
             Mode::Sync => {
@@ -625,13 +625,13 @@ impl Hub {
                         span_for_log.in_scope(|| {
                             tracing::warn!(mode = ?call.mode, "OB11 action queue full");
                         });
-                        failure(ActionError::QueueFull)
+                        ActionError::QueueFull.into()
                     }
                     Err(mpsc::error::TrySendError::Closed(_)) => {
                         span_for_log.in_scope(|| {
                             tracing::warn!(mode = ?call.mode, "OB11 action rejected while shutting down");
                         });
-                        failure(ActionError::ShuttingDown)
+                        ActionError::ShuttingDown.into()
                     }
                 }
             }
@@ -664,7 +664,7 @@ impl Hub {
             let response = match &result {
                 Ok(ActionOutcome::Ok(data)) => Response::ok(data.clone()),
                 Ok(ActionOutcome::Accepted) => Response::accepted(),
-                Err(error) => failure(error.clone()),
+                Err(error) => error.clone().into(),
             };
             span.record("status", status_name(&response));
             span.record("retcode", response.retcode);
@@ -740,9 +740,7 @@ impl Hub {
         &self,
         future: impl std::future::Future<Output = ()> + Send + 'static,
     ) {
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            self.tasks.spawn_on(future, &handle);
-        }
+        self.tasks.spawn(future);
     }
 
     pub fn shutdown(&self) {
@@ -755,10 +753,6 @@ impl Hub {
         self.shutdown();
         self.tasks.wait().await;
     }
-}
-
-fn failure(error: ActionError) -> Response {
-    Response::failed(error.retcode(), error.reason(), error.message())
 }
 
 fn status_name(response: &Response) -> &'static str {

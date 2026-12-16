@@ -169,7 +169,7 @@ async fn http_action(
                         );
                         return (
                             StatusCode::BAD_REQUEST,
-                            Json(failure(ActionError::BadParam(error.to_string()))),
+                            Json(Response::from(ActionError::BadParam(error.to_string()))),
                         )
                             .into_response();
                     }
@@ -229,16 +229,12 @@ async fn http_action(
                 detail = %error.log_detail(),
                 "OB11 inbound request rejected"
             );
-            let response = failure(error).with_echo(echo);
+            let response = Response::from(error).with_echo(echo);
             return Json(response).into_response();
         }
     };
     let response = hub.dispatch_with_ids(call, ids).await.with_echo(echo);
     Json(response).into_response()
-}
-
-fn failure(error: ActionError) -> Response {
-    Response::failed(error.retcode(), error.reason(), error.message())
 }
 
 async fn ws_universal(

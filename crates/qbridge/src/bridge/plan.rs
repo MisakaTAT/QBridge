@@ -283,19 +283,6 @@ pub fn plan(
                 active = true;
             }
             Segment::Other { kind, data } if kind == "wakeup" => {
-                if stream.is_some()
-                    && (matches!(target, Target::Group(_))
-                        || media.is_some()
-                        || markdown.is_some()
-                        || card.is_some()
-                        || input_notify.is_some()
-                        || !nodes.is_empty()
-                        || reply.is_some())
-                {
-                    return Err(ActionError::Unsupported(
-                        UnsupportedKind::MessageCombination,
-                    ));
-                }
                 if wakeup {
                     return Err(ActionError::Unsupported(
                         UnsupportedKind::MessageCombination,
@@ -439,9 +426,7 @@ fn set_media(slot: &mut Option<MediaPlan>, media: MediaPlan) -> Result<(), Actio
 }
 
 fn direct_media(kind: MediaKind, media: &Media) -> Result<MediaPlan, ActionError> {
-    for key in ["cache", "proxy", "timeout"] {
-        let _ = media.extra.get(key);
-    }
+    // 忽略 OB11 下载控制字段（cache/proxy/timeout）。
     if let Some(value) = media.extra.get("type")
         && !value.is_null()
         && value.as_str().is_none_or(|value| !value.is_empty())

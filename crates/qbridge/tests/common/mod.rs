@@ -243,7 +243,10 @@ pub async fn cache_inbound(
         }
         Peer::Group(group) => {
             let member = MemberOpenId::new("FIXTURE_SENDER").unwrap();
-            store.identity(IdentityKind::User, member.as_str()).await?;
+            store
+                .identities()
+                .identity(IdentityKind::User, member.as_str())
+                .await?;
             data["group_openid"] = json!(group.as_str());
             data["author"] = json!({"member_openid":member.as_str()});
             ("GROUP_MESSAGE_CREATE", Some(member))
@@ -261,6 +264,7 @@ pub async fn cache_inbound(
         segments,
     };
     store
+        .messages()
         .save_inbound(peer, official_id, created, expires, body, reference)
         .await
 }

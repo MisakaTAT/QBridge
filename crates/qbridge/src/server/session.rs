@@ -87,7 +87,7 @@ async fn run_with_observer(
                 let immediate = if role.accepts_actions() {
                     handle_request(&hub, &text, &mut tasks)
                 } else {
-                    Some(failure(ActionError::UnknownAction))
+                    Some(ActionError::UnknownAction.into())
                 };
                 if let Some(response) = immediate
                     && !ws.send_text(&serde_json::to_string(&response).unwrap_or_default()).await {
@@ -170,23 +170,12 @@ fn handle_request(hub: &Arc<Hub>, text: &str, tasks: &mut JoinSet<Response>) -> 
                 detail = %error.log_detail(),
                 "OB11 inbound request rejected"
             );
-            return Some(with_echo(failure(error), echo));
+            return Some(Response::from(error).with_echo(echo));
         }
     };
     let hub = hub.clone();
-    tasks.spawn(async move { with_echo(hub.dispatch_with_ids(call, ids).await, echo) });
+    tasks.spawn(async move { hub.dispatch_with_ids(call, ids).await.with_echo(echo) });
     None
-}
-
-fn failure(error: ActionError) -> Response {
-    Response::failed(error.retcode(), error.reason(), error.message())
-}
-
-fn with_echo(response: Response, echo: Option<Value>) -> Response {
-    match echo {
-        Some(echo) => response.with_echo(Some(echo)),
-        None => response,
-    }
 }
 
 enum EventResult {

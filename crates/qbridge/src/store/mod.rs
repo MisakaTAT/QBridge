@@ -13,11 +13,11 @@ mod outbox;
 pub(crate) mod profile;
 mod schema;
 pub(crate) use inbox::{Inbox, InboxReader};
+pub(crate) use mapping::KnownIdentity;
 pub use mapping::{
-    CustomMappings, IdentityIdMode, IdentityKind, IdentityOptions, MappingChange, MappingError,
-    UnregisterOutcome,
+    CustomMappings, Identities, IdentityError, IdentityIdMode, IdentityKind, IdentityOptions,
+    MappingChange, MappingError, UnregisterOutcome,
 };
-pub(crate) use mapping::{IdentityError, KnownIdentity};
 pub(crate) use outbox::Outbox;
 use serde::Serialize;
 use serde_json::Value;
@@ -90,7 +90,7 @@ pub enum Error {
 }
 
 #[derive(Debug, thiserror::Error)]
-pub(crate) enum ReplyError {
+pub enum ReplyError {
     #[error("reply context is unavailable")]
     Unavailable,
     #[error("reply limit exceeded")]
@@ -615,11 +615,11 @@ impl Store {
         profile::Profiles(self)
     }
 
-    pub(crate) fn messages(&self) -> Messages<'_> {
+    pub fn messages(&self) -> Messages<'_> {
         Messages(self)
     }
 
-    pub(crate) fn identities(&self) -> mapping::Identities<'_> {
+    pub fn identities(&self) -> mapping::Identities<'_> {
         mapping::Identities(self)
     }
 
@@ -760,7 +760,7 @@ impl Store {
     }
 }
 
-pub(crate) struct Messages<'a>(&'a Store);
+pub struct Messages<'a>(&'a Store);
 
 impl Messages<'_> {
     /// 缓存完整 QQ 事件体。重复的官方 ID 返回 None。
@@ -1211,86 +1211,6 @@ impl Messages<'_> {
 }
 
 impl Store {
-    pub async fn save_inbound(
-        &self,
-        peer: &Peer,
-        official_id: &str,
-        created: i64,
-        expires: i64,
-        content: InboundBody<'_>,
-        reference: Option<&str>,
-    ) -> Result<Option<i32>, Error> {
-        self.messages()
-            .save_inbound(peer, official_id, created, expires, content, reference)
-            .await
-    }
-
-    pub async fn save_outbound(
-        &self,
-        peer: &Peer,
-        official_id: &str,
-        created: i64,
-        expires: i64,
-        segments: &Value,
-        reference: Option<&str>,
-    ) -> Result<i32, Error> {
-        self.messages()
-            .save_outbound(peer, official_id, created, expires, segments, reference)
-            .await
-    }
-
-    pub async fn update_outbound(
-        &self,
-        id: i32,
-        created: i64,
-        expires: i64,
-        segments: &Value,
-        reference: Option<&str>,
-    ) -> Result<(), Error> {
-        self.messages()
-            .update_outbound(id, created, expires, segments, reference)
-            .await
-    }
-
-    pub async fn message(&self, id: i32, now: i64) -> Result<Option<CachedMessage>, Error> {
-        self.messages().message(id, now).await
-    }
-
-    pub async fn quote(&self, peer: &Peer, id: i32, now: i64) -> Result<Quote, Error> {
-        self.messages().quote(peer, id, now).await
-    }
-
-    pub async fn reserve_reply(
-        &self,
-        peer: &Peer,
-        reply: Option<i32>,
-        now: i64,
-    ) -> Result<ReplyContext, Error> {
-        Ok(self.messages().reserve_reply(peer, reply, now).await?)
-    }
-
-    pub async fn mark_reply_exhausted(&self, message_id: i32, peer: &Peer) -> Result<(), Error> {
-        self.messages().mark_reply_exhausted(message_id, peer).await
-    }
-
-    pub async fn recall_target(&self, id: i32) -> Result<RecallTarget, Error> {
-        self.messages().recall_target(id).await
-    }
-
-    pub async fn remove_outbound(&self, id: i32) -> Result<(), Error> {
-        self.messages().remove_outbound(id).await
-    }
-
-    pub async fn remove_recalled(&self, id: i32) -> Result<(), Error> {
-        self.messages().remove_recalled(id).await
-    }
-
-    pub async fn image_url(&self, file: &str, now: i64) -> Result<Option<String>, Error> {
-        self.messages().image_url(file, now).await
-    }
-}
-
-impl Store {
     /// 删除过期消息，返回删除条数。
     pub async fn clean_expired(&self, now: i64) -> Result<usize, Error> {
         self.call(move |connection| {
@@ -1397,11 +1317,13 @@ mod tests {
         let path = dir.path().join("qbridge.sqlite");
         let store = Store::open(&path, "app").unwrap();
         let user_id = store
+            .identities()
             .identity(IdentityKind::User, "USER_OPENID")
             .await
             .unwrap();
         let peer = Peer::User(UserOpenId::new("USER_OPENID").unwrap());
         let msg_id = store
+            .messages()
             .save_outbound(
                 &peer,
                 "OUT_1",
@@ -1425,14 +1347,17 @@ mod tests {
         });
         locked_rx.recv().unwrap();
 
-        let cached = tokio::time::timeout(Duration::from_secs(2), store.message(msg_id, 200))
-            .await
-            .expect("read blocked on writer lock")
-            .unwrap();
+        let cached = tokio::time::timeout(
+            Duration::from_secs(2),
+            store.messages().message(msg_id, 200),
+        )
+        .await
+        .expect("read blocked on writer lock")
+        .unwrap();
         assert!(cached.is_some());
         let openid = tokio::time::timeout(
             Duration::from_secs(2),
-            store.openid(IdentityKind::User, user_id),
+            store.identities().openid(IdentityKind::User, user_id),
         )
         .await
         .expect("openid read blocked on writer lock")

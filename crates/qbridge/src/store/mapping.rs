@@ -28,7 +28,7 @@ pub enum MappingError {
 }
 
 #[derive(Debug, thiserror::Error)]
-pub(crate) enum IdentityError {
+pub enum IdentityError {
     #[error("target id is already bound to another OpenID")]
     Conflict,
     #[error("invalid storage configuration")]
@@ -399,7 +399,7 @@ impl IdentityCache {
     }
 }
 
-pub(crate) struct Identities<'a>(pub(super) &'a Store);
+pub struct Identities<'a>(pub(super) &'a Store);
 
 impl Identities<'_> {
     /// 查询或分配号码。同一个用户 OpenID 在私聊和群聊中共用一行。
@@ -769,51 +769,6 @@ impl Identities<'_> {
 }
 
 impl Store {
-    pub async fn identity(&self, kind: IdentityKind, openid: &str) -> Result<i64, Error> {
-        self.identities().identity(kind, openid).await
-    }
-
-    pub async fn openid(&self, kind: IdentityKind, id: i64) -> Result<Option<String>, Error> {
-        self.identities().openid(kind, id).await
-    }
-
-    pub async fn apply_custom_mappings(
-        &self,
-        mappings: &CustomMappings,
-        self_id: i64,
-    ) -> Result<(), Error> {
-        self.identities()
-            .apply_custom_mappings(mappings, self_id)
-            .await
-    }
-
-    pub async fn register_custom_mapping(
-        &self,
-        kind: IdentityKind,
-        openid: &str,
-        target_id: i64,
-        mapping_file: Option<&Path>,
-        self_id: i64,
-    ) -> Result<MappingChange, Error> {
-        Ok(self
-            .identities()
-            .register_custom_mapping(kind, openid, target_id, mapping_file, self_id)
-            .await?)
-    }
-
-    pub async fn unregister_custom_mapping(
-        &self,
-        kind: IdentityKind,
-        openid: &str,
-        mapping_file: Option<&Path>,
-        self_id: i64,
-    ) -> Result<UnregisterOutcome, Error> {
-        Ok(self
-            .identities()
-            .unregister_custom_mapping(kind, openid, mapping_file, self_id)
-            .await?)
-    }
-
     pub(super) fn ensure_mapping(
         &self,
         transaction: &Transaction<'_>,

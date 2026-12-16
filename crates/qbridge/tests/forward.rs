@@ -30,7 +30,11 @@ fn custom(name: &str, id: &str, content: Message) -> Node {
 }
 
 async fn cached(store: &Store, value: serde_json::Value) -> i32 {
-    store.identity(IdentityKind::Group, "CACHE").await.unwrap();
+    store
+        .identities()
+        .identity(IdentityKind::Group, "CACHE")
+        .await
+        .unwrap();
     cache_inbound(
         store,
         &group_peer("CACHE"),
@@ -147,7 +151,11 @@ async fn ignores_replies_inside_cached_and_nested_forward_nodes() {
 async fn sending_a_forward_keeps_its_outer_reply() {
     let service = service().await;
     let store = memory_store();
-    let group = store.identity(IdentityKind::Group, "GROUP").await.unwrap();
+    let group = store
+        .identities()
+        .identity(IdentityKind::Group, "GROUP")
+        .await
+        .unwrap();
     let time = now();
     let original_id = cache_inbound(
         &store,
@@ -191,7 +199,11 @@ async fn sending_a_forward_keeps_its_outer_reply() {
 async fn forward_renders_face_names_and_prunes_empty_custom_and_reference_nodes() {
     let service = service().await;
     let store = memory_store();
-    let target = store.identity(IdentityKind::User, "USER").await.unwrap();
+    let target = store
+        .identities()
+        .identity(IdentityKind::User, "USER")
+        .await
+        .unwrap();
     let bridge = service.bridge(store);
     let time = now();
     let incoming = |id: &str, content: &str| {
@@ -329,9 +341,21 @@ async fn forward_mentions_use_the_original_group_and_only_local_profiles() {
         .unwrap()
         .to_value(qbridge_ob11::MessageFormat::Array);
     let source_id = i32::try_from(event["message_id"].as_i64().unwrap()).unwrap();
-    let group_b = store.identity(IdentityKind::Group, "B").await.unwrap();
-    let member = store.identity(IdentityKind::User, "MEMBER").await.unwrap();
-    let unnamed = store.identity(IdentityKind::User, "UNNAMED").await.unwrap();
+    let group_b = store
+        .identities()
+        .identity(IdentityKind::Group, "B")
+        .await
+        .unwrap();
+    let member = store
+        .identities()
+        .identity(IdentityKind::User, "MEMBER")
+        .await
+        .unwrap();
+    let unnamed = store
+        .identities()
+        .identity(IdentityKind::User, "UNNAMED")
+        .await
+        .unwrap();
     let at = Segment::At(AtTarget::User(member));
     let node = custom(
         "ignored",
@@ -372,6 +396,7 @@ async fn private_forward_keeps_structured_mentions_and_literal_unmapped_numbers(
     let mut mappings = CustomMappings::default();
     mappings.users.insert("MEMBER".into(), 31);
     store
+        .identities()
         .apply_custom_mappings(&mappings, 10_000)
         .await
         .unwrap();
@@ -429,6 +454,7 @@ async fn private_forward_keeps_structured_mentions_and_literal_unmapped_numbers(
     );
     assert!(
         store
+            .identities()
             .openid(IdentityKind::User, 98_765)
             .await
             .unwrap()
@@ -439,6 +465,7 @@ async fn private_forward_keeps_structured_mentions_and_literal_unmapped_numbers(
         .users
         .extend([("MEMBER".into(), 41), ("NEW".into(), 98_765)]);
     store
+        .identities()
         .apply_custom_mappings(&mappings, 20_000)
         .await
         .unwrap();
@@ -556,7 +583,11 @@ async fn uploads_a_remote_image_once_across_nested_and_cached_nodes() {
             Segment::Image(media(&image_url)),
         ]),
     );
-    let group = store.identity(IdentityKind::Group, "GROUP").await.unwrap();
+    let group = store
+        .identities()
+        .identity(IdentityKind::Group, "GROUP")
+        .await
+        .unwrap();
     let result = send::send(
         &bridge,
         SendMsg {
@@ -583,7 +614,13 @@ async fn uploads_a_remote_image_once_across_nested_and_cached_nodes() {
         1
     );
     let sent_id = result["message_id"].as_i64().unwrap() as i32;
-    let CachedContent::Outbound(sent) = store.message(sent_id, 20).await.unwrap().unwrap().content
+    let CachedContent::Outbound(sent) = store
+        .messages()
+        .message(sent_id, 20)
+        .await
+        .unwrap()
+        .unwrap()
+        .content
     else {
         panic!("expected outbound segments")
     };
@@ -595,8 +632,13 @@ async fn rejects_local_images_from_nested_cached_nodes() {
     let store = memory_store();
     let service = service().await;
     let bridge = service.bridge(store.clone());
-    store.identity(IdentityKind::Group, "CACHE").await.unwrap();
+    store
+        .identities()
+        .identity(IdentityKind::Group, "CACHE")
+        .await
+        .unwrap();
     let id = store
+        .messages()
         .save_outbound(
             &group_peer("CACHE"),
             "official",

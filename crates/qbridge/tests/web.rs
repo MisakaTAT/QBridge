@@ -770,6 +770,7 @@ async fn mappings_crud_in_running_mode() {
 
     let store = Store::open(&db_path, "102030405").unwrap();
     let seen_user_id = store
+        .identities()
         .identity(IdentityKind::User, "USER_OPENID_SEEN")
         .await
         .unwrap();
@@ -786,6 +787,7 @@ async fn mappings_crud_in_running_mode() {
     assert_eq!(add.status(), 200);
     assert_eq!(
         store
+            .identities()
             .identity(IdentityKind::Group, "GROUP_A")
             .await
             .unwrap(),

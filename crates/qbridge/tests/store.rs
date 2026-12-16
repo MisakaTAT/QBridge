@@ -49,19 +49,23 @@ fn temp_db() -> PathBuf {
 async fn allocates_stable_numeric_ids() {
     let store = memory_store();
     let user = store
+        .identities()
         .identity(IdentityKind::User, "user-openid")
         .await
         .unwrap();
     let group = store
+        .identities()
         .identity(IdentityKind::Group, "group-openid")
         .await
         .unwrap();
     let member = store
+        .identities()
         .identity(IdentityKind::User, "member-openid")
         .await
         .unwrap();
     assert_eq!(
         store
+            .identities()
             .identity(IdentityKind::User, "user-openid")
             .await
             .unwrap(),
@@ -71,6 +75,7 @@ async fn allocates_stable_numeric_ids() {
     assert_ne!(group, member);
     assert_eq!(
         store
+            .identities()
             .openid(IdentityKind::User, user)
             .await
             .unwrap()
@@ -79,6 +84,7 @@ async fn allocates_stable_numeric_ids() {
     );
     assert!(
         store
+            .identities()
             .openid(IdentityKind::Group, user)
             .await
             .unwrap()
@@ -141,7 +147,11 @@ async fn database_is_bound_to_its_app_id_and_schema_version() {
 #[tokio::test]
 async fn deduplicates_inbound_messages_without_writing_a_local_id_into_qq_payload() {
     let store = memory_store();
-    store.identity(IdentityKind::User, "user").await.unwrap();
+    store
+        .identities()
+        .identity(IdentityKind::User, "user")
+        .await
+        .unwrap();
     let conversation = private_peer("user");
     let id = cache_inbound(
         &store,
@@ -170,7 +180,7 @@ async fn deduplicates_inbound_messages_without_writing_a_local_id_into_qq_payloa
         .unwrap()
         .is_none()
     );
-    let message = store.message(id, 10).await.unwrap().unwrap();
+    let message = store.messages().message(id, 10).await.unwrap().unwrap();
     let CachedContent::Inbound { data, .. } = message.content else {
         panic!("expected inbound body")
     };
@@ -178,18 +188,24 @@ async fn deduplicates_inbound_messages_without_writing_a_local_id_into_qq_payloa
     assert_eq!(data["id"], "official-1");
     assert_eq!(data["content"], "hi");
     assert!(data.get("message_id").is_none());
-    assert!(store.message(id, 100).await.unwrap().is_none());
+    assert!(store.messages().message(id, 100).await.unwrap().is_none());
 }
 
 #[tokio::test]
 async fn reserves_the_latest_passive_context_and_enforces_limits() {
     let store = memory_store();
     store
+        .identities()
         .identity(IdentityKind::User, "private-user")
         .await
         .unwrap();
-    store.identity(IdentityKind::Group, "group").await.unwrap();
     store
+        .identities()
+        .identity(IdentityKind::Group, "group")
+        .await
+        .unwrap();
+    store
+        .identities()
         .identity(IdentityKind::User, "expired-user")
         .await
         .unwrap();
@@ -207,21 +223,29 @@ async fn reserves_the_latest_passive_context_and_enforces_limits() {
         .unwrap()
         .unwrap();
         for expected in 1..=limit {
-            let context = store.reserve_reply(&conversation, None, 20).await.unwrap();
+            let context = store
+                .messages()
+                .reserve_reply(&conversation, None, 20)
+                .await
+                .unwrap();
             assert_eq!(context.sequence, expected);
             assert_eq!(context.official_id, "official");
         }
         assert!(matches!(
-            store.reserve_reply(&conversation, None, 20).await,
-            Err(Error::ReplyLimitExceeded)
+            store
+                .messages()
+                .reserve_reply(&conversation, None, 20)
+                .await,
+            Err(ReplyError::LimitExceeded)
         ));
         let _ = id;
     }
     assert!(matches!(
         store
+            .messages()
             .reserve_reply(&private_peer("unknown"), None, 20)
             .await,
-        Err(Error::ReplyContextUnavailable)
+        Err(ReplyError::Unavailable)
     ));
     let expired = private_peer("expired-user");
     cache_inbound(
@@ -236,16 +260,24 @@ async fn reserves_the_latest_passive_context_and_enforces_limits() {
     .await
     .unwrap();
     assert!(matches!(
-        store.reserve_reply(&expired, None, 20).await,
-        Err(Error::ReplyContextUnavailable)
+        store.messages().reserve_reply(&expired, None, 20).await,
+        Err(ReplyError::Unavailable)
     ));
 }
 
 #[tokio::test]
 async fn explicit_reply_must_belong_to_the_same_conversation() {
     let store = memory_store();
-    store.identity(IdentityKind::User, "one").await.unwrap();
-    store.identity(IdentityKind::User, "two").await.unwrap();
+    store
+        .identities()
+        .identity(IdentityKind::User, "one")
+        .await
+        .unwrap();
+    store
+        .identities()
+        .identity(IdentityKind::User, "two")
+        .await
+        .unwrap();
     let first = private_peer("one");
     let second = private_peer("two");
     let id = cache_inbound(
@@ -271,18 +303,26 @@ async fn explicit_reply_must_belong_to_the_same_conversation() {
     )
     .await
     .unwrap();
-    let context = store.reserve_reply(&first, Some(id), 20).await.unwrap();
+    let context = store
+        .messages()
+        .reserve_reply(&first, Some(id), 20)
+        .await
+        .unwrap();
     assert_eq!(context.official_id, "one");
     assert!(matches!(
-        store.reserve_reply(&second, Some(id), 20).await,
-        Err(Error::ReplyContextUnavailable)
+        store.messages().reserve_reply(&second, Some(id), 20).await,
+        Err(ReplyError::Unavailable)
     ));
 }
 
 #[tokio::test]
 async fn a_group_sender_does_not_supply_private_reply_context() {
     let store = memory_store();
-    store.identity(IdentityKind::Group, "ROOM").await.unwrap();
+    store
+        .identities()
+        .identity(IdentityKind::Group, "ROOM")
+        .await
+        .unwrap();
     let group = group_peer("ROOM");
     let private = private_peer("FIXTURE_SENDER");
     let event = text_event(10, "hi");
@@ -291,11 +331,11 @@ async fn a_group_sender_does_not_supply_private_reply_context() {
         .unwrap()
         .unwrap();
     assert!(matches!(
-        store.reserve_reply(&private, None, 20).await,
-        Err(Error::ReplyContextUnavailable)
+        store.messages().reserve_reply(&private, None, 20).await,
+        Err(ReplyError::Unavailable)
     ));
     assert!(matches!(
-        store.quote(&private, group_message, 20).await,
+        store.messages().quote(&private, group_message, 20).await,
         Err(Error::ReplyContextUnavailable)
     ));
     let private_message = cache_inbound(&store, &private, "SAME", 10, 100, &event, None)
@@ -304,6 +344,7 @@ async fn a_group_sender_does_not_supply_private_reply_context() {
         .unwrap();
     assert_eq!(
         store
+            .messages()
             .reserve_reply(&private, None, 20)
             .await
             .unwrap()
@@ -312,6 +353,7 @@ async fn a_group_sender_does_not_supply_private_reply_context() {
     );
     assert_eq!(
         store
+            .messages()
             .reserve_reply(&group, None, 20)
             .await
             .unwrap()
@@ -323,7 +365,11 @@ async fn a_group_sender_does_not_supply_private_reply_context() {
 #[tokio::test]
 async fn quote_uses_cached_references_and_requires_them_for_bot_messages() {
     let store = memory_store();
-    store.identity(IdentityKind::Group, "group").await.unwrap();
+    store
+        .identities()
+        .identity(IdentityKind::Group, "group")
+        .await
+        .unwrap();
     let conversation = group_peer("group");
     let inbound = cache_inbound(
         &store,
@@ -337,11 +383,16 @@ async fn quote_uses_cached_references_and_requires_them_for_bot_messages() {
     .await
     .unwrap()
     .unwrap();
-    let quote = store.quote(&conversation, inbound, 20).await.unwrap();
+    let quote = store
+        .messages()
+        .quote(&conversation, inbound, 20)
+        .await
+        .unwrap();
     assert_eq!(quote.reference.as_deref(), Some("REF-IN"));
     assert!(quote.inbound);
 
     let outbound = store
+        .messages()
         .save_outbound(
             &conversation,
             "out",
@@ -353,10 +404,11 @@ async fn quote_uses_cached_references_and_requires_them_for_bot_messages() {
         .await
         .unwrap();
     assert!(matches!(
-        store.quote(&conversation, outbound, 20).await,
+        store.messages().quote(&conversation, outbound, 20).await,
         Err(Error::QuoteReferenceUnavailable)
     ));
     let outbound = store
+        .messages()
         .save_outbound(
             &conversation,
             "out2",
@@ -367,12 +419,19 @@ async fn quote_uses_cached_references_and_requires_them_for_bot_messages() {
         )
         .await
         .unwrap();
-    let quote = store.quote(&conversation, outbound, 20).await.unwrap();
+    let quote = store
+        .messages()
+        .quote(&conversation, outbound, 20)
+        .await
+        .unwrap();
     assert_eq!(quote.reference.as_deref(), Some("REF-OUT"));
     assert!(!quote.inbound);
 
     assert!(matches!(
-        store.quote(&group_peer("other"), outbound, 20).await,
+        store
+            .messages()
+            .quote(&group_peer("other"), outbound, 20)
+            .await,
         Err(Error::ReplyContextUnavailable)
     ));
 }
@@ -381,11 +440,13 @@ async fn quote_uses_cached_references_and_requires_them_for_bot_messages() {
 async fn recall_target_exposes_conversation_and_only_removes_bot_messages() {
     let store = memory_store();
     store
+        .identities()
         .identity(IdentityKind::User, "user-openid")
         .await
         .unwrap();
     let conversation = private_peer("user-openid");
     let outbound = store
+        .messages()
         .save_outbound(
             &conversation,
             "official",
@@ -396,14 +457,14 @@ async fn recall_target_exposes_conversation_and_only_removes_bot_messages() {
         )
         .await
         .unwrap();
-    let target = store.recall_target(outbound).await.unwrap();
+    let target = store.messages().recall_target(outbound).await.unwrap();
     assert_eq!(target.peer, conversation);
     assert_eq!(target.official_id, "official");
     assert_eq!(target.peer.openid(), "user-openid");
     assert!(!target.inbound);
-    store.remove_outbound(outbound).await.unwrap();
+    store.messages().remove_outbound(outbound).await.unwrap();
     assert!(matches!(
-        store.recall_target(outbound).await,
+        store.messages().recall_target(outbound).await,
         Err(Error::MessageNotCached)
     ));
 
@@ -420,12 +481,12 @@ async fn recall_target_exposes_conversation_and_only_removes_bot_messages() {
     .unwrap()
     .unwrap();
     assert!(matches!(
-        store.remove_outbound(inbound).await,
+        store.messages().remove_outbound(inbound).await,
         Err(Error::NotOwned)
     ));
-    store.remove_recalled(inbound).await.unwrap();
+    store.messages().remove_recalled(inbound).await.unwrap();
     assert!(matches!(
-        store.recall_target(inbound).await,
+        store.messages().recall_target(inbound).await,
         Err(Error::MessageNotCached)
     ));
 }
@@ -433,7 +494,11 @@ async fn recall_target_exposes_conversation_and_only_removes_bot_messages() {
 #[tokio::test]
 async fn finds_cached_inbound_image_urls() {
     let store = memory_store();
-    store.identity(IdentityKind::Group, "group").await.unwrap();
+    store
+        .identities()
+        .identity(IdentityKind::Group, "group")
+        .await
+        .unwrap();
     let conversation = group_peer("group");
     let content = event(
         10,
@@ -447,15 +512,24 @@ async fn finds_cached_inbound_image_urls() {
         .unwrap();
     assert_eq!(
         store
+            .messages()
             .image_url("https://example.com/a.png", 20)
             .await
             .unwrap()
             .as_deref(),
         Some("https://example.com/a.png")
     );
-    assert!(store.image_url("missing", 20).await.unwrap().is_none());
     assert!(
         store
+            .messages()
+            .image_url("missing", 20)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        store
+            .messages()
             .image_url("https://example.com/a.png", 1000)
             .await
             .unwrap()
@@ -466,7 +540,11 @@ async fn finds_cached_inbound_image_urls() {
 #[tokio::test]
 async fn cleans_expired_messages_but_keeps_identities() {
     let store = memory_store();
-    let user = store.identity(IdentityKind::User, "user").await.unwrap();
+    let user = store
+        .identities()
+        .identity(IdentityKind::User, "user")
+        .await
+        .unwrap();
     let conversation = private_peer("user");
     let id = cache_inbound(
         &store,
@@ -481,9 +559,13 @@ async fn cleans_expired_messages_but_keeps_identities() {
     .unwrap()
     .unwrap();
     assert_eq!(store.clean_expired(100).await.unwrap(), 1);
-    assert!(store.message(id, 100).await.unwrap().is_none());
+    assert!(store.messages().message(id, 100).await.unwrap().is_none());
     assert_eq!(
-        store.identity(IdentityKind::User, "user").await.unwrap(),
+        store
+            .identities()
+            .identity(IdentityKind::User, "user")
+            .await
+            .unwrap(),
         user
     );
 }
@@ -542,9 +624,14 @@ async fn gateway_session_round_trips() {
 #[tokio::test]
 async fn updates_outbound_content_expiry_and_reference() {
     let store = memory_store();
-    store.identity(IdentityKind::User, "user").await.unwrap();
+    store
+        .identities()
+        .identity(IdentityKind::User, "user")
+        .await
+        .unwrap();
     let conversation = private_peer("user");
     let id = store
+        .messages()
         .save_outbound(
             &conversation,
             "S1",
@@ -556,6 +643,7 @@ async fn updates_outbound_content_expiry_and_reference() {
         .await
         .unwrap();
     store
+        .messages()
         .update_outbound(
             id,
             120,
@@ -565,16 +653,21 @@ async fn updates_outbound_content_expiry_and_reference() {
         )
         .await
         .unwrap();
-    let cached = store.message(id, 250).await.unwrap().unwrap();
+    let cached = store.messages().message(id, 250).await.unwrap().unwrap();
     assert_eq!(cached.created, 120);
     let CachedContent::Outbound(segments) = cached.content else {
         panic!("expected outbound segments")
     };
     assert_eq!(segments[0]["data"]["text"], "part1+part2");
-    let quote = store.quote(&conversation, id, 250).await.unwrap();
+    let quote = store
+        .messages()
+        .quote(&conversation, id, 250)
+        .await
+        .unwrap();
     assert_eq!(quote.reference.as_deref(), Some("REF-1"));
 
     store
+        .messages()
         .update_outbound(
             id,
             130,
@@ -584,7 +677,11 @@ async fn updates_outbound_content_expiry_and_reference() {
         )
         .await
         .unwrap();
-    let quote = store.quote(&conversation, id, 450).await.unwrap();
+    let quote = store
+        .messages()
+        .quote(&conversation, id, 450)
+        .await
+        .unwrap();
     assert_eq!(quote.reference.as_deref(), Some("REF-2"));
 }
 
@@ -592,6 +689,7 @@ async fn updates_outbound_content_expiry_and_reference() {
 async fn passive_reply_enforces_passive_window_even_when_cache_lives_longer() {
     let store = memory_store();
     store
+        .identities()
         .identity(IdentityKind::Group, "group-window")
         .await
         .unwrap();
@@ -610,6 +708,7 @@ async fn passive_reply_enforces_passive_window_even_when_cache_lives_longer() {
     .unwrap();
     assert!(
         store
+            .messages()
             .reserve_reply(
                 &conversation,
                 Some(id),
@@ -620,12 +719,14 @@ async fn passive_reply_enforces_passive_window_even_when_cache_lives_longer() {
     );
     assert!(matches!(
         store
+            .messages()
             .reserve_reply(&conversation, Some(id), 1000 + GROUP_PASSIVE_WINDOW_SECS)
             .await,
-        Err(Error::ReplyContextUnavailable)
+        Err(ReplyError::Unavailable)
     ));
     assert!(
         store
+            .messages()
             .message(id, 1000 + GROUP_PASSIVE_WINDOW_SECS + 10)
             .await
             .unwrap()
@@ -633,6 +734,7 @@ async fn passive_reply_enforces_passive_window_even_when_cache_lives_longer() {
     );
     assert!(
         store
+            .messages()
             .quote(&conversation, id, 1000 + GROUP_PASSIVE_WINDOW_SECS + 10)
             .await
             .is_ok()
@@ -642,7 +744,11 @@ async fn passive_reply_enforces_passive_window_even_when_cache_lives_longer() {
 #[tokio::test]
 async fn concurrent_reservations_are_atomic() {
     let store = std::sync::Arc::new(memory_store());
-    store.identity(IdentityKind::User, "user").await.unwrap();
+    store
+        .identities()
+        .identity(IdentityKind::User, "user")
+        .await
+        .unwrap();
     let conversation = private_peer("user");
     cache_inbound(
         &store,
@@ -661,6 +767,7 @@ async fn concurrent_reservations_are_atomic() {
         let conversation = conversation.clone();
         tasks.spawn(async move {
             store
+                .messages()
                 .reserve_reply(&conversation, None, 20)
                 .await
                 .unwrap()
@@ -674,24 +781,29 @@ async fn concurrent_reservations_are_atomic() {
     sequences.sort();
     assert_eq!(sequences, vec![1, 2, 3, 4]);
     assert!(matches!(
-        store.reserve_reply(&conversation, None, 20).await,
-        Err(Error::ReplyLimitExceeded)
+        store
+            .messages()
+            .reserve_reply(&conversation, None, 20)
+            .await,
+        Err(ReplyError::LimitExceeded)
     ));
 }
 
 #[tokio::test]
 async fn resolves_new_openids_concurrently() {
     let store = memory_store();
+    let identities = store.identities();
     let (a, b, again) = tokio::join!(
-        store.identity(IdentityKind::User, "a"),
-        store.identity(IdentityKind::User, "b"),
-        store.identity(IdentityKind::User, "a"),
+        identities.identity(IdentityKind::User, "a"),
+        identities.identity(IdentityKind::User, "b"),
+        identities.identity(IdentityKind::User, "a"),
     );
     let a = a.unwrap();
     assert_ne!(a, b.unwrap());
     assert_eq!(a, again.unwrap());
     assert_eq!(
         store
+            .identities()
             .openid(IdentityKind::User, a)
             .await
             .unwrap()
@@ -717,10 +829,12 @@ async fn hash_ids_are_stable_across_databases() {
         Store::open_with_identity(std::path::Path::new(":memory:"), "app", hash_options(52))
             .unwrap();
     let one = first
+        .identities()
         .identity(IdentityKind::User, "stable-openid")
         .await
         .unwrap();
     let two = second
+        .identities()
         .identity(IdentityKind::User, "stable-openid")
         .await
         .unwrap();
@@ -730,6 +844,7 @@ async fn hash_ids_are_stable_across_databases() {
     assert_ne!(
         one,
         first
+            .identities()
             .identity(IdentityKind::User, "other-openid")
             .await
             .unwrap()
@@ -742,10 +857,12 @@ async fn default_store_uses_deterministic_hash_ids() {
     let first = memory_store();
     let second = memory_store();
     let one = first
+        .identities()
         .identity(IdentityKind::User, "default-openid")
         .await
         .unwrap();
     let two = second
+        .identities()
         .identity(IdentityKind::User, "default-openid")
         .await
         .unwrap();
@@ -765,9 +882,30 @@ async fn sequence_mode_allocates_incremental_ids() {
         },
     )
     .unwrap();
-    assert_eq!(store.identity(IdentityKind::User, "u1").await.unwrap(), 1);
-    assert_eq!(store.identity(IdentityKind::Group, "g1").await.unwrap(), 2);
-    assert_eq!(store.identity(IdentityKind::User, "m1").await.unwrap(), 3);
+    assert_eq!(
+        store
+            .identities()
+            .identity(IdentityKind::User, "u1")
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        store
+            .identities()
+            .identity(IdentityKind::Group, "g1")
+            .await
+            .unwrap(),
+        2
+    );
+    assert_eq!(
+        store
+            .identities()
+            .identity(IdentityKind::User, "m1")
+            .await
+            .unwrap(),
+        3
+    );
 }
 
 #[tokio::test]
@@ -777,7 +915,10 @@ async fn hash_mode_reports_collisions_instead_of_reordering() {
     let mut collision = false;
     for openid in ["a", "b", "c", "d"] {
         if matches!(
-            store.identity(IdentityKind::User, openid).await,
+            store
+                .identities()
+                .identity(IdentityKind::User, openid)
+                .await,
             Err(qbridge::store::Error::IdentityCollision)
         ) {
             collision = true;
@@ -791,6 +932,7 @@ async fn hash_mode_reports_collisions_instead_of_reordering() {
 async fn ammo_pool_uses_earliest_unexpired_messages_and_rotates_group_tiers() {
     let store = memory_store();
     store
+        .identities()
         .identity(IdentityKind::User, "ammo-user")
         .await
         .unwrap();
@@ -830,21 +972,30 @@ async fn ammo_pool_uses_earliest_unexpired_messages_and_rotates_group_tiers() {
     .unwrap();
 
     for expected_seq in 1..=4 {
-        let ctx = store.reserve_reply(&private, None, 250).await.unwrap();
+        let ctx = store
+            .messages()
+            .reserve_reply(&private, None, 250)
+            .await
+            .unwrap();
         assert_eq!(ctx.official_id, "P-1");
         assert_eq!(ctx.sequence, expected_seq);
     }
     for expected_seq in 1..=4 {
-        let ctx = store.reserve_reply(&private, None, 250).await.unwrap();
+        let ctx = store
+            .messages()
+            .reserve_reply(&private, None, 250)
+            .await
+            .unwrap();
         assert_eq!(ctx.official_id, "P-2");
         assert_eq!(ctx.sequence, expected_seq);
     }
     assert!(matches!(
-        store.reserve_reply(&private, None, 250).await,
-        Err(Error::ReplyLimitExceeded)
+        store.messages().reserve_reply(&private, None, 250).await,
+        Err(ReplyError::LimitExceeded)
     ));
 
     store
+        .identities()
         .identity(IdentityKind::Group, "ammo-group")
         .await
         .unwrap();
@@ -876,27 +1027,47 @@ async fn ammo_pool_uses_earliest_unexpired_messages_and_rotates_group_tiers() {
 
     // Tier 0: use each message's first 5 guaranteed replies earliest-first.
     for expected_seq in 1..=5 {
-        let ctx = store.reserve_reply(&group, None, 250).await.unwrap();
+        let ctx = store
+            .messages()
+            .reserve_reply(&group, None, 250)
+            .await
+            .unwrap();
         assert_eq!(ctx.message_id, g1);
         assert_eq!(ctx.official_id, "G-1");
         assert_eq!(ctx.sequence, expected_seq);
     }
     for expected_seq in 1..=5 {
-        let ctx = store.reserve_reply(&group, None, 250).await.unwrap();
+        let ctx = store
+            .messages()
+            .reserve_reply(&group, None, 250)
+            .await
+            .unwrap();
         assert_eq!(ctx.message_id, g2);
         assert_eq!(ctx.official_id, "G-2");
         assert_eq!(ctx.sequence, expected_seq);
     }
 
     // Tier 1: all messages exhausted their first 5 replies; resume earliest-first up to 50.
-    let ctx = store.reserve_reply(&group, None, 250).await.unwrap();
+    let ctx = store
+        .messages()
+        .reserve_reply(&group, None, 250)
+        .await
+        .unwrap();
     assert_eq!(ctx.message_id, g1);
     assert_eq!(ctx.official_id, "G-1");
     assert_eq!(ctx.sequence, 6);
 
     // Exhausting G-1 explicitly skips it and moves to G-2.
-    store.mark_reply_exhausted(g1, &group).await.unwrap();
-    let ctx = store.reserve_reply(&group, None, 250).await.unwrap();
+    store
+        .messages()
+        .mark_reply_exhausted(g1, &group)
+        .await
+        .unwrap();
+    let ctx = store
+        .messages()
+        .reserve_reply(&group, None, 250)
+        .await
+        .unwrap();
     assert_eq!(ctx.message_id, g2);
     assert_eq!(ctx.official_id, "G-2");
     assert_eq!(ctx.sequence, 6);

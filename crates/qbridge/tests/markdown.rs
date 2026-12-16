@@ -9,7 +9,11 @@ use serde_json::json;
 async fn handwritten_markdown_uploads_images_and_preserves_the_original_ob11_message() {
     let service = service().await;
     let store = memory_store();
-    let group = store.identity(IdentityKind::Group, "GROUP").await.unwrap();
+    let group = store
+        .identities()
+        .identity(IdentityKind::Group, "GROUP")
+        .await
+        .unwrap();
     let bridge = service.bridge(store.clone());
     let url = format!("{}/image", service.base);
     let content = format!(

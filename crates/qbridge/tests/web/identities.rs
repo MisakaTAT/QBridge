@@ -110,6 +110,7 @@ async fn search_matches_literal_openid_or_numeric_id_across_number_spaces() {
     mappings.users.insert("Case_B".into(), id);
     mappings.users.insert("CaseXY".into(), 60);
     store
+        .identities()
         .apply_custom_mappings(&mappings, 10_000)
         .await
         .unwrap();
@@ -143,6 +144,7 @@ async fn identity_pages_have_a_bounded_default_and_reject_invalid_ranges() {
     let store = Store::open(&dir.join("store.sqlite"), "102030405").unwrap();
     for n in 0..101 {
         store
+            .identities()
             .identity(IdentityKind::User, &format!("USER_{n}"))
             .await
             .unwrap();
@@ -204,7 +206,11 @@ async fn mapping_summary_shows_applied_numbers_until_reload() {
     let mapping_path = dir.join("mappings.toml");
     std::fs::write(&mapping_path, "[groups]\nGROUP_A = 42\n").unwrap();
     let applied = qbridge::store::CustomMappings::load(&mapping_path, 10_000).unwrap();
-    store.apply_custom_mappings(&applied, 10_000).await.unwrap();
+    store
+        .identities()
+        .apply_custom_mappings(&applied, 10_000)
+        .await
+        .unwrap();
     let (server, hub) = running_server(dir.join("config.toml"), mapping_path.clone(), store).await;
     std::fs::write(&mapping_path, "[groups]\nGROUP_A = 45\n").unwrap();
     let client = reqwest::Client::new();

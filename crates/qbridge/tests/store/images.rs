@@ -9,7 +9,11 @@ fn image_event(segments: Value) -> Value {
 #[tokio::test]
 async fn finds_an_image_before_a_thousand_newer_inbound_messages() {
     let store = memory_store();
-    store.identity(IdentityKind::Group, "GROUP").await.unwrap();
+    store
+        .identities()
+        .identity(IdentityKind::Group, "GROUP")
+        .await
+        .unwrap();
     let group = group_peer("GROUP");
     let url = "https://example.com/first.png";
     let image = image_event(json!([{"type":"image", "data":{"file":"first", "url":url}}]));
@@ -23,7 +27,12 @@ async fn finds_an_image_before_a_thousand_newer_inbound_messages() {
             .unwrap();
     }
     assert_eq!(
-        store.image_url("first", 20).await.unwrap().as_deref(),
+        store
+            .messages()
+            .image_url("first", 20)
+            .await
+            .unwrap()
+            .as_deref(),
         Some(url)
     );
 }
@@ -31,7 +40,11 @@ async fn finds_an_image_before_a_thousand_newer_inbound_messages() {
 #[tokio::test]
 async fn image_aliases_follow_message_order_expiry_and_recall() {
     let store = memory_store();
-    store.identity(IdentityKind::Group, "GROUP").await.unwrap();
+    store
+        .identities()
+        .identity(IdentityKind::Group, "GROUP")
+        .await
+        .unwrap();
     let group = group_peer("GROUP");
     let old_url = "http://example.com/old.png";
     let new_url = "https://example.com/new.png";
@@ -60,6 +73,7 @@ async fn image_aliases_follow_message_order_expiry_and_recall() {
             .is_none()
     );
     store
+        .messages()
         .save_outbound(&group, "outbound", 12, 100, &duplicate["message"], None)
         .await
         .unwrap();
@@ -74,22 +88,65 @@ async fn image_aliases_follow_message_order_expiry_and_recall() {
         ),
     ] {
         assert_eq!(
-            store.image_url(alias, 20).await.unwrap().as_deref(),
+            store
+                .messages()
+                .image_url(alias, 20)
+                .await
+                .unwrap()
+                .as_deref(),
             Some(expected)
         );
     }
-    assert!(store.image_url("excluded", 20).await.unwrap().is_none());
+    assert!(
+        store
+            .messages()
+            .image_url("excluded", 20)
+            .await
+            .unwrap()
+            .is_none()
+    );
     assert_eq!(
-        store.image_url("shared", 30).await.unwrap().as_deref(),
+        store
+            .messages()
+            .image_url("shared", 30)
+            .await
+            .unwrap()
+            .as_deref(),
         Some(old_url)
     );
-    store.remove_recalled(new_id).await.unwrap();
+    store.messages().remove_recalled(new_id).await.unwrap();
     assert_eq!(
-        store.image_url("shared", 20).await.unwrap().as_deref(),
+        store
+            .messages()
+            .image_url("shared", 20)
+            .await
+            .unwrap()
+            .as_deref(),
         Some(old_url)
     );
-    assert!(store.image_url(new_url, 20).await.unwrap().is_none());
+    assert!(
+        store
+            .messages()
+            .image_url(new_url, 20)
+            .await
+            .unwrap()
+            .is_none()
+    );
     store.clean_expired(100).await.unwrap();
-    assert!(store.message(old_id, 20).await.unwrap().is_none());
-    assert!(store.image_url("shared", 20).await.unwrap().is_none());
+    assert!(
+        store
+            .messages()
+            .message(old_id, 20)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        store
+            .messages()
+            .image_url("shared", 20)
+            .await
+            .unwrap()
+            .is_none()
+    );
 }

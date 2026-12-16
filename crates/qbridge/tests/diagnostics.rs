@@ -58,7 +58,11 @@ fn storage_action_preserves_its_cause() {
 async fn warns_once_for_dropped_faces_and_keeps_raw_parse_warnings_separate() {
     let service = service().await;
     let store = memory_store();
-    let user = store.identity(IdentityKind::User, "USER").await.unwrap();
+    let user = store
+        .identities()
+        .identity(IdentityKind::User, "USER")
+        .await
+        .unwrap();
     let bridge = service.bridge(store);
     let send = |message: &str| {
         let params = json!({"user_id":user, "message":message, "active":true});
@@ -337,8 +341,13 @@ async fn changing_mapping_leaves_corrupt_cached_message_untouched() {
         std::process::id()
     ));
     let store = Store::open(&path, "app").unwrap();
-    store.identity(IdentityKind::Group, "GROUP").await.unwrap();
+    store
+        .identities()
+        .identity(IdentityKind::Group, "GROUP")
+        .await
+        .unwrap();
     let id = store
+        .messages()
         .save_outbound(
             &common::group_peer("GROUP"),
             "official",
@@ -359,11 +368,21 @@ async fn changing_mapping_leaves_corrupt_cached_message_untouched() {
     drop(db);
     let store = Store::open(&path, "app").unwrap();
     store
+        .identities()
         .register_custom_mapping(IdentityKind::Group, "GROUP", 999, None, 1)
         .await
         .unwrap();
-    let current = store.identity(IdentityKind::Group, "GROUP").await.unwrap();
-    let error = store.message(id, 1).await.unwrap_err().to_string();
+    let current = store
+        .identities()
+        .identity(IdentityKind::Group, "GROUP")
+        .await
+        .unwrap();
+    let error = store
+        .messages()
+        .message(id, 1)
+        .await
+        .unwrap_err()
+        .to_string();
     drop(store);
     std::fs::remove_file(path).unwrap();
     assert!(

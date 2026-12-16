@@ -161,26 +161,30 @@ impl Stream for GatewayStream {
     type Item = Envelope;
 
     fn poll_next(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        if self.pending.is_none() {
-            let Some((envelope, acknowledgement)) =
-                std::task::ready!(self.receiver.poll_recv(context))
-            else {
-                return Poll::Ready(None);
-            };
-            let Some(acknowledgement) = acknowledgement else {
-                return Poll::Ready(Some(envelope));
-            };
-            self.pending = Some(Box::pin(async move {
-                acknowledgement.acknowledge().await;
-                envelope
-            }));
-        }
-        let Some(pending) = self.pending.as_mut() else {
-            return Poll::Pending;
+        let mut pending = match self.pending.take() {
+            Some(pending) => pending,
+            None => {
+                let Some((envelope, acknowledgement)) =
+                    std::task::ready!(self.receiver.poll_recv(context))
+                else {
+                    return Poll::Ready(None);
+                };
+                let Some(acknowledgement) = acknowledgement else {
+                    return Poll::Ready(Some(envelope));
+                };
+                Box::pin(async move {
+                    acknowledgement.acknowledge().await;
+                    envelope
+                })
+            }
         };
-        let envelope = std::task::ready!(pending.as_mut().poll(context));
-        self.pending = None;
-        Poll::Ready(Some(envelope))
+        match pending.as_mut().poll(context) {
+            Poll::Ready(envelope) => Poll::Ready(Some(envelope)),
+            Poll::Pending => {
+                self.pending = Some(pending);
+                Poll::Pending
+            }
+        }
     }
 }
 
@@ -365,25 +369,22 @@ impl OnlineTracker {
     }
 
     fn enter(self: &Arc<Self>) -> OnlineGuard {
-        if let Ok(mut connected) = self.connected.lock() {
-            *connected += 1;
-            self.online.store(true, Ordering::Release);
-        }
+        let mut connected = self
+            .connected
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *connected += 1;
+        self.online.store(true, Ordering::Release);
         OnlineGuard(self.clone())
     }
 
     fn leave(&self) {
-        if let Ok(mut connected) = self.connected.lock() {
-            *connected = connected.saturating_sub(1);
-            self.online.store(*connected > 0, Ordering::Release);
-        }
-    }
-
-    fn clear(&self) {
-        if let Ok(mut connected) = self.connected.lock() {
-            *connected = 0;
-        }
-        self.online.store(false, Ordering::Release);
+        let mut connected = self
+            .connected
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *connected = connected.saturating_sub(1);
+        self.online.store(*connected > 0, Ordering::Release);
     }
 }
 
@@ -408,13 +409,11 @@ async fn run(
             reason = %error.log_detail(),
             "QQ Gateway terminated by invalid shard configuration"
         );
-        online.store(false, Ordering::Release);
         return;
     }
     let mut backoff = config.reconnect_initial;
     let discovered = loop {
         if cancel.is_cancelled() {
-            online.store(false, Ordering::Release);
             return;
         }
         match discover_gateway(&client).await {
@@ -424,7 +423,6 @@ async fn run(
                     reason = %error.log_detail(),
                     "QQ Gateway terminated by a non-recoverable error"
                 );
-                online.store(false, Ordering::Release);
                 return;
             }
             Err(Failure::Reconnect { reason, .. }) => {
@@ -441,7 +439,6 @@ async fn run(
                 reason = %error.log_detail(),
                 "QQ Gateway terminated by invalid shard configuration"
             );
-            online.store(false, Ordering::Release);
             return;
         }
     };
@@ -483,7 +480,6 @@ async fn run(
             cancel.cancel();
         }
     }
-    tracker.clear();
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -664,7 +660,6 @@ async fn run_once(
     let sequence = Arc::new(AtomicU64::new(session.as_ref().map(|s| s.seq).unwrap_or(0)));
     let ack_pending = Arc::new(AtomicBool::new(false));
     let backpressured = Arc::new(AtomicBool::new(false));
-    let child = cancel.child_token();
     let mut heartbeat: Option<JoinHandle<()>> = None;
     let mut hello = false;
     let mut ready = false;
@@ -676,7 +671,6 @@ async fn run_once(
         tokio::select! {
             biased;
             _ = cancel.cancelled() => break Ok(ready),
-            _ = child.cancelled() => break Ok(ready),
             writer_result = &mut writer => {
                 break Err(reconnect(writer_stopped(writer_result), ready));
             }
@@ -761,7 +755,7 @@ async fn run_once(
                                     ack_pending.clone(),
                                     backpressured.clone(),
                                     fail_tx.clone(),
-                                    child.clone(),
+                                    cancel.clone(),
                                 ));
                             }
                             Some(11) => {
@@ -904,7 +898,6 @@ async fn run_once(
         }
     };
 
-    child.cancel();
     if let Some(heartbeat) = heartbeat {
         heartbeat.abort();
     }

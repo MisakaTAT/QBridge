@@ -24,7 +24,11 @@ fn text(value: &str) -> Value {
 async fn puts_markdown_images_on_separate_lines() {
     let service = service().await;
     let store = memory_store();
-    let user = store.identity(IdentityKind::User, "USER").await.unwrap();
+    let user = store
+        .identities()
+        .identity(IdentityKind::User, "USER")
+        .await
+        .unwrap();
     let bridge = service.bridge(store);
     let url = service.image_url();
     let rendered = format!("![图片 #64px #64px]({url})");
@@ -80,8 +84,16 @@ async fn puts_markdown_images_on_separate_lines() {
 async fn separates_markdown_images_from_expanded_content() {
     let service = service().await;
     let store = memory_store();
-    let group = store.identity(IdentityKind::Group, "GROUP").await.unwrap();
-    let user = store.identity(IdentityKind::User, "USER").await.unwrap();
+    let group = store
+        .identities()
+        .identity(IdentityKind::Group, "GROUP")
+        .await
+        .unwrap();
+    let user = store
+        .identities()
+        .identity(IdentityKind::User, "USER")
+        .await
+        .unwrap();
     let bridge = service.bridge(store);
     let url = service.image_url();
     let avatar = json!({"type": "avatar", "data": {"user_id": user}});
@@ -151,9 +163,21 @@ async fn image_origin(size: usize) -> (String, Arc<AtomicUsize>, tokio::task::Jo
 async fn shares_group_image_credentials_across_groups_and_keeps_private_separate() {
     let service = service().await;
     let store = memory_store();
-    let g1 = store.identity(IdentityKind::Group, "G1").await.unwrap();
-    let g2 = store.identity(IdentityKind::Group, "G2").await.unwrap();
-    let user = store.identity(IdentityKind::User, "U").await.unwrap();
+    let g1 = store
+        .identities()
+        .identity(IdentityKind::Group, "G1")
+        .await
+        .unwrap();
+    let g2 = store
+        .identities()
+        .identity(IdentityKind::Group, "G2")
+        .await
+        .unwrap();
+    let user = store
+        .identities()
+        .identity(IdentityKind::User, "U")
+        .await
+        .unwrap();
     let bridge = service.bridge(store);
     let (url, downloads, origin) = image_origin(PNG.len()).await;
     for (path, info, ttl) in [
@@ -216,7 +240,11 @@ async fn shares_group_image_credentials_across_groups_and_keeps_private_separate
 async fn rich_image_caption_removes_exactly_one_leading_line_feed() {
     let service = service().await;
     let store = memory_store();
-    let group = store.identity(IdentityKind::Group, "GROUP").await.unwrap();
+    let group = store
+        .identities()
+        .identity(IdentityKind::Group, "GROUP")
+        .await
+        .unwrap();
     let bridge = service.bridge(store);
     let url = service.image_url();
     service.fake.respond_to(
@@ -262,7 +290,11 @@ async fn rich_image_caption_removes_exactly_one_leading_line_feed() {
 async fn rejects_oversized_single_image_and_keeps_caption_and_reply() {
     let service = service().await;
     let store = memory_store();
-    let group = store.identity(IdentityKind::Group, "GROUP").await.unwrap();
+    let group = store
+        .identities()
+        .identity(IdentityKind::Group, "GROUP")
+        .await
+        .unwrap();
     let reply = cached_inbound(&store, group, "IN", Some("REF"), now()).await;
     let bridge = service.bridge(store);
     let (url, _, origin) = image_origin(IMAGE_DOWNLOAD_MAX_BYTES + 1).await;
@@ -307,7 +339,11 @@ async fn rejects_oversized_single_image_and_keeps_caption_and_reply() {
 async fn shares_a_twelve_mb_download_then_applies_the_markdown_limit() {
     let service = service().await;
     let store = memory_store();
-    let group = store.identity(IdentityKind::Group, "GROUP").await.unwrap();
+    let group = store
+        .identities()
+        .identity(IdentityKind::Group, "GROUP")
+        .await
+        .unwrap();
     let bridge = service.bridge(store);
     let size = 12_000_000;
     let (url, count, origin) = image_origin(size).await;
@@ -378,7 +414,11 @@ async fn shares_a_twelve_mb_download_then_applies_the_markdown_limit() {
 async fn preserves_only_existing_terminal_newlines_in_handwritten_markdown_and_forward() {
     let service = service().await;
     let store = memory_store();
-    let group = store.identity(IdentityKind::Group, "GROUP").await.unwrap();
+    let group = store
+        .identities()
+        .identity(IdentityKind::Group, "GROUP")
+        .await
+        .unwrap();
     let bridge = service.bridge(store);
     let (url, _, origin) = image_origin(MARKDOWN_IMAGE_MAX_BYTES + 1).await;
     let inline = format!("![图]({url})");
@@ -420,7 +460,11 @@ async fn preserves_only_existing_terminal_newlines_in_handwritten_markdown_and_f
 async fn uploads_an_exactly_ten_mb_material_and_reuses_it_by_content() {
     let service = service().await;
     let store = memory_store();
-    let group = store.identity(IdentityKind::Group, "GROUP").await.unwrap();
+    let group = store
+        .identities()
+        .identity(IdentityKind::Group, "GROUP")
+        .await
+        .unwrap();
     let bridge = service.bridge(store);
     let (url, _, origin) = image_origin(MARKDOWN_IMAGE_MAX_BYTES).await;
     service.fake.respond_to(

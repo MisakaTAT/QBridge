@@ -7,13 +7,13 @@ use super::super::{
 };
 use crate::{
     config::{Config, LogLevel},
+    logging::RecentLogs,
     management::RuntimeStatus,
 };
 use axum::{
     Json,
     extract::State,
-    http::{HeaderMap, StatusCode, header},
-    response::{IntoResponse, Response},
+    http::{HeaderMap, StatusCode},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -54,16 +54,12 @@ pub(in crate::web) async fn status(State(state): State<WebState>) -> Json<Status
     })
 }
 
-pub(in crate::web) async fn get_logs(State(state): State<WebState>) -> WebResult<Response> {
+pub(in crate::web) async fn get_logs(State(state): State<WebState>) -> WebResult<Json<RecentLogs>> {
     let logging = state
         .logging
         .as_ref()
         .ok_or_else(|| WebError::service_unavailable("日志查看不可用"))?;
-    Ok((
-        [(header::CACHE_CONTROL, "no-store")],
-        Json(logging.recent()),
-    )
-        .into_response())
+    Ok(Json(logging.recent()))
 }
 
 #[derive(Deserialize)]

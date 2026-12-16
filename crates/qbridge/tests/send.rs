@@ -29,6 +29,7 @@ async fn cached_inbound(
     time: i64,
 ) -> i32 {
     let openid = store
+        .identities()
         .openid(IdentityKind::Group, group_id)
         .await
         .unwrap()
@@ -51,7 +52,11 @@ async fn cached_inbound(
 async fn sends_group_text_with_passive_context() {
     let service = service().await;
     let store = memory_store();
-    let group = store.identity(IdentityKind::Group, "GROUP").await.unwrap();
+    let group = store
+        .identities()
+        .identity(IdentityKind::Group, "GROUP")
+        .await
+        .unwrap();
     cached_inbound(&store, group, "IN", None, now() - 5).await;
     service.fake.respond(200, json!({"id": "OUT"}));
     let bridge = service.bridge(store.clone());
@@ -84,7 +89,11 @@ async fn sends_group_text_with_passive_context() {
 async fn active_sends_omit_the_passive_context() {
     let service = service().await;
     let store = memory_store();
-    let group = store.identity(IdentityKind::Group, "GROUP").await.unwrap();
+    let group = store
+        .identities()
+        .identity(IdentityKind::Group, "GROUP")
+        .await
+        .unwrap();
     service.fake.respond(200, json!({"id": "OUT"}));
     let bridge = service.bridge(store.clone());
 
@@ -104,7 +113,11 @@ async fn active_sends_omit_the_passive_context() {
 async fn sends_a_single_remote_image_as_rich_media_without_content() {
     let service = service().await;
     let store = memory_store();
-    let user = store.identity(IdentityKind::User, "USER").await.unwrap();
+    let user = store
+        .identities()
+        .identity(IdentityKind::User, "USER")
+        .await
+        .unwrap();
     let bridge = service.bridge(store);
     service.fake.respond(200, json!({"file_info": "FILE"}));
     service.fake.respond(200, json!({"id": "OUT"}));
@@ -136,7 +149,11 @@ async fn sends_a_single_remote_image_as_rich_media_without_content() {
 async fn sends_a_single_remote_image_between_text_segments() {
     let service = service().await;
     let store = memory_store();
-    let group = store.identity(IdentityKind::Group, "GROUP").await.unwrap();
+    let group = store
+        .identities()
+        .identity(IdentityKind::Group, "GROUP")
+        .await
+        .unwrap();
     cached_inbound(&store, group, "IN", None, now() - 5).await;
     service.fake.respond(200, json!({"id": "OUT"}));
     let bridge = service.bridge(store.clone());
@@ -173,8 +190,16 @@ async fn sends_a_single_remote_image_between_text_segments() {
 async fn sends_group_member_mentions_in_markdown() {
     let service = service().await;
     let store = memory_store();
-    let group = store.identity(IdentityKind::Group, "GROUP").await.unwrap();
-    let member = store.identity(IdentityKind::User, "MEMBER").await.unwrap();
+    let group = store
+        .identities()
+        .identity(IdentityKind::Group, "GROUP")
+        .await
+        .unwrap();
+    let member = store
+        .identities()
+        .identity(IdentityKind::User, "MEMBER")
+        .await
+        .unwrap();
     cached_inbound(&store, group, "IN", None, now() - 5).await;
     service.fake.respond(200, json!({"id": "OUT"}));
     let bridge = service.bridge(store);
@@ -215,7 +240,11 @@ async fn sends_group_member_mentions_in_markdown() {
 async fn reply_to_inbound_uses_its_context_and_reference() {
     let service = service().await;
     let store = memory_store();
-    let group = store.identity(IdentityKind::Group, "GROUP").await.unwrap();
+    let group = store
+        .identities()
+        .identity(IdentityKind::Group, "GROUP")
+        .await
+        .unwrap();
     let inbound = cached_inbound(&store, group, "IN", Some("REF-IN"), now() - 5).await;
     service.fake.respond(200, json!({"id": "OUT"}));
     let bridge = service.bridge(store);
@@ -243,9 +272,14 @@ async fn reply_to_inbound_uses_its_context_and_reference() {
 async fn reply_to_bot_message_uses_latest_inbound_context() {
     let service = service().await;
     let store = memory_store();
-    let group = store.identity(IdentityKind::Group, "GROUP").await.unwrap();
+    let group = store
+        .identities()
+        .identity(IdentityKind::Group, "GROUP")
+        .await
+        .unwrap();
     cached_inbound(&store, group, "IN", None, now() - 10).await;
     let outbound = store
+        .messages()
         .save_outbound(
             &group_peer("GROUP"),
             "OUT-OLD",
@@ -282,7 +316,11 @@ async fn reply_to_bot_message_uses_latest_inbound_context() {
 async fn unified_send_msg_selects_private_targets() {
     let service = service().await;
     let store = memory_store();
-    let user = store.identity(IdentityKind::User, "USER").await.unwrap();
+    let user = store
+        .identities()
+        .identity(IdentityKind::User, "USER")
+        .await
+        .unwrap();
     service.fake.respond(200, json!({"id": "OUT"}));
     let bridge = service.bridge(store);
     run(
@@ -301,7 +339,11 @@ async fn unified_send_msg_selects_private_targets() {
 async fn uploads_base64_and_local_file_media() {
     let service = service().await;
     let store = memory_store();
-    let group = store.identity(IdentityKind::Group, "GROUP").await.unwrap();
+    let group = store
+        .identities()
+        .identity(IdentityKind::Group, "GROUP")
+        .await
+        .unwrap();
     let bridge = service.bridge(store);
     service.fake.respond(200, json!({"file_info": "B64"}));
     service.fake.respond(200, json!({"id": "OUT1"}));
@@ -347,7 +389,11 @@ async fn uploads_base64_and_local_file_media() {
 async fn uploads_record_and_video_file_types() {
     let service = service().await;
     let store = memory_store();
-    let group = store.identity(IdentityKind::Group, "GROUP").await.unwrap();
+    let group = store
+        .identities()
+        .identity(IdentityKind::Group, "GROUP")
+        .await
+        .unwrap();
     let bridge = service.bridge(store);
     for (file_type, segment) in [
         (
@@ -385,7 +431,11 @@ async fn uploads_record_and_video_file_types() {
 async fn uploads_large_local_video_in_chunks() {
     let service = service().await;
     let store = memory_store();
-    let group = store.identity(IdentityKind::Group, "GROUP").await.unwrap();
+    let group = store
+        .identities()
+        .identity(IdentityKind::Group, "GROUP")
+        .await
+        .unwrap();
     let bridge = service.bridge(store);
     let path = std::env::temp_dir().join(format!("qbridge-chunk-{}.mp4", std::process::id()));
     let size = 5 * 1024 * 1024 + 1;
@@ -436,7 +486,11 @@ async fn uploads_large_local_video_in_chunks() {
 async fn sends_markdown_templates_and_custom_keyboards() {
     let service = service().await;
     let store = memory_store();
-    let group = store.identity(IdentityKind::Group, "GROUP").await.unwrap();
+    let group = store
+        .identities()
+        .identity(IdentityKind::Group, "GROUP")
+        .await
+        .unwrap();
     cached_inbound(&store, group, "IN", None, now() - 5).await;
     service.fake.respond(200, json!({"id": "OUT"}));
     let bridge = service.bridge(store);
@@ -473,7 +527,11 @@ async fn sends_markdown_templates_and_custom_keyboards() {
 async fn sends_markdown_with_a_keyboard() {
     let service = service().await;
     let store = memory_store();
-    let group = store.identity(IdentityKind::Group, "GROUP").await.unwrap();
+    let group = store
+        .identities()
+        .identity(IdentityKind::Group, "GROUP")
+        .await
+        .unwrap();
     cached_inbound(&store, group, "IN", None, now() - 5).await;
     service.fake.respond(200, json!({"id": "OUT"}));
     let bridge = service.bridge(store);
@@ -500,7 +558,11 @@ async fn sends_markdown_with_a_keyboard() {
 async fn quick_operation_successfully_sends_a_reply() {
     let service = service().await;
     let store = memory_store();
-    let group = store.identity(IdentityKind::Group, "GROUP").await.unwrap();
+    let group = store
+        .identities()
+        .identity(IdentityKind::Group, "GROUP")
+        .await
+        .unwrap();
     cached_inbound(&store, group, "IN", None, now() - 5).await;
     service.fake.respond(200, json!({"id": "OUT"}));
     let bridge = service.bridge(store);
@@ -535,7 +597,11 @@ async fn quick_operation_successfully_sends_a_reply() {
 async fn invalid_combinations_fail_before_network_access() {
     let service = service().await;
     let store = memory_store();
-    let group = store.identity(IdentityKind::Group, "GROUP").await.unwrap();
+    let group = store
+        .identities()
+        .identity(IdentityKind::Group, "GROUP")
+        .await
+        .unwrap();
     let bridge = service.bridge(store);
     let image = json!({"type": "image", "data": {"file": "https://example.com/a.png"}});
     let video = json!({"type": "video", "data": {"file": "https://example.com/b.mp4"}});
@@ -560,8 +626,16 @@ async fn invalid_combinations_fail_before_network_access() {
 async fn invalid_group_action_or_reference_prevents_group_side_effects() {
     let service = service().await;
     let store = memory_store();
-    let group = store.identity(IdentityKind::Group, "GROUP").await.unwrap();
-    let user = store.identity(IdentityKind::User, "MEMBER").await.unwrap();
+    let group = store
+        .identities()
+        .identity(IdentityKind::Group, "GROUP")
+        .await
+        .unwrap();
+    let user = store
+        .identities()
+        .identity(IdentityKind::User, "MEMBER")
+        .await
+        .unwrap();
     let bridge = service.bridge(store);
     let kick = format!("[CQ:set_group,action=kick,user_id={user}]");
     let missing_file = tempfile::tempdir().unwrap().path().join("missing.mp4");
@@ -586,7 +660,11 @@ async fn invalid_group_action_or_reference_prevents_group_side_effects() {
 async fn missing_qq_message_id_is_reported_as_an_unknown_outcome() {
     let service = service().await;
     let store = memory_store();
-    let group = store.identity(IdentityKind::Group, "GROUP").await.unwrap();
+    let group = store
+        .identities()
+        .identity(IdentityKind::Group, "GROUP")
+        .await
+        .unwrap();
     cached_inbound(&store, group, "IN", None, now() - 5).await;
     service.fake.respond(200, json!({}));
     let bridge = service.bridge(store);
@@ -604,7 +682,11 @@ async fn missing_qq_message_id_is_reported_as_an_unknown_outcome() {
 async fn quick_operations_are_fully_validated_before_execution() {
     let service = service().await;
     let store = memory_store();
-    let group = store.identity(IdentityKind::Group, "GROUP").await.unwrap();
+    let group = store
+        .identities()
+        .identity(IdentityKind::Group, "GROUP")
+        .await
+        .unwrap();
     let bridge = service.bridge(store);
     let operation = QuickOperation {
         context: json!({
@@ -636,7 +718,11 @@ async fn quick_operations_are_fully_validated_before_execution() {
 async fn pure_node_message_is_sent_as_markdown() {
     let service = service().await;
     let store = memory_store();
-    let group = store.identity(IdentityKind::Group, "GROUP").await.unwrap();
+    let group = store
+        .identities()
+        .identity(IdentityKind::Group, "GROUP")
+        .await
+        .unwrap();
     cached_inbound(&store, group, "IN", None, now() - 5).await;
     service.fake.respond(200, json!({"id": "OUT"}));
     let bridge = service.bridge(store);
@@ -665,8 +751,16 @@ async fn pure_node_message_is_sent_as_markdown() {
 async fn sends_card_input_notify_and_wakeup_messages() {
     let service = service().await;
     let store = memory_store();
-    let group = store.identity(IdentityKind::Group, "GROUP").await.unwrap();
-    let user = store.identity(IdentityKind::User, "USER").await.unwrap();
+    let group = store
+        .identities()
+        .identity(IdentityKind::Group, "GROUP")
+        .await
+        .unwrap();
+    let user = store
+        .identities()
+        .identity(IdentityKind::User, "USER")
+        .await
+        .unwrap();
     let bridge = service.bridge(store.clone());
     service.fake.respond(200, json!({"id": "C1"}));
     service.fake.respond(200, json!({}));
@@ -713,6 +807,7 @@ async fn sends_card_input_notify_and_wakeup_messages() {
     assert_eq!(requests[2].body["is_wakeup"], true);
     assert_eq!(requests[2].body["content"], "hi");
     store
+        .identities()
         .register_custom_mapping(IdentityKind::User, "USER", 43, None, 10_000)
         .await
         .unwrap();
@@ -731,7 +826,11 @@ async fn sends_card_input_notify_and_wakeup_messages() {
 async fn sends_a_file_segment_as_rich_media() {
     let service = service().await;
     let store = memory_store();
-    let group = store.identity(IdentityKind::Group, "GROUP").await.unwrap();
+    let group = store
+        .identities()
+        .identity(IdentityKind::Group, "GROUP")
+        .await
+        .unwrap();
     let bridge = service.bridge(store);
     service.fake.respond(200, json!({"file_info": "FILE"}));
     service.fake.respond(200, json!({"id": "F1"}));
@@ -758,8 +857,16 @@ async fn sends_a_file_segment_as_rich_media() {
 async fn expands_avatar_and_group_info_content_codes() {
     let service = service().await;
     let store = memory_store();
-    let group = store.identity(IdentityKind::Group, "GROUP").await.unwrap();
-    let user = store.identity(IdentityKind::User, "USER").await.unwrap();
+    let group = store
+        .identities()
+        .identity(IdentityKind::Group, "GROUP")
+        .await
+        .unwrap();
+    let user = store
+        .identities()
+        .identity(IdentityKind::User, "USER")
+        .await
+        .unwrap();
     let bridge = service.bridge(store);
     service
         .fake
@@ -790,9 +897,21 @@ async fn expands_avatar_and_group_info_content_codes() {
 async fn links_expanded_values_separately_from_adjacent_markdown_text() {
     let service = service().await;
     let store = memory_store();
-    let group = store.identity(IdentityKind::Group, "GROUP").await.unwrap();
-    let member = store.identity(IdentityKind::User, "MEMBER").await.unwrap();
-    let user = store.identity(IdentityKind::User, "USER").await.unwrap();
+    let group = store
+        .identities()
+        .identity(IdentityKind::Group, "GROUP")
+        .await
+        .unwrap();
+    let member = store
+        .identities()
+        .identity(IdentityKind::User, "MEMBER")
+        .await
+        .unwrap();
+    let user = store
+        .identities()
+        .identity(IdentityKind::User, "USER")
+        .await
+        .unwrap();
     let bridge = service.bridge(store.clone());
     service.fake.respond_to(
         "/v2/groups/GROUP/info",
@@ -826,18 +945,22 @@ async fn links_expanded_values_separately_from_adjacent_markdown_text() {
     );
 
     store
+        .identities()
         .register_custom_mapping(IdentityKind::User, "MEMBER", 991, None, 10_000)
         .await
         .unwrap();
     store
+        .identities()
         .register_custom_mapping(IdentityKind::User, "USER", 992, None, 10_000)
         .await
         .unwrap();
     store
+        .identities()
         .register_custom_mapping(IdentityKind::Group, "GROUP", 993, None, 10_000)
         .await
         .unwrap();
     store
+        .identities()
         .register_custom_mapping(IdentityKind::User, "RECYCLED", member, None, 10_000)
         .await
         .unwrap();
@@ -863,7 +986,11 @@ async fn links_expanded_values_separately_from_adjacent_markdown_text() {
 async fn sends_stream_start_mid_and_finish_across_a_number_change() {
     let service = service().await;
     let store = memory_store();
-    let user = store.identity(IdentityKind::User, "USER").await.unwrap();
+    let user = store
+        .identities()
+        .identity(IdentityKind::User, "USER")
+        .await
+        .unwrap();
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
@@ -886,6 +1013,7 @@ async fn sends_stream_start_mid_and_finish_across_a_number_change() {
     for (kind, text) in [("start", "he"), ("mid", "llo"), ("finish", "!")] {
         if kind == "mid" {
             store
+                .identities()
                 .register_custom_mapping(IdentityKind::User, "USER", 123, None, 10_000)
                 .await
                 .unwrap();
@@ -922,8 +1050,16 @@ async fn sends_stream_start_mid_and_finish_across_a_number_change() {
 async fn executes_set_group_and_strips_member_codes() {
     let service = service().await;
     let store = memory_store();
-    let group = store.identity(IdentityKind::Group, "GROUP").await.unwrap();
-    let user = store.identity(IdentityKind::User, "MEMBER").await.unwrap();
+    let group = store
+        .identities()
+        .identity(IdentityKind::Group, "GROUP")
+        .await
+        .unwrap();
+    let user = store
+        .identities()
+        .identity(IdentityKind::User, "MEMBER")
+        .await
+        .unwrap();
     let bridge = service.bridge(store);
     service.fake.respond(200, json!({}));
     service.fake.respond(200, json!({"id": "M1"}));
@@ -987,7 +1123,11 @@ async fn executes_set_group_and_strips_member_codes() {
 async fn sends_group_at_all_as_qqbot_tag() {
     let service = service().await;
     let store = memory_store();
-    let group = store.identity(IdentityKind::Group, "GROUP").await.unwrap();
+    let group = store
+        .identities()
+        .identity(IdentityKind::Group, "GROUP")
+        .await
+        .unwrap();
     let bridge = service.bridge(store);
     service.fake.respond(200, json!({"id": "ALL1"}));
     run(
@@ -1010,7 +1150,11 @@ async fn sends_group_at_all_as_qqbot_tag() {
 async fn uploads_local_images_inside_forward_nodes() {
     let service = service().await;
     let store = memory_store();
-    let group = store.identity(IdentityKind::Group, "GROUP").await.unwrap();
+    let group = store
+        .identities()
+        .identity(IdentityKind::Group, "GROUP")
+        .await
+        .unwrap();
     let bridge = service.bridge(store);
     let path = concat!(env!("CARGO_MANIFEST_DIR"), "/examples/assets/test.png");
     service.fake.respond(
@@ -1056,7 +1200,11 @@ async fn uploads_local_images_inside_forward_nodes() {
 async fn stream_updates_cached_message_and_preserves_reference() {
     let service = service().await;
     let store = memory_store();
-    let user = store.identity(IdentityKind::User, "USER").await.unwrap();
+    let user = store
+        .identities()
+        .identity(IdentityKind::User, "USER")
+        .await
+        .unwrap();
     let now = common::now();
     cache_inbound(
         &store,
@@ -1097,6 +1245,7 @@ async fn stream_updates_cached_message_and_preserves_reference() {
     assert_eq!(cached["raw_message"], "hello!");
     assert_eq!(cached["message"][0]["data"]["text"], "hello!");
     let quote = store
+        .messages()
         .quote(&private_peer("USER"), local_id as i32, now)
         .await
         .unwrap();
@@ -1124,7 +1273,11 @@ async fn stream_updates_cached_message_and_preserves_reference() {
 async fn expires_idle_stream_sessions_and_cleans_them() {
     let service = service().await;
     let store = memory_store();
-    let user = store.identity(IdentityKind::User, "USER").await.unwrap();
+    let user = store
+        .identities()
+        .identity(IdentityKind::User, "USER")
+        .await
+        .unwrap();
     let now = common::now();
     cache_inbound(
         &store,
@@ -1168,7 +1321,11 @@ async fn expires_idle_stream_sessions_and_cleans_them() {
 async fn serializes_concurrent_stream_chunks_for_the_same_user() {
     let service = service().await;
     let store = memory_store();
-    let user = store.identity(IdentityKind::User, "USER").await.unwrap();
+    let user = store
+        .identities()
+        .identity(IdentityKind::User, "USER")
+        .await
+        .unwrap();
     let now = common::now();
     cache_inbound(
         &store,
@@ -1224,8 +1381,16 @@ async fn serializes_concurrent_stream_chunks_for_the_same_user() {
 async fn applies_custom_cache_ttls_and_uses_fresh_group_member_observation() {
     let service = service().await;
     let store = memory_store();
-    let group = store.identity(IdentityKind::Group, "GROUP").await.unwrap();
-    let member = store.identity(IdentityKind::User, "MEMBER").await.unwrap();
+    let group = store
+        .identities()
+        .identity(IdentityKind::Group, "GROUP")
+        .await
+        .unwrap();
+    let member = store
+        .identities()
+        .identity(IdentityKind::User, "MEMBER")
+        .await
+        .unwrap();
     let bridge = service.bridge_with_cache(
         store.clone(),
         qbridge::bridge::CachePolicy {
@@ -1246,8 +1411,22 @@ async fn applies_custom_cache_ttls_and_uses_fresh_group_member_observation() {
     .await
     .unwrap();
     let sent_id = sent["message_id"].as_i64().unwrap() as i32;
-    assert!(store.message(sent_id, now + 100).await.unwrap().is_some());
-    assert!(store.message(sent_id, now + 130).await.unwrap().is_none());
+    assert!(
+        store
+            .messages()
+            .message(sent_id, now + 100)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        store
+            .messages()
+            .message(sent_id, now + 130)
+            .await
+            .unwrap()
+            .is_none()
+    );
 
     let envelope = qbridge_qq::Envelope::from_json(&json!({
         "t": "GROUP_AT_MESSAGE_CREATE",
@@ -1266,12 +1445,14 @@ async fn applies_custom_cache_ttls_and_uses_fresh_group_member_observation() {
         .unwrap() as i32;
     assert!(
         store
+            .messages()
             .reserve_reply(&group_peer("GROUP"), Some(inbound_id), now + 400)
             .await
             .is_ok()
     );
     assert!(
         store
+            .messages()
             .message(inbound_id, now + 3605)
             .await
             .unwrap()
@@ -1279,12 +1460,14 @@ async fn applies_custom_cache_ttls_and_uses_fresh_group_member_observation() {
     );
     assert!(
         store
+            .messages()
             .reserve_reply(&group_peer("GROUP"), Some(inbound_id), now + 3605)
             .await
             .is_err()
     );
     assert!(
         store
+            .messages()
             .message(inbound_id, now + 7205)
             .await
             .unwrap()
@@ -1306,12 +1489,18 @@ async fn applies_custom_cache_ttls_and_uses_fresh_group_member_observation() {
 async fn resolves_keyboard_permission_user_ids_to_openids() {
     let service = service().await;
     let store = memory_store();
-    let group = store.identity(IdentityKind::Group, "GROUP").await.unwrap();
+    let group = store
+        .identities()
+        .identity(IdentityKind::Group, "GROUP")
+        .await
+        .unwrap();
     let alice = store
+        .identities()
         .identity(IdentityKind::User, "ALICE_OPENID")
         .await
         .unwrap();
     let bob = store
+        .identities()
         .identity(IdentityKind::User, "BOB_OPENID")
         .await
         .unwrap();
@@ -1360,10 +1549,12 @@ async fn resolves_keyboard_permission_user_ids_to_openids() {
     );
 
     store
+        .identities()
         .register_custom_mapping(IdentityKind::User, "ALICE_OPENID", 21, None, 10_000)
         .await
         .unwrap();
     store
+        .identities()
         .register_custom_mapping(IdentityKind::User, "BOB_OPENID", 22, None, 10_000)
         .await
         .unwrap();
@@ -1453,8 +1644,16 @@ async fn resolves_keyboard_permission_user_ids_to_openids() {
 async fn sends_private_card_and_ark_messages() {
     let service = service().await;
     let store = memory_store();
-    let user = store.identity(IdentityKind::User, "USER").await.unwrap();
-    let group = store.identity(IdentityKind::Group, "GROUP").await.unwrap();
+    let user = store
+        .identities()
+        .identity(IdentityKind::User, "USER")
+        .await
+        .unwrap();
+    let group = store
+        .identities()
+        .identity(IdentityKind::Group, "GROUP")
+        .await
+        .unwrap();
     service.fake.respond(200, json!({"id": "CARD-OUT"}));
     service.fake.respond(200, json!({"id": "ARK-OUT"}));
     let bridge = service.bridge(store);
@@ -1512,8 +1711,16 @@ async fn sends_private_card_and_ark_messages() {
 async fn falls_back_to_active_message_when_no_passive_context_exists() {
     let service = service().await;
     let store = memory_store();
-    let group = store.identity(IdentityKind::Group, "GROUP").await.unwrap();
-    let user = store.identity(IdentityKind::User, "USER").await.unwrap();
+    let group = store
+        .identities()
+        .identity(IdentityKind::Group, "GROUP")
+        .await
+        .unwrap();
+    let user = store
+        .identities()
+        .identity(IdentityKind::User, "USER")
+        .await
+        .unwrap();
     let bridge = service.bridge(store);
 
     service.fake.respond(200, json!({"id": "ACTIVE-G"}));
@@ -1548,7 +1755,11 @@ async fn falls_back_to_active_message_when_no_passive_context_exists() {
 async fn ammo_pool_switches_and_falls_back_to_active_when_qq_rejects_passive_reply() {
     let service = service().await;
     let store = memory_store();
-    let group = store.identity(IdentityKind::Group, "GROUP").await.unwrap();
+    let group = store
+        .identities()
+        .identity(IdentityKind::Group, "GROUP")
+        .await
+        .unwrap();
     let now = common::now();
     cache_inbound(
         &store,
@@ -1629,7 +1840,11 @@ async fn ammo_pool_switches_and_falls_back_to_active_when_qq_rejects_passive_rep
 async fn does_not_fallback_to_active_on_non_passive_or_server_errors() {
     let service = service().await;
     let store = memory_store();
-    let group = store.identity(IdentityKind::Group, "GROUP").await.unwrap();
+    let group = store
+        .identities()
+        .identity(IdentityKind::Group, "GROUP")
+        .await
+        .unwrap();
     let now = common::now();
     cache_inbound(
         &store,

@@ -1,7 +1,9 @@
 mod common;
 
 use common::{cache_inbound, group_peer, service};
-use qbridge::store::{CustomMappings, Error, IdentityIdMode, IdentityKind, IdentityOptions, Store};
+use qbridge::store::{
+    CustomMappings, Error, IdentityError, IdentityIdMode, IdentityKind, IdentityOptions, Store,
+};
 use serde_json::json;
 use std::path::{Path, PathBuf};
 
@@ -92,12 +94,14 @@ async fn apply_custom_mappings_allows_same_numeric_id_for_group_and_user() {
     mappings.users.insert("MEMBER_SHARED".into(), 55555);
 
     store
+        .identities()
         .apply_custom_mappings(&mappings, 10_000)
         .await
         .unwrap();
 
     assert_eq!(
         store
+            .identities()
             .identity(IdentityKind::Group, "GROUP_SHARED")
             .await
             .unwrap(),
@@ -105,6 +109,7 @@ async fn apply_custom_mappings_allows_same_numeric_id_for_group_and_user() {
     );
     assert_eq!(
         store
+            .identities()
             .identity(IdentityKind::User, "MEMBER_SHARED")
             .await
             .unwrap(),
@@ -112,6 +117,7 @@ async fn apply_custom_mappings_allows_same_numeric_id_for_group_and_user() {
     );
     assert_eq!(
         store
+            .identities()
             .openid(IdentityKind::Group, 55555)
             .await
             .unwrap()
@@ -120,6 +126,7 @@ async fn apply_custom_mappings_allows_same_numeric_id_for_group_and_user() {
     );
     assert_eq!(
         store
+            .identities()
             .openid(IdentityKind::User, 55555)
             .await
             .unwrap()
@@ -135,6 +142,7 @@ async fn register_custom_mapping_keeps_the_conversation_and_persists() {
     let store = memory_store();
 
     let old_group_id = store
+        .identities()
         .identity(IdentityKind::Group, "GROUP_X")
         .await
         .unwrap();
@@ -151,6 +159,7 @@ async fn register_custom_mapping_keeps_the_conversation_and_persists() {
     .unwrap();
 
     let first = store
+        .identities()
         .register_custom_mapping(
             IdentityKind::Group,
             "GROUP_X",
@@ -166,6 +175,7 @@ async fn register_custom_mapping_keeps_the_conversation_and_persists() {
 
     assert_eq!(
         store
+            .identities()
             .identity(IdentityKind::Group, "GROUP_X")
             .await
             .unwrap(),
@@ -173,6 +183,7 @@ async fn register_custom_mapping_keeps_the_conversation_and_persists() {
     );
     assert_eq!(
         store
+            .identities()
             .openid(IdentityKind::Group, 54321)
             .await
             .unwrap()
@@ -181,6 +192,7 @@ async fn register_custom_mapping_keeps_the_conversation_and_persists() {
     );
     assert!(
         store
+            .identities()
             .openid(IdentityKind::Group, old_group_id)
             .await
             .unwrap()
@@ -188,6 +200,7 @@ async fn register_custom_mapping_keeps_the_conversation_and_persists() {
     );
 
     let reply = store
+        .messages()
         .reserve_reply(&group_peer("GROUP_X"), None, 20)
         .await
         .unwrap();
@@ -198,6 +211,7 @@ async fn register_custom_mapping_keeps_the_conversation_and_persists() {
 
     // Updating the same openid to a new ID works and updates the file.
     let updated = store
+        .identities()
         .register_custom_mapping(
             IdentityKind::Group,
             "GROUP_X",
@@ -219,6 +233,7 @@ async fn register_custom_mapping_keeps_the_conversation_and_persists() {
 
     // Another group trying to take 65432 is rejected as a conflict.
     let conflict = store
+        .identities()
         .register_custom_mapping(
             IdentityKind::Group,
             "GROUP_Y",
@@ -227,7 +242,7 @@ async fn register_custom_mapping_keeps_the_conversation_and_persists() {
             10_000,
         )
         .await;
-    assert!(matches!(conflict, Err(Error::MappingConflict)));
+    assert!(matches!(conflict, Err(IdentityError::Conflict)));
     assert_eq!(
         CustomMappings::load(&mapping_path, 10_000)
             .unwrap()
@@ -247,11 +262,13 @@ async fn register_custom_mapping_rolls_back_db_when_file_save_fails() {
     let bad_path = blocker.join("mappings.toml");
     let store = memory_store();
     let old_id = store
+        .identities()
         .identity(IdentityKind::Group, "GROUP_ROLLBACK")
         .await
         .unwrap();
 
     let result = store
+        .identities()
         .register_custom_mapping(
             IdentityKind::Group,
             "GROUP_ROLLBACK",
@@ -263,6 +280,7 @@ async fn register_custom_mapping_rolls_back_db_when_file_save_fails() {
     assert!(result.is_err());
     assert_eq!(
         store
+            .identities()
             .identity(IdentityKind::Group, "GROUP_ROLLBACK")
             .await
             .unwrap(),
@@ -270,6 +288,7 @@ async fn register_custom_mapping_rolls_back_db_when_file_save_fails() {
     );
     assert!(
         store
+            .identities()
             .openid(IdentityKind::Group, 88888)
             .await
             .unwrap()
@@ -284,9 +303,10 @@ async fn concurrent_single_edits_keep_both_changes_and_preserve_unapplied_file_e
     let path = dir.path().join("mappings.toml");
     std::fs::write(&path, "[users]\nSTAGED = 111\n").unwrap();
     let store = memory_store();
+    let identities = store.identities();
     let (user, group) = tokio::join!(
-        store.register_custom_mapping(IdentityKind::User, "USER", 222, Some(&path), 10000),
-        store.register_custom_mapping(IdentityKind::Group, "GROUP", 333, Some(&path), 10000),
+        identities.register_custom_mapping(IdentityKind::User, "USER", 222, Some(&path), 10000),
+        identities.register_custom_mapping(IdentityKind::Group, "GROUP", 333, Some(&path), 10000),
     );
     user.unwrap();
     group.unwrap();
@@ -294,13 +314,28 @@ async fn concurrent_single_edits_keep_both_changes_and_preserve_unapplied_file_e
     assert_eq!(file.users["STAGED"], 111);
     assert_eq!(file.users["USER"], 222);
     assert_eq!(file.groups["GROUP"], 333);
-    assert_eq!(store.openid(IdentityKind::User, 111).await.unwrap(), None);
     assert_eq!(
-        store.identity(IdentityKind::User, "USER").await.unwrap(),
+        store
+            .identities()
+            .openid(IdentityKind::User, 111)
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        store
+            .identities()
+            .identity(IdentityKind::User, "USER")
+            .await
+            .unwrap(),
         222
     );
     assert_eq!(
-        store.identity(IdentityKind::Group, "GROUP").await.unwrap(),
+        store
+            .identities()
+            .identity(IdentityKind::Group, "GROUP")
+            .await
+            .unwrap(),
         333
     );
 }
@@ -318,33 +353,58 @@ async fn application_reserves_self_id_on_allocation_reconciliation_and_unbind() 
     .unwrap();
     let mut mappings = CustomMappings::default();
     mappings.groups.insert("CUSTOM".into(), 30);
-    store.apply_custom_mappings(&mappings, 1).await.unwrap();
-    assert_eq!(store.identity(IdentityKind::User, "USER").await.unwrap(), 2);
+    store
+        .identities()
+        .apply_custom_mappings(&mappings, 1)
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .identities()
+            .identity(IdentityKind::User, "USER")
+            .await
+            .unwrap(),
+        2
+    );
     assert!(matches!(
-        store.apply_custom_mappings(&mappings, 2).await,
+        store.identities().apply_custom_mappings(&mappings, 2).await,
         Err(Error::SelfIdConflict(2))
     ));
-    store.apply_custom_mappings(&mappings, 3).await.unwrap();
     store
+        .identities()
+        .apply_custom_mappings(&mappings, 3)
+        .await
+        .unwrap();
+    store
+        .identities()
         .unregister_custom_mapping(IdentityKind::Group, "CUSTOM", None, 3)
         .await
         .unwrap();
     assert_eq!(
-        store.identity(IdentityKind::Group, "CUSTOM").await.unwrap(),
+        store
+            .identities()
+            .identity(IdentityKind::Group, "CUSTOM")
+            .await
+            .unwrap(),
         4
     );
 
     let hashed = memory_store();
     let reserved = memory_store()
+        .identities()
         .identity(IdentityKind::User, "USER")
         .await
         .unwrap();
     hashed
+        .identities()
         .apply_custom_mappings(&CustomMappings::default(), reserved)
         .await
         .unwrap();
     assert!(matches!(
-        hashed.identity(IdentityKind::User, "USER").await,
+        hashed
+            .identities()
+            .identity(IdentityKind::User, "USER")
+            .await,
         Err(Error::SelfIdConflict(_))
     ));
 }
@@ -354,7 +414,11 @@ async fn identity_policy_is_bound_to_the_database() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("policy.sqlite");
     let original = Store::open(&path, "app").unwrap();
-    let id = original.identity(IdentityKind::User, "ONE").await.unwrap();
+    let id = original
+        .identities()
+        .identity(IdentityKind::User, "ONE")
+        .await
+        .unwrap();
     drop(original);
     for options in [
         IdentityOptions {
@@ -377,7 +441,11 @@ async fn identity_policy_is_bound_to_the_database() {
     }
     let reopened = Store::open(&path, "app").unwrap();
     assert_eq!(
-        reopened.identity(IdentityKind::User, "ONE").await.unwrap(),
+        reopened
+            .identities()
+            .identity(IdentityKind::User, "ONE")
+            .await
+            .unwrap(),
         id
     );
 }
@@ -397,28 +465,33 @@ async fn sequence_mode_skips_ids_occupied_by_custom_mappings() {
     mappings.users.insert("CUSTOM_USER".into(), 1);
     mappings.groups.insert("CUSTOM_GROUP".into(), 3);
     store
+        .identities()
         .apply_custom_mappings(&mappings, 10_000)
         .await
         .unwrap();
 
     let user = store
+        .identities()
         .identity(IdentityKind::User, "AUTO_USER")
         .await
         .unwrap();
     assert_eq!(user, 2);
     assert_eq!(
         store
+            .identities()
             .identity(IdentityKind::Group, "AUTO_GROUP")
             .await
             .unwrap(),
         4
     );
     store
+        .identities()
         .register_custom_mapping(IdentityKind::User, "AUTO_USER", 90, None, 10_000)
         .await
         .unwrap();
     assert_eq!(
         store
+            .identities()
             .unregister_custom_mapping(IdentityKind::User, "AUTO_USER", None, 10_000)
             .await
             .unwrap(),
@@ -429,6 +502,7 @@ async fn sequence_mode_skips_ids_occupied_by_custom_mappings() {
     );
     assert_eq!(
         store
+            .identities()
             .unregister_custom_mapping(IdentityKind::User, "CUSTOM_USER", None, 10_000)
             .await
             .unwrap(),
@@ -439,6 +513,7 @@ async fn sequence_mode_skips_ids_occupied_by_custom_mappings() {
     );
     assert_eq!(
         store
+            .identities()
             .identity(IdentityKind::Group, "CUSTOM_GROUP")
             .await
             .unwrap(),
@@ -462,6 +537,7 @@ async fn get_msg_uses_the_bound_group_number_and_unregister_restores_default() {
     };
 
     let default_group = store
+        .identities()
         .identity(IdentityKind::Group, "GROUP_UNBIND")
         .await
         .unwrap();
@@ -479,6 +555,7 @@ async fn get_msg_uses_the_bound_group_number_and_unregister_restores_default() {
     .unwrap();
 
     store
+        .identities()
         .register_custom_mapping(
             IdentityKind::Group,
             "GROUP_UNBIND",
@@ -494,6 +571,7 @@ async fn get_msg_uses_the_bound_group_number_and_unregister_restores_default() {
 
     // Unregister restores deterministic hash ID and removes entry from file
     let outcome = store
+        .identities()
         .unregister_custom_mapping(
             IdentityKind::Group,
             "GROUP_UNBIND",
@@ -511,6 +589,7 @@ async fn get_msg_uses_the_bound_group_number_and_unregister_restores_default() {
     );
     assert_eq!(
         store
+            .identities()
             .identity(IdentityKind::Group, "GROUP_UNBIND")
             .await
             .unwrap(),
@@ -527,6 +606,7 @@ async fn get_msg_uses_the_bound_group_number_and_unregister_restores_default() {
 
     // Second unregister reports NotMapped
     let again = store
+        .identities()
         .unregister_custom_mapping(
             IdentityKind::Group,
             "GROUP_UNBIND",
@@ -544,31 +624,52 @@ async fn get_msg_uses_the_bound_group_number_and_unregister_restores_default() {
 async fn a_final_conflict_rolls_back_changes_in_both_number_spaces() {
     let store = memory_store();
     let user = store
+        .identities()
         .identity(IdentityKind::User, "AUTO_USER")
         .await
         .unwrap();
     store
+        .identities()
         .register_custom_mapping(IdentityKind::Group, "GROUP", 500, None, 10_000)
         .await
         .unwrap();
     assert_eq!(
-        store.identity(IdentityKind::Group, "GROUP").await.unwrap(),
+        store
+            .identities()
+            .identity(IdentityKind::Group, "GROUP")
+            .await
+            .unwrap(),
         500
     );
     let mut mappings = CustomMappings::default();
     mappings.groups.insert("GROUP".into(), 600);
     mappings.users.insert("OTHER_USER".into(), user);
     assert!(matches!(
-        store.apply_custom_mappings(&mappings, 10_000).await,
+        store
+            .identities()
+            .apply_custom_mappings(&mappings, 10_000)
+            .await,
         Err(Error::MappingConflict)
     ));
     assert_eq!(
-        store.identity(IdentityKind::Group, "GROUP").await.unwrap(),
+        store
+            .identities()
+            .identity(IdentityKind::Group, "GROUP")
+            .await
+            .unwrap(),
         500
     );
-    assert_eq!(store.openid(IdentityKind::Group, 600).await.unwrap(), None);
     assert_eq!(
         store
+            .identities()
+            .openid(IdentityKind::Group, 600)
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        store
+            .identities()
             .openid(IdentityKind::User, user)
             .await
             .unwrap()
@@ -591,14 +692,17 @@ async fn apply_custom_mappings_reconciles_swap_delete_reuse_and_clear_without_db
     };
 
     let default_a = store
+        .identities()
         .identity(IdentityKind::Group, "GROUP_A")
         .await
         .unwrap();
     let default_b = store
+        .identities()
         .identity(IdentityKind::Group, "GROUP_B")
         .await
         .unwrap();
     let default_c = store
+        .identities()
         .identity(IdentityKind::Group, "GROUP_C")
         .await
         .unwrap();
@@ -608,7 +712,11 @@ async fn apply_custom_mappings_reconciles_swap_delete_reuse_and_clear_without_db
     initial.groups.insert("GROUP_A".into(), 100);
     initial.groups.insert("GROUP_B".into(), 200);
     initial.groups.insert("GROUP_C".into(), 300);
-    store.apply_custom_mappings(&initial, 10_000).await.unwrap();
+    store
+        .identities()
+        .apply_custom_mappings(&initial, 10_000)
+        .await
+        .unwrap();
 
     let msg_a = cache_inbound(
         &store,
@@ -640,10 +748,15 @@ async fn apply_custom_mappings_reconciles_swap_delete_reuse_and_clear_without_db
     swapped.groups.insert("GROUP_A".into(), 200);
     swapped.groups.insert("GROUP_B".into(), 100);
     swapped.groups.insert("GROUP_C".into(), 300);
-    store.apply_custom_mappings(&swapped, 10_000).await.unwrap();
+    store
+        .identities()
+        .apply_custom_mappings(&swapped, 10_000)
+        .await
+        .unwrap();
 
     assert_eq!(
         store
+            .identities()
             .identity(IdentityKind::Group, "GROUP_A")
             .await
             .unwrap(),
@@ -651,6 +764,7 @@ async fn apply_custom_mappings_reconciles_swap_delete_reuse_and_clear_without_db
     );
     assert_eq!(
         store
+            .identities()
             .identity(IdentityKind::Group, "GROUP_B")
             .await
             .unwrap(),
@@ -664,10 +778,15 @@ async fn apply_custom_mappings_reconciles_swap_delete_reuse_and_clear_without_db
     reused.groups.insert("GROUP_A".into(), 200);
     reused.groups.insert("GROUP_C".into(), 300);
     reused.groups.insert("GROUP_D".into(), 100);
-    store.apply_custom_mappings(&reused, 10_000).await.unwrap();
+    store
+        .identities()
+        .apply_custom_mappings(&reused, 10_000)
+        .await
+        .unwrap();
 
     assert_eq!(
         store
+            .identities()
             .identity(IdentityKind::Group, "GROUP_D")
             .await
             .unwrap(),
@@ -675,6 +794,7 @@ async fn apply_custom_mappings_reconciles_swap_delete_reuse_and_clear_without_db
     );
     assert_eq!(
         store
+            .identities()
             .identity(IdentityKind::Group, "GROUP_B")
             .await
             .unwrap(),
@@ -684,11 +804,13 @@ async fn apply_custom_mappings_reconciles_swap_delete_reuse_and_clear_without_db
 
     // 3. Manual clear (empty mappings.toml) restores all remaining entries to default IDs
     store
+        .identities()
         .apply_custom_mappings(&CustomMappings::default(), 10_000)
         .await
         .unwrap();
     assert_eq!(
         store
+            .identities()
             .identity(IdentityKind::Group, "GROUP_A")
             .await
             .unwrap(),
@@ -696,6 +818,7 @@ async fn apply_custom_mappings_reconciles_swap_delete_reuse_and_clear_without_db
     );
     assert_eq!(
         store
+            .identities()
             .identity(IdentityKind::Group, "GROUP_B")
             .await
             .unwrap(),
@@ -703,6 +826,7 @@ async fn apply_custom_mappings_reconciles_swap_delete_reuse_and_clear_without_db
     );
     assert_eq!(
         store
+            .identities()
             .identity(IdentityKind::Group, "GROUP_C")
             .await
             .unwrap(),
