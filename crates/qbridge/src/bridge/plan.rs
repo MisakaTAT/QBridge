@@ -131,140 +131,104 @@ pub fn plan(
     message: &Message,
     extra: &Map<String, Value>,
 ) -> Result<Plan, ActionError> {
-    let mut active = flag(extra, "active")?.unwrap_or(false);
-    let mut active_segment = false;
-    let mut text = Vec::new();
-    let mut media: Option<MediaPlan> = None;
-    let mut has_images = false;
-    let mut markdown: Option<Markdown> = None;
-    let mut keyboard: Option<Keyboard> = None;
-    let mut reply: Option<i32> = None;
-    let mut nodes = Vec::new();
-    let mut card: Option<CardPlan> = None;
-    let mut ark: Option<Ark> = None;
-    let mut input_notify: Option<(u8, u16)> = None;
-    let mut stream: Option<StreamState> = None;
-    let mut wakeup = false;
-
+    let mut builder = PlanBuilder {
+        active: flag(extra, "active")?.unwrap_or(false),
+        ..PlanBuilder::default()
+    };
     for segment in &message.0 {
+        builder.push_segment(target, segment)?;
+    }
+    builder.finish(target)
+}
+
+#[derive(Default)]
+struct PlanBuilder {
+    active: bool,
+    active_segment: bool,
+    text: Vec<TextPart>,
+    media: Option<MediaPlan>,
+    has_images: bool,
+    markdown: Option<Markdown>,
+    keyboard: Option<Keyboard>,
+    reply: Option<i32>,
+    nodes: Vec<Node>,
+    card: Option<CardPlan>,
+    ark: Option<Ark>,
+    input_notify: Option<(u8, u16)>,
+    stream: Option<StreamState>,
+    wakeup: bool,
+}
+
+impl PlanBuilder {
+    fn push_segment(&mut self, target: Target, segment: &Segment) -> Result<(), ActionError> {
         match segment {
             Segment::Text(value) => {
                 if !value.is_empty() {
-                    text.push(TextPart::Text(value.clone()));
+                    self.text.push(TextPart::Text(value.clone()));
                 }
             }
             Segment::At(AtTarget::All) => {
-                if !matches!(target, Target::Group(_)) {
-                    return Err(ActionError::Unsupported(UnsupportedKind::Segment));
-                }
-                text.push(TextPart::AtAll);
+                require_group(target)?;
+                self.text.push(TextPart::AtAll);
             }
             Segment::At(AtTarget::User(id)) => {
-                if !matches!(target, Target::Group(_)) {
-                    return Err(ActionError::Unsupported(UnsupportedKind::Segment));
-                }
-                text.push(TextPart::At(*id));
+                require_group(target)?;
+                self.text.push(TextPart::At(*id));
             }
             Segment::Image(value) => {
                 let image = direct_media(MediaKind::Image, value)?;
-                has_images = true;
-                text.push(TextPart::Image {
+                self.has_images = true;
+                self.text.push(TextPart::Image {
                     source: image.source,
                     file_name: image.file_name,
                 });
             }
             Segment::Video(value) => {
-                set_media(&mut media, direct_media(MediaKind::Video, value)?)?;
+                set_once(&mut self.media, || direct_media(MediaKind::Video, value))?;
             }
             Segment::Record(value) => {
-                set_media(&mut media, direct_media(MediaKind::Record, value)?)?;
+                set_once(&mut self.media, || direct_media(MediaKind::Record, value))?;
             }
             Segment::File(value) => {
-                set_media(&mut media, direct_media(MediaKind::File, value)?)?;
+                set_once(&mut self.media, || direct_media(MediaKind::File, value))?;
             }
             Segment::Reply(id) => {
-                if reply.is_some() {
+                if self.reply.is_some() {
                     return Err(ActionError::BadParam(
                         "only one reply segment is allowed".into(),
                     ));
                 }
-                reply = Some(*id);
+                self.reply = Some(*id);
             }
             Segment::Face { .. } => {
                 return Err(ActionError::Unsupported(UnsupportedKind::Segment));
             }
-            Segment::Node(node) => nodes.push(node.clone()),
-            Segment::Other { kind, data } if kind == "markdown" => {
-                if markdown.is_some() {
-                    return Err(ActionError::Unsupported(
-                        UnsupportedKind::MessageCombination,
-                    ));
-                }
-                markdown = Some(parse_markdown(data)?);
+            Segment::Node(node) => self.nodes.push(node.clone()),
+            Segment::Other { kind, data } => self.push_other(target, kind, data)?,
+        }
+        Ok(())
+    }
+
+    fn push_other(
+        &mut self,
+        target: Target,
+        kind: &str,
+        data: &Map<String, Value>,
+    ) -> Result<(), ActionError> {
+        match kind {
+            "markdown" => set_once(&mut self.markdown, || parse_markdown(data))?,
+            "card" => set_once(&mut self.card, || parse_card(data))?,
+            "ark" => set_once(&mut self.ark, || parse_ark(data))?,
+            "input_notify" => set_once(&mut self.input_notify, || parse_input_notify(data))?,
+            "stream" => set_once(&mut self.stream, || parse_stream(target, data))?,
+            "keyboard" => set_once(&mut self.keyboard, || parse_keyboard(data))?,
+            "avatar" => {
+                self.text
+                    .push(TextPart::Avatar(integer_field(data, "user_id")?));
             }
-            Segment::Other { kind, data } if kind == "card" => {
-                if card.is_some() {
-                    return Err(ActionError::Unsupported(
-                        UnsupportedKind::MessageCombination,
-                    ));
-                }
-                card = Some(parse_card(data)?);
-            }
-            Segment::Other { kind, data } if kind == "ark" => {
-                if ark.is_some() {
-                    return Err(ActionError::Unsupported(
-                        UnsupportedKind::MessageCombination,
-                    ));
-                }
-                ark = Some(parse_ark(data)?);
-            }
-            Segment::Other { kind, data } if kind == "input_notify" => {
-                if input_notify.is_some() {
-                    return Err(ActionError::Unsupported(
-                        UnsupportedKind::MessageCombination,
-                    ));
-                }
-                input_notify = Some(parse_input_notify(data)?);
-            }
-            Segment::Other { kind, data } if kind == "stream" => {
-                if stream.is_some() {
-                    return Err(ActionError::Unsupported(
-                        UnsupportedKind::MessageCombination,
-                    ));
-                }
-                let state = match data.get("type").and_then(Value::as_str) {
-                    Some("start") => StreamState::Start,
-                    Some("mid") => StreamState::Mid,
-                    Some("finish") => StreamState::Finish,
-                    _ => {
-                        return Err(ActionError::BadParam(
-                            "stream type must be start, mid or finish".into(),
-                        ));
-                    }
-                };
-                if let Some(user) = data.get("qq") {
-                    let user = match user {
-                        Value::Number(number) => number.as_i64(),
-                        Value::String(text) => text.parse().ok(),
-                        _ => None,
-                    }
-                    .ok_or_else(|| ActionError::BadParam("stream qq must be an integer".into()))?;
-                    if !matches!(target, Target::Private(id) if id == user) {
-                        return Err(ActionError::BadParam(
-                            "stream qq must match the private target".into(),
-                        ));
-                    }
-                }
-                stream = Some(state);
-            }
-            Segment::Other { kind, data } if kind == "avatar" => {
-                text.push(TextPart::Avatar(integer_field(data, "user_id")?));
-            }
-            Segment::Other { kind, data } if kind == "group_info" => {
-                if !matches!(target, Target::Group(_)) {
-                    return Err(ActionError::Unsupported(UnsupportedKind::Segment));
-                }
-                text.push(TextPart::GroupInfo {
+            "group_info" => {
+                require_group(target)?;
+                self.text.push(TextPart::GroupInfo {
                     group_id: integer_field(data, "group_id")?,
                     field: data
                         .get("field")
@@ -273,155 +237,194 @@ pub fn plan(
                         .to_owned(),
                 });
             }
-            Segment::Other { kind, .. } if kind == "active" => {
-                if active_segment {
+            "active" => {
+                if self.active_segment {
                     return Err(ActionError::Unsupported(
                         UnsupportedKind::MessageCombination,
                     ));
                 }
-                active_segment = true;
-                active = true;
+                self.active_segment = true;
+                self.active = true;
             }
-            Segment::Other { kind, data } if kind == "wakeup" => {
-                if wakeup {
+            "wakeup" => {
+                if self.wakeup {
                     return Err(ActionError::Unsupported(
                         UnsupportedKind::MessageCombination,
                     ));
                 }
-                if let Some(user) = data.get("userid") {
-                    let user = match user {
-                        Value::Number(number) => number.as_i64(),
-                        Value::String(text) => text.parse().ok(),
-                        _ => None,
-                    }
-                    .ok_or_else(|| {
-                        ActionError::BadParam("wakeup userid must be an integer".into())
-                    })?;
-                    if !matches!(target, Target::Private(id) if id == user) {
-                        return Err(ActionError::BadParam(
-                            "wakeup userid must match the private target".into(),
-                        ));
-                    }
-                }
-                wakeup = true;
+                validate_private_user(target, data, "userid", "wakeup")?;
+                self.wakeup = true;
             }
-            Segment::Other { kind, data } if kind == "keyboard" => {
-                if keyboard.is_some() {
-                    return Err(ActionError::Unsupported(
-                        UnsupportedKind::MessageCombination,
-                    ));
-                }
-                keyboard = Some(parse_keyboard(data)?);
-            }
-            Segment::Other { .. } => {
-                return Err(ActionError::Unsupported(UnsupportedKind::Segment));
-            }
+            _ => return Err(ActionError::Unsupported(UnsupportedKind::Segment)),
         }
+        Ok(())
     }
 
-    let standalone = [
-        markdown.is_some(),
-        card.is_some(),
-        ark.is_some(),
-        input_notify.is_some(),
-        !nodes.is_empty(),
-    ]
-    .into_iter()
-    .filter(|present| *present)
-    .count();
-    // 独立正文不能与文字混排。富媒体和流式消息可以带文字，但不能互相混用。
-    let body_count = standalone + usize::from(media.is_some()) + usize::from(stream.is_some());
-    let private_only = stream.is_some() || input_notify.is_some() || wakeup;
-    if body_count > 1
-        || (standalone > 0 && !text.is_empty())
-        || (keyboard.is_some() && markdown.is_none())
-        || (matches!(target, Target::Group(_)) && private_only)
-        || (reply.is_some() && (active || wakeup || stream.is_some()))
-        || (stream.is_some() && has_images)
-    {
-        return Err(ActionError::Unsupported(
-            UnsupportedKind::MessageCombination,
-        ));
-    }
-    let body = if !nodes.is_empty() {
-        Body::Forward { nodes }
-    } else if let Some(state) = stream {
-        if text.is_empty() {
-            return Err(ActionError::BadParam("stream message requires text".into()));
-        }
-        Body::Stream { state, text }
-    } else if let Some(card) = card {
-        Body::Card(card)
-    } else if let Some(ark) = ark {
-        Body::Ark(ark)
-    } else if let Some((input_type, input_second)) = input_notify {
-        Body::InputNotify {
-            input_type,
-            input_second,
-        }
-    } else if let Some(markdown) = markdown {
-        Body::Markdown { markdown, keyboard }
-    } else if let Some(media) = media {
-        if has_images
-            || text
-                .iter()
-                .any(|part| matches!(part, TextPart::At(_) | TextPart::AtAll))
+    fn finish(mut self, target: Target) -> Result<Plan, ActionError> {
+        let standalone = [
+            self.markdown.is_some(),
+            self.card.is_some(),
+            self.ark.is_some(),
+            self.input_notify.is_some(),
+            !self.nodes.is_empty(),
+        ]
+        .into_iter()
+        .filter(|present| *present)
+        .count();
+        // 独立正文不能与文字混排。富媒体和流式消息可以带文字，但不能互相混用。
+        let body_count =
+            standalone + usize::from(self.media.is_some()) + usize::from(self.stream.is_some());
+        let private_only = self.stream.is_some() || self.input_notify.is_some() || self.wakeup;
+        if body_count > 1
+            || (standalone > 0 && !self.text.is_empty())
+            || (self.keyboard.is_some() && self.markdown.is_none())
+            || (matches!(target, Target::Group(_)) && private_only)
+            || (self.reply.is_some() && (self.active || self.wakeup || self.stream.is_some()))
+            || (self.stream.is_some() && self.has_images)
         {
             return Err(ActionError::Unsupported(
                 UnsupportedKind::MessageCombination,
             ));
         }
-        Body::Media { media, text }
-    } else if matches!(text.first(), Some(TextPart::Image { .. }))
-        && text.iter().skip(1).all(|part| {
-            !matches!(
-                part,
-                TextPart::Image { .. } | TextPart::At(_) | TextPart::AtAll
-            )
-        })
-    {
-        let TextPart::Image { source, file_name } = text.remove(0) else {
-            unreachable!()
-        };
-        Body::Media {
-            media: MediaPlan {
-                kind: MediaKind::Image,
-                source,
-                file_name,
-            },
-            text,
-        }
-    } else {
-        if text.is_empty() {
-            return Err(ActionError::BadParam(
-                "message must contain text, media, markdown or a forward node".into(),
-            ));
-        }
-        let format = if has_images || text.iter().any(|part| matches!(part, TextPart::At(_))) {
-            TextFormat::Markdown
+        let body = if !self.nodes.is_empty() {
+            Body::Forward { nodes: self.nodes }
+        } else if let Some(state) = self.stream {
+            if self.text.is_empty() {
+                return Err(ActionError::BadParam("stream message requires text".into()));
+            }
+            Body::Stream {
+                state,
+                text: self.text,
+            }
+        } else if let Some(card) = self.card {
+            Body::Card(card)
+        } else if let Some(ark) = self.ark {
+            Body::Ark(ark)
+        } else if let Some((input_type, input_second)) = self.input_notify {
+            Body::InputNotify {
+                input_type,
+                input_second,
+            }
+        } else if let Some(markdown) = self.markdown {
+            Body::Markdown {
+                markdown,
+                keyboard: self.keyboard,
+            }
+        } else if let Some(media) = self.media {
+            if self.has_images
+                || self
+                    .text
+                    .iter()
+                    .any(|part| matches!(part, TextPart::At(_) | TextPart::AtAll))
+            {
+                return Err(ActionError::Unsupported(
+                    UnsupportedKind::MessageCombination,
+                ));
+            }
+            Body::Media {
+                media,
+                text: self.text,
+            }
+        } else if matches!(self.text.first(), Some(TextPart::Image { .. }))
+            && self.text.iter().skip(1).all(|part| {
+                !matches!(
+                    part,
+                    TextPart::Image { .. } | TextPart::At(_) | TextPart::AtAll
+                )
+            })
+        {
+            let TextPart::Image { source, file_name } = self.text.remove(0) else {
+                unreachable!()
+            };
+            Body::Media {
+                media: MediaPlan {
+                    kind: MediaKind::Image,
+                    source,
+                    file_name,
+                },
+                text: self.text,
+            }
         } else {
-            TextFormat::Plain
+            if self.text.is_empty() {
+                return Err(ActionError::BadParam(
+                    "message must contain text, media, markdown or a forward node".into(),
+                ));
+            }
+            let format = if self.has_images
+                || self.text.iter().any(|part| matches!(part, TextPart::At(_)))
+            {
+                TextFormat::Markdown
+            } else {
+                TextFormat::Plain
+            };
+            Body::Text {
+                parts: self.text,
+                format,
+            }
         };
-        Body::Text {
-            parts: text,
-            format,
-        }
-    };
-    Ok(Plan {
-        body,
-        reply,
-        active: active || wakeup,
-        wakeup,
-    })
+        Ok(Plan {
+            body,
+            reply: self.reply,
+            active: self.active || self.wakeup,
+            wakeup: self.wakeup,
+        })
+    }
 }
 
-fn set_media(slot: &mut Option<MediaPlan>, media: MediaPlan) -> Result<(), ActionError> {
+fn require_group(target: Target) -> Result<(), ActionError> {
+    if !matches!(target, Target::Group(_)) {
+        return Err(ActionError::Unsupported(UnsupportedKind::Segment));
+    }
+    Ok(())
+}
+
+fn parse_stream(target: Target, data: &Map<String, Value>) -> Result<StreamState, ActionError> {
+    let state = match data.get("type").and_then(Value::as_str) {
+        Some("start") => StreamState::Start,
+        Some("mid") => StreamState::Mid,
+        Some("finish") => StreamState::Finish,
+        _ => {
+            return Err(ActionError::BadParam(
+                "stream type must be start, mid or finish".into(),
+            ));
+        }
+    };
+    validate_private_user(target, data, "qq", "stream")?;
+    Ok(state)
+}
+
+fn validate_private_user(
+    target: Target,
+    data: &Map<String, Value>,
+    field: &str,
+    segment: &str,
+) -> Result<(), ActionError> {
+    if let Some(user) = data.get(field) {
+        let user = match user {
+            Value::Number(number) => number.as_i64(),
+            Value::String(text) => text.parse().ok(),
+            _ => None,
+        }
+        .ok_or_else(|| ActionError::BadParam(format!("{segment} {field} must be an integer")))?;
+        if !matches!(target, Target::Private(id) if id == user) {
+            return Err(ActionError::BadParam(format!(
+                "{segment} {field} must match the private target"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn set_once<T>(
+    slot: &mut Option<T>,
+    parse: impl FnOnce() -> Result<T, ActionError>,
+) -> Result<(), ActionError> {
     if slot.is_some() {
         return Err(ActionError::Unsupported(
             UnsupportedKind::MessageCombination,
         ));
     }
-    *slot = Some(media);
+    *slot = Some(parse()?);
     Ok(())
 }
 
@@ -722,5 +725,48 @@ pub fn flag(extra: &Map<String, Value>, key: &str) -> Result<Option<bool>, Actio
         Some(Value::String(value)) if value == "true" || value == "1" => Ok(Some(true)),
         Some(Value::String(value)) if value == "false" || value == "0" => Ok(Some(false)),
         Some(_) => Err(ActionError::BadParam(format!("{key} must be a boolean"))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn duplicate_single_slot_segments_fail_before_parsing_second_payload() {
+        let mut first = Map::new();
+        first.insert("content".into(), json!("hi"));
+        let bad_second = Map::new(); // missing required `content`
+        let msg = Message(vec![
+            Segment::Other {
+                kind: "markdown".into(),
+                data: first,
+            },
+            Segment::Other {
+                kind: "markdown".into(),
+                data: bad_second,
+            },
+        ]);
+        assert!(matches!(
+            plan(Target::Private(1), &msg, &Map::new()),
+            Err(ActionError::Unsupported(
+                UnsupportedKind::MessageCombination
+            ))
+        ));
+
+        let mut mismatch = Map::new();
+        mismatch.insert("userid".into(), json!(99));
+        let msg = Message(vec![
+            Segment::Other {
+                kind: "wakeup".into(),
+                data: mismatch,
+            },
+            Segment::Text("hi".into()),
+        ]);
+        assert!(matches!(
+            plan(Target::Private(1), &msg, &Map::new()),
+            Err(ActionError::BadParam(reason)) if reason.contains("wakeup userid")
+        ));
     }
 }

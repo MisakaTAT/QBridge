@@ -399,83 +399,14 @@ async fn deliver(
         return stream::deliver(bridge, resolved, group_actions, current_now()).await;
     }
     let cache_message = !matches!(&resolved.body, ResolvedBody::InputNotify { .. });
-    let mut used_materials = Vec::new();
-    let mut base_outgoing = match resolved.body {
-        ResolvedBody::Text(text) => qbridge_qq::OutgoingMessage::text(text),
-        ResolvedBody::Media {
-            media,
-            mut text,
-            has_caption,
-        } => {
-            let result = upload::upload(bridge, &resolved.peer, &media).await;
-            match result {
-                Ok(file_info) => {
-                    // QQ 会在富媒体图片与配文之间自动换行
-                    if media.kind == MediaKind::Image && text.starts_with('\n') {
-                        text.remove(0);
-                    }
-                    tracing::debug!(msg_type = 7, has_caption, "selected rich media message");
-                    qbridge_qq::OutgoingMessage::media(
-                        file_info,
-                        (!text.is_empty()).then_some(text),
-                    )
-                }
-                Err(error @ ActionError::ImageTooLarge { bytes, limit_bytes }) => {
-                    let host = match &media.source {
-                        MediaSource::Url(url) => host_for_log(url),
-                        _ => String::new(),
-                    };
-                    let scene = match &resolved.peer {
-                        Peer::Group(_) => "group",
-                        Peer::User(_) => "private",
-                    };
-                    if !has_caption {
-                        tracing::error!(
-                            scene,
-                            host,
-                            bytes,
-                            limit_bytes,
-                            "oversized rich image cannot be sent"
-                        );
-                        return Err(error);
-                    }
-                    tracing::warn!(
-                        scene,
-                        host,
-                        bytes,
-                        limit_bytes,
-                        "oversized rich image replaced with text"
-                    );
-                    let placeholder = format!("{}\n", markdown_image::TOO_LARGE);
-                    if let Some(image) = cached_segments
-                        .as_array_mut()
-                        .and_then(|parts| parts.iter_mut().find(|part| part["type"] == "image"))
-                    {
-                        *image = json!({"type":"text", "data":{"text":placeholder}});
-                    }
-                    qbridge_qq::OutgoingMessage::text(placeholder + &text)
-                }
-                Err(error) => return Err(error),
-            }
-        }
-        ResolvedBody::Markdown { markdown, keyboard } => {
-            if let Markdown::Content { content } = &markdown {
-                used_materials = markdown::material_urls(content);
-            }
-            tracing::debug!(msg_type = 2, "selected Markdown message");
-            qbridge_qq::OutgoingMessage::markdown(markdown, keyboard)
-        }
-        ResolvedBody::Card(card) => qbridge_qq::OutgoingMessage::card(card),
-        ResolvedBody::Ark(ark) => qbridge_qq::OutgoingMessage::ark(ark),
-        ResolvedBody::InputNotify {
-            input_type,
-            input_second,
-        } => qbridge_qq::OutgoingMessage::input_notify(input_type, input_second),
-        ResolvedBody::Stream { .. } => unreachable!("stream is delivered above"),
-    };
-    if resolved.wakeup {
-        base_outgoing = base_outgoing.wakeup();
-    }
+    let (base_outgoing, used_materials) = build_outgoing(
+        bridge,
+        &resolved.peer,
+        resolved.body,
+        resolved.wakeup,
+        &mut cached_segments,
+    )
+    .await?;
     let passive = if resolved.active {
         None
     } else {
@@ -490,62 +421,16 @@ async fn deliver(
     for action in group_actions {
         action.execute(bridge).await?;
     }
-    let sent = if resolved.active {
-        let mut outgoing = base_outgoing;
-        if let Some(reference) = &resolved.reference {
-            outgoing = outgoing.referencing(reference.clone());
-        }
-        bridge.qq.send_message(&resolved.peer, &outgoing).await?
-    } else if let Some(mut context) = passive {
-        let mut attempts = 0usize;
-        loop {
-            attempts += 1;
-            let mut outgoing = base_outgoing
-                .clone()
-                .passive(context.official_id.clone(), context.sequence);
-            if let Some(reference) = &resolved.reference {
-                outgoing = outgoing.referencing(reference.clone());
-            }
-            match bridge.qq.send_message(&resolved.peer, &outgoing).await {
-                Ok(sent) => break sent,
-                Err(error) if error.is_passive_reply_rejected() => {
-                    bridge
-                        .store
-                        .messages()
-                        .mark_reply_exhausted(context.message_id, &resolved.peer)
-                        .await?;
-                    let code = error.code();
-                    if attempts < MAX_PASSIVE_FALLBACK_ATTEMPTS
-                        && let Some(next_context) =
-                            reserve_passive_context(bridge, &resolved.peer, None, current_now())
-                                .await?
-                    {
-                        tracing::warn!(
-                            code = ?code,
-                            "QQ rejected passive reply; switching to next cached message"
-                        );
-                        context = next_context;
-                        continue;
-                    }
-                    tracing::warn!(
-                        code = ?code,
-                        "QQ rejected passive reply; falling back to active message"
-                    );
-                    break bridge
-                        .qq
-                        .send_message(&resolved.peer, &base_outgoing)
-                        .await?;
-                }
-                Err(error) => return Err(ActionError::from(error)),
-            }
-        }
-    } else {
-        tracing::warn!("no passive reply context available; falling back to active message");
-        bridge
-            .qq
-            .send_message(&resolved.peer, &base_outgoing)
-            .await?
-    };
+    let sent = send_with_passive_fallback(
+        bridge,
+        &resolved.peer,
+        resolved.active,
+        resolved.reference.as_deref(),
+        passive,
+        base_outgoing,
+        &current_now,
+    )
+    .await?;
     bridge.media.mark_materials_used(used_materials).await;
     if !cache_message {
         return Ok(0);
@@ -561,6 +446,147 @@ async fn deliver(
         current_now(),
     )
     .await
+}
+
+async fn build_outgoing(
+    bridge: &Bridge,
+    peer: &Peer,
+    body: ResolvedBody,
+    wakeup: bool,
+    cached_segments: &mut Value,
+) -> Result<(qbridge_qq::OutgoingMessage, Vec<String>), ActionError> {
+    let mut used_materials = Vec::new();
+    let mut outgoing = match body {
+        ResolvedBody::Text(text) => qbridge_qq::OutgoingMessage::text(text),
+        ResolvedBody::Media {
+            media,
+            mut text,
+            has_caption,
+        } => match upload::upload(bridge, peer, &media).await {
+            Ok(file_info) => {
+                // QQ 会在富媒体图片与配文之间自动换行
+                if media.kind == MediaKind::Image && text.starts_with('\n') {
+                    text.remove(0);
+                }
+                tracing::debug!(msg_type = 7, has_caption, "selected rich media message");
+                qbridge_qq::OutgoingMessage::media(file_info, (!text.is_empty()).then_some(text))
+            }
+            Err(error @ ActionError::ImageTooLarge { bytes, limit_bytes }) => {
+                let host = match &media.source {
+                    MediaSource::Url(url) => host_for_log(url),
+                    _ => String::new(),
+                };
+                let scene = match peer {
+                    Peer::Group(_) => "group",
+                    Peer::User(_) => "private",
+                };
+                if !has_caption {
+                    tracing::error!(
+                        scene,
+                        host,
+                        bytes,
+                        limit_bytes,
+                        "oversized rich image cannot be sent"
+                    );
+                    return Err(error);
+                }
+                tracing::warn!(
+                    scene,
+                    host,
+                    bytes,
+                    limit_bytes,
+                    "oversized rich image replaced with text"
+                );
+                let placeholder = format!("{}\n", markdown_image::TOO_LARGE);
+                if let Some(image) = cached_segments
+                    .as_array_mut()
+                    .and_then(|parts| parts.iter_mut().find(|part| part["type"] == "image"))
+                {
+                    *image = json!({"type":"text", "data":{"text":placeholder}});
+                }
+                qbridge_qq::OutgoingMessage::text(placeholder + &text)
+            }
+            Err(error) => return Err(error),
+        },
+        ResolvedBody::Markdown { markdown, keyboard } => {
+            if let Markdown::Content { content } = &markdown {
+                used_materials = markdown::material_urls(content);
+            }
+            tracing::debug!(msg_type = 2, "selected Markdown message");
+            qbridge_qq::OutgoingMessage::markdown(markdown, keyboard)
+        }
+        ResolvedBody::Card(card) => qbridge_qq::OutgoingMessage::card(card),
+        ResolvedBody::Ark(ark) => qbridge_qq::OutgoingMessage::ark(ark),
+        ResolvedBody::InputNotify {
+            input_type,
+            input_second,
+        } => qbridge_qq::OutgoingMessage::input_notify(input_type, input_second),
+        ResolvedBody::Stream { .. } => unreachable!("stream is delivered above"),
+    };
+    if wakeup {
+        outgoing = outgoing.wakeup();
+    }
+    Ok((outgoing, used_materials))
+}
+
+async fn send_with_passive_fallback(
+    bridge: &Bridge,
+    peer: &Peer,
+    active: bool,
+    reference: Option<&str>,
+    passive: Option<crate::store::ReplyContext>,
+    base_outgoing: qbridge_qq::OutgoingMessage,
+    current_now: &impl Fn() -> i64,
+) -> Result<qbridge_qq::SentMessage, ActionError> {
+    if active {
+        let mut outgoing = base_outgoing;
+        if let Some(reference) = reference {
+            outgoing = outgoing.referencing(reference.to_owned());
+        }
+        return Ok(bridge.qq.send_message(peer, &outgoing).await?);
+    }
+    let Some(mut context) = passive else {
+        tracing::warn!("no passive reply context available; falling back to active message");
+        return Ok(bridge.qq.send_message(peer, &base_outgoing).await?);
+    };
+    let mut attempts = 0usize;
+    loop {
+        attempts += 1;
+        let mut outgoing = base_outgoing
+            .clone()
+            .passive(context.official_id.clone(), context.sequence);
+        if let Some(reference) = reference {
+            outgoing = outgoing.referencing(reference.to_owned());
+        }
+        match bridge.qq.send_message(peer, &outgoing).await {
+            Ok(sent) => return Ok(sent),
+            Err(error) if error.is_passive_reply_rejected() => {
+                bridge
+                    .store
+                    .messages()
+                    .mark_reply_exhausted(context.message_id, peer)
+                    .await?;
+                let code = error.code();
+                if attempts < MAX_PASSIVE_FALLBACK_ATTEMPTS
+                    && let Some(next_context) =
+                        reserve_passive_context(bridge, peer, None, current_now()).await?
+                {
+                    tracing::warn!(
+                        code = ?code,
+                        "QQ rejected passive reply; switching to next cached message"
+                    );
+                    context = next_context;
+                    continue;
+                }
+                tracing::warn!(
+                    code = ?code,
+                    "QQ rejected passive reply; falling back to active message"
+                );
+                return Ok(bridge.qq.send_message(peer, &base_outgoing).await?);
+            }
+            Err(error) => return Err(ActionError::from(error)),
+        }
+    }
 }
 
 async fn reserve_passive_context(

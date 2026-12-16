@@ -447,30 +447,24 @@ impl Bridge {
                 Action::SendMsg(request) => {
                     send::send_bound(self, request, now, Some(&binding)).await
                 }
-                Action::SetGroupKick(request) => {
-                    async {
-                        let (group, member) = binding.group_sender()?;
-                        self.qq
-                            .remove_group_members(
-                                group,
-                                std::slice::from_ref(member),
-                                request.reject_add_request || request.add_blacklist,
-                            )
-                            .await?;
-                        Ok(Value::Null)
+                Action::SetGroupKick(request) => match binding.group_sender() {
+                    Ok((group, member)) => {
+                        group::kick_member(
+                            self,
+                            group,
+                            member,
+                            request.reject_add_request || request.add_blacklist,
+                        )
+                        .await
                     }
-                    .await
-                }
-                Action::SetGroupBan(request) => {
-                    async {
-                        let (group, member) = binding.group_sender()?;
-                        let operation =
-                            group::mute_operation(member.clone(), request.duration, now)?;
-                        self.qq.set_member_mute(group, &[operation]).await?;
-                        Ok(Value::Null)
+                    Err(error) => Err(error),
+                },
+                Action::SetGroupBan(request) => match binding.group_sender() {
+                    Ok((group, member)) => {
+                        group::ban_member(self, group, member, request.duration, now).await
                     }
-                    .await
-                }
+                    Err(error) => Err(error),
+                },
                 action => self.execute_action(action).await,
             };
             if let Err(error) = result {

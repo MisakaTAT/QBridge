@@ -157,13 +157,24 @@ fn member_update(member: Member) -> GroupProfileUpdate {
 pub async fn kick(bridge: &Bridge, request: SetGroupKick) -> Result<Value, ActionError> {
     let group = group_openid(bridge, request.group_id).await?;
     let member = member_openid(bridge, request.user_id).await?;
+    kick_member(
+        bridge,
+        &group,
+        &member,
+        request.reject_add_request || request.add_blacklist,
+    )
+    .await
+}
+
+pub(super) async fn kick_member(
+    bridge: &Bridge,
+    group: &GroupOpenId,
+    member: &MemberOpenId,
+    add_blacklist: bool,
+) -> Result<Value, ActionError> {
     bridge
         .qq
-        .remove_group_members(
-            &group,
-            &[member],
-            request.reject_add_request || request.add_blacklist,
-        )
+        .remove_group_members(group, std::slice::from_ref(member), add_blacklist)
         .await?;
     Ok(Value::Null)
 }
@@ -209,8 +220,18 @@ fn parse_join_flag(flag: &str) -> Option<(i64, i64, String)> {
 pub async fn ban(bridge: &Bridge, request: SetGroupBan, now: i64) -> Result<Value, ActionError> {
     let group = group_openid(bridge, request.group_id).await?;
     let member = member_openid(bridge, request.user_id).await?;
-    let operation = mute_operation(member, request.duration, now)?;
-    bridge.qq.set_member_mute(&group, &[operation]).await?;
+    ban_member(bridge, &group, &member, request.duration, now).await
+}
+
+pub(super) async fn ban_member(
+    bridge: &Bridge,
+    group: &GroupOpenId,
+    member: &MemberOpenId,
+    duration: u64,
+    now: i64,
+) -> Result<Value, ActionError> {
+    let operation = mute_operation(member.clone(), duration, now)?;
+    bridge.qq.set_member_mute(group, &[operation]).await?;
     Ok(Value::Null)
 }
 
