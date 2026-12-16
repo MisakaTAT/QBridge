@@ -529,6 +529,27 @@ async fn paginates_group_members_by_cursor() {
 }
 
 #[tokio::test]
+async fn group_members_accepts_pages_larger_than_30() {
+    let service = service().await;
+    let members: Vec<_> = (0..50)
+        .map(|i| json!({"member_openid": format!("M{i}"), "username": format!("u{i}")}))
+        .collect();
+    service.fake.respond(
+        200,
+        json!({
+            "members": members,
+            "next_cursor": "",
+        }),
+    );
+    let page = service
+        .client()
+        .group_members(&group(), None)
+        .await
+        .unwrap();
+    assert_eq!(page.members.len(), 50);
+}
+
+#[tokio::test]
 async fn sets_member_mute_and_acknowledges_interactions() {
     let service = service().await;
     service.fake.respond_empty(200);

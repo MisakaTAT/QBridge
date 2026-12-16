@@ -95,7 +95,7 @@ async fn run_inner(
     logging: Option<Logging>,
 ) -> Result<(), AppError> {
     let health_probe = health::HealthProbeServer::start(&config_path);
-    let (reload_tx, mut reload_rx) = mpsc::channel::<u64>(4);
+    let (reload_tx, mut reload_rx) = mpsc::channel::<u64>(1);
     let mut web_manager = WebManager::new(
         config_path.clone(),
         options.web_bind_override,
@@ -245,7 +245,7 @@ async fn run_inner(
                 let setup_web = ResolvedWeb {
                     enabled: true,
                     bind,
-                    token: crate::config::env_web_token(),
+                    token: None,
                 };
                 if let Err(error) = web_manager
                     .ensure(
@@ -303,7 +303,7 @@ async fn wait_for_setup_reload(
     tokio::select! {
         _ = shutdown_signal() => Outcome::Stop,
         _ = wait_for_stop(stop) => Outcome::Stop,
-        delay = reload_rx.recv() => Outcome::Restart(delay.unwrap_or(0)),
+        Some(delay) = reload_rx.recv() => Outcome::Restart(delay),
     }
 }
 
@@ -317,7 +317,7 @@ async fn sleep_or_stop(
     }
     tokio::select! {
         _ = tokio::time::sleep(duration) => false,
-        _ = reload_rx.recv() => false,
+        Some(_) = reload_rx.recv() => false,
         _ = shutdown_signal() => true,
         _ = wait_for_stop(stop) => true,
     }
@@ -354,4 +354,30 @@ async fn shutdown_signal() {
 #[cfg(not(unix))]
 async fn shutdown_signal() {
     let _ = tokio::signal::ctrl_c().await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn closed_reload_channel_does_not_trigger_zero_ms_restart() {
+        let (reload_tx, mut reload_rx) = mpsc::channel::<u64>(1);
+        drop(reload_tx);
+        let stop = CancellationToken::new();
+        let stopper = stop.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            stopper.cancel();
+        });
+        assert!(matches!(
+            wait_for_setup_reload(&mut reload_rx, Some(&stop)).await,
+            Outcome::Stop
+        ));
+
+        let started = tokio::time::Instant::now();
+        let stopped = sleep_or_stop(Duration::from_millis(40), None, &mut reload_rx).await;
+        assert!(!stopped);
+        assert!(started.elapsed() >= Duration::from_millis(30));
+    }
 }

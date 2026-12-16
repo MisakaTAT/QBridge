@@ -303,3 +303,19 @@ async fn rejects_callback_validation_signing_oracle_and_invalid_paths() {
         );
     }
 }
+
+#[tokio::test]
+async fn rejects_oversized_signed_callback_validation_payload() {
+    let (_stream, url) = start(4).await;
+    let client = Client::new();
+    let oversized = json!({
+        "op": 13,
+        "d": {
+            "plain_token": "Arq0D5A61EgUu4OxUvOp",
+            "event_ts": "1725442341",
+            "padding": "a".repeat(5 * 1024),
+        }
+    });
+    let response = send(&client, &url, &oversized, signed_headers(&oversized)).await;
+    assert_eq!(response.status(), 413);
+}

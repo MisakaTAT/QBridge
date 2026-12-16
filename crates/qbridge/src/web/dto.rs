@@ -188,7 +188,7 @@ impl ConfigDto {
         };
         let web = config.web.clone().unwrap_or(WebConfig {
             enabled: crate::config::env_web_enabled().unwrap_or(false),
-            bind: fallback_web_bind,
+            bind: Some(fallback_web_bind),
             token: None,
         });
         Self {
@@ -274,7 +274,7 @@ impl ConfigDto {
             cache: config.cache.clone(),
             web: WebDto {
                 enabled: web.enabled,
-                bind: web.bind.to_string(),
+                bind: web.bind.unwrap_or(fallback_web_bind).to_string(),
                 token: SecretField::from_secret(web.token.as_ref()),
             },
         }
@@ -434,7 +434,7 @@ impl ConfigDto {
                 .unwrap_or_default(),
             web: Some(WebConfig {
                 enabled: self.web.enabled,
-                bind: web_bind,
+                bind: Some(web_bind),
                 token: web_token,
             }),
         })

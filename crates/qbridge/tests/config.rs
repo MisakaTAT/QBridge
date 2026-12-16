@@ -681,7 +681,7 @@ fn serializes_and_saves_config_with_web_and_env_secrets() {
     });
     cfg.web = Some(qbridge::config::WebConfig {
         enabled: true,
-        bind: "127.0.0.1:5780".parse().unwrap(),
+        bind: Some("127.0.0.1:5780".parse().unwrap()),
         token: Some(qbridge::config::Secret::Literal("my-web-pass".into())),
     });
 
@@ -816,4 +816,18 @@ secret = "s"
             .resolve(),
         Err(Error::Invalid(message)) if message.contains("qq.secret")
     ));
+}
+
+#[test]
+fn web_bind_stays_omitted_on_round_trip_and_resolves_default() {
+    let config = Config::parse(&format!("{SAMPLE}\n[web]\nenabled = true\n")).unwrap();
+    let web = config.web.as_ref().unwrap();
+    assert!(web.bind.is_none());
+    let serialized = config.to_toml_string().unwrap();
+    let web_section = serialized.split("[web]").nth(1).unwrap();
+    assert!(!web_section.contains("bind ="), "{serialized}");
+
+    let resolved = config.resolve().unwrap();
+    assert_eq!(resolved.web.bind, qbridge::config::default_web_bind());
+    assert!(resolved.web.token.is_none());
 }

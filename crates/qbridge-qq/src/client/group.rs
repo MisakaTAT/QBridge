@@ -239,15 +239,8 @@ impl Client {
         if let Some(cursor) = cursor.filter(|cursor| !cursor.is_empty()) {
             query.push(("cursor", cursor));
         }
-        let page: MemberPage = self
-            .request(Method::GET, GROUP_MEMBERS, &[group.as_str()], &query, None)
-            .await?;
-        if page.members.len() > 30 {
-            return Err(Error::decode(
-                "QQ returned more than 30 group members in one page",
-            ));
-        }
-        Ok(page)
+        self.request(Method::GET, GROUP_MEMBERS, &[group.as_str()], &query, None)
+            .await
     }
 
     /// 查询群禁言设置。

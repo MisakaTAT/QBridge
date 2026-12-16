@@ -410,8 +410,18 @@ async fn handle(State(state): State<WebhookState>, request: Request) -> Response
                 .into_response();
         }
     };
-    if payload.get("op").and_then(Value::as_u64) == Some(13) && body.len() <= VALIDATION_BODY_LIMIT
-    {
+    if payload.get("op").and_then(Value::as_u64) == Some(13) {
+        if body.len() > VALIDATION_BODY_LIMIT {
+            tracing::warn!(
+                bytes = body.len(),
+                "QQ webhook rejected oversized callback validation payload"
+            );
+            return (
+                StatusCode::PAYLOAD_TOO_LARGE,
+                Json(json!({"error": "validation payload too large"})),
+            )
+                .into_response();
+        }
         return validation_response(
             &state.signing,
             payload["d"]["plain_token"].as_str(),

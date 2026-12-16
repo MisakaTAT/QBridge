@@ -580,8 +580,8 @@ fn default_cleanup_interval_secs() -> u64 {
 pub struct WebConfig {
     #[serde(default = "default_true")]
     pub enabled: bool,
-    #[serde(default = "default_web_bind")]
-    pub bind: SocketAddr,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bind: Option<SocketAddr>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token: Option<Secret>,
 }
@@ -803,7 +803,7 @@ impl Config {
             logging: LoggingConfig::default(),
             web: Some(WebConfig {
                 enabled: true,
-                bind: web_bind,
+                bind: Some(web_bind),
                 token: None,
             }),
         }
@@ -983,16 +983,16 @@ impl Config {
         let web = match &self.web {
             Some(web) => ResolvedWeb {
                 enabled: web.enabled,
-                bind: web.bind,
+                bind: web.bind.unwrap_or_else(default_web_bind),
                 token: match &web.token {
-                    Some(secret) => secret.resolve_optional()?.or_else(env_web_token),
-                    None => env_web_token(),
+                    Some(secret) => secret.resolve_optional()?,
+                    None => None,
                 },
             },
             None => ResolvedWeb {
                 enabled: env_web_enabled().unwrap_or(false),
                 bind: default_web_bind(),
-                token: env_web_token(),
+                token: None,
             },
         };
         let image_download = self.image_download.clone().unwrap_or_default();

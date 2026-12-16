@@ -422,4 +422,48 @@ mod tests {
         assert_eq!(health["web_bind"], blocked_address.to_string());
         manager.stop().await;
     }
+
+    #[tokio::test]
+    async fn token_override_is_used_when_config_token_is_absent() {
+        let directory = tempfile::tempdir().unwrap();
+        let (reload, _receiver) = mpsc::channel(1);
+        let mut manager = WebManager::new(
+            directory.path().join("test.toml"),
+            None,
+            Some("override-secret".into()),
+            reload,
+            None,
+        )
+        .unwrap();
+        let unassigned = "127.0.0.1:0".parse().unwrap();
+        manager
+            .ensure(
+                Some(ResolvedWeb {
+                    enabled: true,
+                    bind: unassigned,
+                    token: None,
+                }),
+                true,
+                RuntimeState::Setup { last_error: None },
+            )
+            .await
+            .unwrap();
+        let address = manager.active.as_ref().unwrap().actual_bind;
+        let client = reqwest::Client::new();
+        let ok = client
+            .get(format!("http://{address}/api/status"))
+            .bearer_auth("override-secret")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok.status(), 200);
+        let denied = client
+            .get(format!("http://{address}/api/status"))
+            .bearer_auth("wrong-secret")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(denied.status(), 401);
+        manager.stop().await;
+    }
 }

@@ -286,8 +286,8 @@ impl Runtime {
         tokio::select! {
             _ = shutdown_signal() => Ok(Outcome::Stop),
             _ = wait_for_stop(stop) => Ok(Outcome::Stop),
-            delay = self.restart_rx.recv() => Ok(Outcome::Restart(delay.unwrap_or(0))),
-            delay = web_reload_rx.recv() => Ok(Outcome::Restart(delay.unwrap_or(0))),
+            Some(delay) = self.restart_rx.recv() => Ok(Outcome::Restart(delay)),
+            Some(delay) = web_reload_rx.recv() => Ok(Outcome::Restart(delay)),
             result = wait_for_task_failure(&mut self.tasks) => Err(result),
         }
     }

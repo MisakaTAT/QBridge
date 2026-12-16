@@ -305,7 +305,6 @@ async fn persist_password(state: WebState, request: ChangePasswordRequest) -> We
 
     // 若配置文件已存在，同步持久化新密码到 [web].token。
     let controller = state.config.clone();
-    let web_bind = state.web_bind;
     let password_for_save = new_password.clone();
     let persisted = tokio::task::spawn_blocking(move || -> Result<bool, ConfigError> {
         let Some(mut config) = controller.load()? else {
@@ -313,7 +312,7 @@ async fn persist_password(state: WebState, request: ChangePasswordRequest) -> We
         };
         let web = config.web.get_or_insert(WebConfig {
             enabled: true,
-            bind: web_bind,
+            bind: None,
             token: None,
         });
         web.token = Some(Secret::Literal(password_for_save));
