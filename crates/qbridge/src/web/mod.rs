@@ -12,7 +12,10 @@ pub use crate::management::RuntimeState;
 pub use auth::generate_token;
 pub(crate) use auth::try_generate_token;
 
-use crate::{config::ConfigController, logging::Logging};
+use crate::{
+    config::{Config, ConfigController, Error as ConfigError},
+    logging::Logging,
+};
 use axum::{
     Router,
     extract::Request,
@@ -35,12 +38,6 @@ use tokio::{
     sync::{RwLock, mpsc},
 };
 use tokio_util::sync::CancellationToken;
-
-#[cfg(test)]
-use {
-    auth::{ChangePasswordRequest, change_password},
-    axum::{Json, extract::State, http::HeaderMap},
-};
 
 #[derive(Clone)]
 pub struct WebState {
@@ -227,6 +224,13 @@ pub async fn serve_listener(
     )
     .with_graceful_shutdown(async move { cancel.cancelled().await })
     .await
+}
+
+async fn load_config_blocking(state: &WebState) -> Result<Option<Config>, ConfigError> {
+    let controller = state.config.clone();
+    tokio::task::spawn_blocking(move || controller.load())
+        .await
+        .map_err(|error| ConfigError::Io(std::io::Error::other(error)))?
 }
 
 fn reload_pending(state: &WebState) -> bool {

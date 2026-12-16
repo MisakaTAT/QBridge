@@ -80,12 +80,22 @@ pub fn router(hub: Arc<Hub>, routes: Routes) -> Router {
     let body_limit = hub.max_body_bytes();
     let mut router = Router::new();
     if routes.forward_ws {
+        let ws = |role: Role| {
+            get(
+                move |State(hub): State<Arc<Hub>>,
+                      Query(query): Query<HashMap<String, String>>,
+                      headers: HeaderMap,
+                      ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>| {
+                    upgrade(hub, role, query, headers, ws)
+                },
+            )
+        };
         router = router
-            .route("/", get(ws_universal))
-            .route("/api", get(ws_api))
-            .route("/api/", get(ws_api))
-            .route("/event", get(ws_event))
-            .route("/event/", get(ws_event));
+            .route("/", ws(Role::Universal))
+            .route("/api", ws(Role::Api))
+            .route("/api/", ws(Role::Api))
+            .route("/event", ws(Role::Event))
+            .route("/event/", ws(Role::Event));
     }
     if routes.http {
         router = router
@@ -137,58 +147,58 @@ async fn http_action(
                 .unwrap_or_default()
                 .trim()
                 .to_ascii_lowercase();
-            let body = match content_type.as_str() {
-                "application/json" | "application/x-www-form-urlencoded" => {
-                    match timeout(BODY_READ_TIMEOUT, Bytes::from_request(request, &hub)).await {
-                        Ok(Ok(body)) => body,
-                        Ok(Err(error)) => return error.into_response(),
-                        Err(_) => return StatusCode::REQUEST_TIMEOUT.into_response(),
+            match content_type.as_str() {
+                "application/json" => {
+                    let body = match read_body(request, &hub).await {
+                        Ok(body) => body,
+                        Err(response) => return response,
+                    };
+                    match serde_json::from_slice::<Value>(&body) {
+                        Ok(Value::Object(body)) => params.extend(body),
+                        Ok(_) => {
+                            tracing::warn!(
+                                method = %method,
+                                action,
+                                status = StatusCode::BAD_REQUEST.as_u16(),
+                                "OB11 HTTP request body must be a JSON object"
+                            );
+                            return StatusCode::BAD_REQUEST.into_response();
+                        }
+                        Err(error) => {
+                            tracing::warn!(
+                                method = %method,
+                                action,
+                                status = StatusCode::BAD_REQUEST.as_u16(),
+                                reason = %qbridge_qq::redact::text(&error.to_string()),
+                                "OB11 HTTP request body is not valid JSON"
+                            );
+                            return (
+                                StatusCode::BAD_REQUEST,
+                                Json(Response::from(ActionError::BadParam(error.to_string()))),
+                            )
+                                .into_response();
+                        }
                     }
                 }
-                _ => Bytes::new(),
-            };
-            if content_type == "application/json" {
-                match serde_json::from_slice::<Value>(&body) {
-                    Ok(Value::Object(body)) => params.extend(body),
-                    Ok(_) => {
-                        tracing::warn!(
-                            method = %method,
-                            action,
-                            status = StatusCode::BAD_REQUEST.as_u16(),
-                            "OB11 HTTP request body must be a JSON object"
-                        );
-                        return StatusCode::BAD_REQUEST.into_response();
-                    }
-                    Err(error) => {
-                        tracing::warn!(
-                            method = %method,
-                            action,
-                            status = StatusCode::BAD_REQUEST.as_u16(),
-                            reason = %qbridge_qq::redact::text(&error.to_string()),
-                            "OB11 HTTP request body is not valid JSON"
-                        );
-                        return (
-                            StatusCode::BAD_REQUEST,
-                            Json(Response::from(ActionError::BadParam(error.to_string()))),
-                        )
-                            .into_response();
+                "application/x-www-form-urlencoded" => {
+                    let body = match read_body(request, &hub).await {
+                        Ok(body) => body,
+                        Err(response) => return response,
+                    };
+                    for (key, value) in url::form_urlencoded::parse(&body) {
+                        params.insert(key.into_owned(), Value::String(value.into_owned()));
                     }
                 }
-            } else if content_type == "application/x-www-form-urlencoded" {
-                let mut form = Map::new();
-                for (key, value) in url::form_urlencoded::parse(&body) {
-                    form.insert(key.into_owned(), Value::String(value.into_owned()));
+                _ => {
+                    tracing::warn!(
+                        method = %method,
+                        action,
+                        content_type,
+                        status = StatusCode::NOT_ACCEPTABLE.as_u16(),
+                        "OB11 HTTP request content type not acceptable"
+                    );
+                    return StatusCode::NOT_ACCEPTABLE.into_response();
                 }
-                params.extend(form);
-            } else {
-                tracing::warn!(
-                    method = %method,
-                    action,
-                    content_type,
-                    status = StatusCode::NOT_ACCEPTABLE.as_u16(),
-                    "OB11 HTTP request content type not acceptable"
-                );
-                return StatusCode::NOT_ACCEPTABLE.into_response();
             }
         }
         _ => {
@@ -211,31 +221,12 @@ async fn http_action(
     Json(response).into_response()
 }
 
-async fn ws_universal(
-    State(hub): State<Arc<Hub>>,
-    Query(query): Query<HashMap<String, String>>,
-    headers: HeaderMap,
-    ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
-) -> HttpResponse {
-    upgrade(hub, Role::Universal, query, headers, ws).await
-}
-
-async fn ws_api(
-    State(hub): State<Arc<Hub>>,
-    Query(query): Query<HashMap<String, String>>,
-    headers: HeaderMap,
-    ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
-) -> HttpResponse {
-    upgrade(hub, Role::Api, query, headers, ws).await
-}
-
-async fn ws_event(
-    State(hub): State<Arc<Hub>>,
-    Query(query): Query<HashMap<String, String>>,
-    headers: HeaderMap,
-    ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
-) -> HttpResponse {
-    upgrade(hub, Role::Event, query, headers, ws).await
+async fn read_body(request: Request, hub: &Arc<Hub>) -> Result<Bytes, HttpResponse> {
+    match timeout(BODY_READ_TIMEOUT, Bytes::from_request(request, hub)).await {
+        Ok(Ok(body)) => Ok(body),
+        Ok(Err(error)) => Err(error.into_response()),
+        Err(_) => Err(StatusCode::REQUEST_TIMEOUT.into_response()),
+    }
 }
 
 async fn upgrade(
@@ -287,7 +278,11 @@ fn authorize(
     let provided = header.or_else(|| query.get("access_token").map(String::as_str));
     match provided {
         None => Err(StatusCode::UNAUTHORIZED),
-        Some(provided) if provided == expected => Ok(()),
+        Some(provided)
+            if crate::infra::constant_time_eq(provided.as_bytes(), expected.as_bytes()) =>
+        {
+            Ok(())
+        }
         Some(_) => Err(StatusCode::FORBIDDEN),
     }
 }

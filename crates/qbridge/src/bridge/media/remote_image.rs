@@ -279,8 +279,9 @@ impl RemoteImages {
             let host = host_for_log(&key);
             let started = Instant::now();
             let result = state.read_full(&key, prepared).await;
+            let reason = result.as_ref().err().map(ActionError::message);
             tracing::debug!(host, bytes = result.as_ref().ok().map(Bytes::len),
-                reason = result.as_ref().err().map(ActionError::message),
+                reason = reason.as_deref(),
                 elapsed_ms = started.elapsed().as_millis() as u64, "image download finished");
             let body = result?;
             let image = ImageBytes::new(body);

@@ -718,7 +718,7 @@ impl Config {
     /// 原子写入配置文件（同目录临时文件 + rename）。
     pub fn save(&self, path: &Path) -> Result<(), Error> {
         let content = self.to_toml_string()?;
-        crate::infra::atomic_write(path, "qbridge.toml", content)?;
+        crate::infra::atomic_write(path, "qbridge.toml", true, content)?;
         Ok(())
     }
 

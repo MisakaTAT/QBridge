@@ -3,14 +3,36 @@
 //! 本模块不依赖 `qbridge` 内任何业务模块，供 `store`、`server`、`bridge`、`config`、`app` 复用，
 //! 避免下层模块反向依赖上层模块造成循环耦合。
 
+use hmac::{Hmac, Mac};
 use serde::de::DeserializeOwned;
+use sha1::Sha1;
 use std::{
     collections::HashMap,
     io,
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        LazyLock,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{SystemTime, UNIX_EPOCH},
 };
+
+static TOKEN_MAC_KEY: LazyLock<[u8; 32]> = LazyLock::new(|| {
+    let mut key = [0u8; 32];
+    getrandom::fill(&mut key).expect("operating system randomness is unavailable");
+    key
+});
+
+/// 基于进程随机密钥 HMAC 的常量时间比较，避免令牌比对泄露长度或前缀时序。
+pub(crate) fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
+    let key = &*TOKEN_MAC_KEY;
+    let mut left_mac = Hmac::<Sha1>::new_from_slice(key).expect("HMAC accepts 32-byte key");
+    left_mac.update(left);
+    let mut right_mac = Hmac::<Sha1>::new_from_slice(key).expect("HMAC accepts 32-byte key");
+    right_mac.update(right);
+    let right_tag = right_mac.finalize().into_bytes();
+    left_mac.verify_slice(&right_tag).is_ok()
+}
 
 /// 返回当前 Unix 秒级时间戳。
 pub(crate) fn unix_now() -> i64 {
@@ -49,9 +71,10 @@ pub(crate) fn parse_toml<T: DeserializeOwned>(text: &str) -> Result<T, toml::de:
 pub(crate) fn atomic_write(
     path: &Path,
     default_file_name: &str,
+    private: bool,
     content: impl AsRef<[u8]>,
 ) -> io::Result<()> {
-    stage_write(path, default_file_name, content)?.commit()
+    stage_write(path, default_file_name, private, content)?.commit()
 }
 
 /// 临时文件与目标文件位于同一目录。调用 `commit` 才会替换目标文件，
@@ -80,8 +103,11 @@ impl Drop for StagedWrite {
 pub(crate) fn stage_write(
     path: &Path,
     default_file_name: &str,
+    private: bool,
     content: impl AsRef<[u8]>,
 ) -> io::Result<StagedWrite> {
+    use std::io::Write;
+
     if let Some(parent) = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -95,30 +121,27 @@ pub(crate) fn stage_write(
         .and_then(|name| name.to_str())
         .unwrap_or(default_file_name);
     let tmp_path = path.with_file_name(format!(".{file_name}.{}.{id}.tmp", std::process::id()));
-    let write_result = (|| -> io::Result<()> {
-        use std::io::Write;
-        let mut file = std::fs::File::create(&tmp_path)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            if let Ok(metadata) = std::fs::metadata(path) {
-                let _ = file.set_permissions(metadata.permissions());
-            } else if default_file_name == "qbridge.toml" {
-                let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
-            }
-        }
-        file.write_all(content.as_ref())?;
-        file.sync_all()?;
-        Ok(())
-    })();
-    if let Err(error) = write_result {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(error);
+    let mut open = std::fs::OpenOptions::new();
+    open.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        open.mode(if private { 0o600 } else { 0o644 });
     }
-    Ok(StagedWrite {
+    #[cfg(not(unix))]
+    let _ = private;
+    let mut file = open.open(&tmp_path)?;
+    let staged = StagedWrite {
         temporary: Some(tmp_path),
         target: path.to_owned(),
-    })
+    };
+    #[cfg(unix)]
+    if let Ok(metadata) = std::fs::metadata(path) {
+        let _ = file.set_permissions(metadata.permissions());
+    }
+    file.write_all(content.as_ref())?;
+    file.sync_all()?;
+    Ok(staged)
 }
 #[derive(Clone)]
 pub(crate) struct PendingDelivery {

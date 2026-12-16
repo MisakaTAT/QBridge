@@ -1,12 +1,12 @@
 //! 健康检查、运行状态、日志查看/调级与进程内重启接口。
 
 use super::super::{
-    WebState,
+    RuntimeState, WebState,
     auth::{WebError, WebResult, config_mutation},
     reload_pending,
 };
 use crate::{
-    config::{Config, LogLevel},
+    config::{Error as ConfigError, LogLevel},
     logging::RecentLogs,
     management::RuntimeStatus,
 };
@@ -73,7 +73,7 @@ pub(in crate::web) async fn save_log_level(
     headers: HeaderMap,
     Json(request): Json<LogLevelRequest>,
 ) -> WebResult {
-    config_mutation(state, headers, true, move |state| {
+    config_mutation(state, headers, move |state| {
         persist_log_level(state, request.level)
     })
     .await
@@ -84,15 +84,18 @@ async fn persist_log_level(state: WebState, level: LogLevel) -> WebResult {
         .logging
         .clone()
         .ok_or_else(|| WebError::service_unavailable("日志级别切换不可用"))?;
+    let in_setup = matches!(*state.runtime.read().await, RuntimeState::Setup { .. });
     let controller = state.config.clone();
     let persisted = tokio::task::spawn_blocking(move || -> Result<bool, WebError> {
-        let persisted = match Config::load(controller.path()) {
-            Ok(mut config) => {
+        let persisted = match controller.load() {
+            Ok(Some(mut config)) => {
                 config.logging.level = level;
                 controller.save(&config).map_err(WebError::internal)?;
                 true
             }
-            Err(_) => false,
+            Ok(None) => false,
+            Err(ConfigError::Toml(_)) if in_setup => false,
+            Err(error) => return Err(WebError::internal(error)),
         };
         logging.set_level(level).map_err(WebError::internal)?;
         Ok(persisted)

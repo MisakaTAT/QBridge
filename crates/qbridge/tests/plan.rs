@@ -209,8 +209,12 @@ fn parses_media_sources() {
         ("base64://A===", "offset"),
     ] {
         let message = Message(vec![Segment::Image(media(file))]);
-        let error = plan_message(message, json!({})).unwrap_err().message();
-        assert!(error.contains(reason) && !error.contains(file), "{error}");
+        let error = plan_message(message, json!({})).unwrap_err();
+        let message = error.message();
+        assert!(
+            message.contains(reason) && !message.contains(file),
+            "{message}"
+        );
     }
     let local = std::env::temp_dir().join("qbridge-plan-image.png");
     let local_url = url::Url::from_file_path(&local).unwrap().to_string();

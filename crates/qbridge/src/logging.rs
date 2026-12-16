@@ -78,13 +78,21 @@ impl Logging {
     }
 
     pub fn configure(&self, config: &LoggingConfig) -> io::Result<()> {
-        self.set_level(config.level)?;
-        let mut settings = self.settings.lock().unwrap();
         let file_config = config.file.enabled.then_some(&config.file);
-        if settings.file.as_ref().map(|(config, _)| config) == file_config {
+        let needs_file_update = {
+            let mut settings = self.settings.lock().unwrap();
+            if settings.level != config.level {
+                self.filter
+                    .reload(level_filter(config.level))
+                    .map_err(io::Error::other)?;
+                settings.level = config.level;
+            }
+            settings.file.as_ref().map(|(current, _)| current) != file_config
+        };
+        if !needs_file_update {
             return Ok(());
         }
-        let (writer, file) = if let Some(config) = file_config {
+        let (writer, new_file) = if let Some(config) = file_config {
             let rotation = match config.rotation {
                 LogRotation::Hourly => Rotation::HOURLY,
                 LogRotation::Daily => Rotation::DAILY,
@@ -104,8 +112,12 @@ impl Logging {
         } else {
             (None, None)
         };
-        self.output.lock().unwrap().file = writer;
-        settings.file = file;
+        let old_file = {
+            let mut settings = self.settings.lock().unwrap();
+            self.output.lock().unwrap().file = writer;
+            std::mem::replace(&mut settings.file, new_file)
+        };
+        drop(old_file);
         Ok(())
     }
 
@@ -149,6 +161,17 @@ impl FormatTime for LocalTimestamp {
     }
 }
 
+fn redact_bytes(bytes: &[u8]) -> (Cow<'_, str>, Cow<'_, [u8]>) {
+    let line = String::from_utf8_lossy(bytes);
+    match qbridge_qq::redact::text_cow(&line) {
+        Cow::Borrowed(_) => (line, Cow::Borrowed(bytes)),
+        Cow::Owned(text) => {
+            let out = text.as_bytes().to_vec();
+            (Cow::Owned(text), Cow::Owned(out))
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct ConsoleWriter;
 
@@ -159,13 +182,8 @@ impl Write for ConsoleWriter {
     }
 
     fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
-        let line = String::from_utf8_lossy(bytes);
-        let redacted = qbridge_qq::redact::text_cow(&line);
-        let out_bytes = match &redacted {
-            Cow::Borrowed(_) => bytes,
-            Cow::Owned(text) => text.as_bytes(),
-        };
-        io::stdout().lock().write_all(out_bytes)
+        let (_, out_bytes) = redact_bytes(bytes);
+        io::stdout().lock().write_all(&out_bytes)
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -186,12 +204,7 @@ impl Write for LogWriter {
     }
 
     fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
-        let line = String::from_utf8_lossy(bytes);
-        let redacted = qbridge_qq::redact::text_cow(&line);
-        let out_bytes = match &redacted {
-            Cow::Borrowed(_) => bytes,
-            Cow::Owned(text) => text.as_bytes(),
-        };
+        let (redacted, out_bytes) = redact_bytes(bytes);
         {
             let mut output = self.output.lock().unwrap();
             if output.recent.len() == RECENT_LINES {
@@ -201,11 +214,11 @@ impl Write for LogWriter {
                 .recent
                 .push_back(redacted.trim_end_matches('\n').into());
             if let Some(file) = &mut output.file {
-                file.write_all(out_bytes)?;
+                file.write_all(&out_bytes)?;
             }
         }
         if self.write_stdout {
-            io::stdout().lock().write_all(out_bytes)?;
+            io::stdout().lock().write_all(&out_bytes)?;
         }
         Ok(())
     }

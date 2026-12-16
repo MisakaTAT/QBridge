@@ -1,12 +1,14 @@
 use crate::{
     bridge::Bridge,
-    config::{self, Config, ConfigController},
+    config::{self, ConfigController, IdentityConfig},
     mappings::{LiveMappings, Mappings},
     server::{EventDeliveryStats, Hub},
     store::{self, IdentityStats, KnownIdentity},
 };
 use serde::Serialize;
-use std::{net::SocketAddr, path::PathBuf, sync::Arc};
+use std::{path::PathBuf, sync::Arc};
+
+const DEFAULT_SELF_ID: i64 = 10_000;
 
 #[derive(Clone)]
 pub enum RuntimeState {
@@ -74,21 +76,22 @@ impl RuntimeState {
         }
     }
 
-    pub(crate) fn mappings(
+    pub(crate) async fn mappings(
         &self,
         config: &ConfigController,
-        web_bind: SocketAddr,
     ) -> Result<Mappings<'_>, config::Error> {
         match self {
             Self::Running(running) => Ok(Mappings::Running(running.mappings())),
             Self::Setup { .. } => {
-                let config = config
-                    .load()?
-                    .unwrap_or_else(|| Config::starter_template(web_bind));
-                Ok(Mappings::Setup {
-                    path: config.identity.mapping_file,
-                    self_id: config.self_id,
-                })
+                let controller = config.clone();
+                let loaded = tokio::task::spawn_blocking(move || controller.load())
+                    .await
+                    .map_err(|error| config::Error::Io(std::io::Error::other(error)))??;
+                let (path, self_id) = match loaded {
+                    Some(config) => (config.identity.mapping_file, config.self_id),
+                    None => (IdentityConfig::default().mapping_file, DEFAULT_SELF_ID),
+                };
+                Ok(Mappings::Setup { path, self_id })
             }
         }
     }
@@ -102,7 +105,9 @@ impl RuntimeState {
         match self {
             Self::Running(running) => {
                 running
-                    .mappings()
+                    .bridge
+                    .store()
+                    .identities()
                     .known_identities(query, offset, limit)
                     .await
             }

@@ -31,6 +31,8 @@ pub enum MappingError {
 pub enum IdentityError {
     #[error("target id is already bound to another OpenID")]
     Conflict,
+    #[error("ID 必须是正整数且不能等于 self_id ({self_id})")]
+    InvalidTarget { self_id: i64 },
     #[error("invalid storage configuration")]
     InvalidMapping,
     #[error("mapping file error: {0}")]
@@ -54,7 +56,9 @@ impl From<IdentityError> for Error {
     fn from(error: IdentityError) -> Self {
         match error {
             IdentityError::Conflict => Self::MappingConflict,
-            IdentityError::InvalidMapping => Self::InvalidConfig,
+            IdentityError::InvalidTarget { .. } | IdentityError::InvalidMapping => {
+                Self::InvalidConfig
+            }
             IdentityError::MappingFile(reason) => Self::MappingFile(reason),
             IdentityError::Storage(error) => error,
         }
@@ -119,7 +123,12 @@ impl CustomMappings {
     fn stage(&self, path: &Path) -> Result<crate::infra::StagedWrite, MappingError> {
         let body = toml::to_string_pretty(self)?;
         let content = format!("{HEADER}{body}");
-        Ok(crate::infra::stage_write(path, "mappings.toml", content)?)
+        Ok(crate::infra::stage_write(
+            path,
+            "mappings.toml",
+            false,
+            content,
+        )?)
     }
 }
 
@@ -664,11 +673,12 @@ impl Identities<'_> {
         custom: Option<i64>,
         mapping_file: Option<&Path>,
         self_id: i64,
-    ) -> Result<Option<MappingChange>, Error> {
+    ) -> Result<Option<MappingChange>, IdentityError> {
         kind.validate_openid(openid)
-            .map_err(|_| Error::InvalidConfig)?;
+            .map_err(|_| IdentityError::InvalidMapping)?;
         if let Some(id) = custom {
-            validate_target_id(kind.name(), id, self_id).map_err(|_| Error::InvalidConfig)?;
+            validate_target_id(kind.name(), id, self_id)
+                .map_err(|_| IdentityError::InvalidTarget { self_id })?;
         }
         let store = self.0.clone();
         let openid = openid.to_owned();
@@ -703,7 +713,8 @@ impl Identities<'_> {
         } else {
             None
         };
-        self.0
+        let result = self
+            .0
             .call(move |connection| {
                 let _guard = guard;
                 let transaction = connection
@@ -748,7 +759,9 @@ impl Identities<'_> {
                 if let Err(error) = store.commit_mapping_change(transaction, changed.as_slice(), self_id) {
                     if let Some((path, snapshot)) = previous_file {
                         let restored = match snapshot {
-                            Some(bytes) => crate::infra::atomic_write(&path, "mappings.toml", bytes),
+                            Some(bytes) => {
+                                crate::infra::atomic_write(&path, "mappings.toml", false, bytes)
+                            }
                             None => std::fs::remove_file(&path),
                         };
                         if let Err(reason) = restored {
@@ -764,7 +777,8 @@ impl Identities<'_> {
                     changed: previous_id != Some(onebot_id),
                 }))
             })
-            .await
+            .await?;
+        Ok(result)
     }
 }
 

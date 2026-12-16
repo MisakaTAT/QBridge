@@ -112,14 +112,17 @@ async fn run_inner(
         let resolved = {
             let _guard = web_manager.lock_config_write().await;
             while reload_rx.try_recv().is_ok() {}
-            let result = load_resolved(&config_path);
-            if let (Ok(config), Some(logging)) = (&result, &logging)
-                && let Err(error) = logging.configure(&config.logging)
-            {
-                eprintln!("cannot configure QBridge logging: {error}");
-            }
-            result
+            load_resolved(&config_path)
         };
+        if let (Ok(config), Some(logging)) = (&resolved, &logging) {
+            let logging = logging.clone();
+            let logging_config = config.logging.clone();
+            match tokio::task::spawn_blocking(move || logging.configure(&logging_config)).await {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => eprintln!("cannot configure QBridge logging: {error}"),
+                Err(error) => eprintln!("cannot configure QBridge logging: {error}"),
+            }
+        }
         match resolved {
             Ok(config) => {
                 let web_enabled = config.web.enabled;

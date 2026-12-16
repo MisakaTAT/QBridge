@@ -7,8 +7,6 @@ use tokio::task::{JoinError, spawn_blocking};
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum EditError {
-    #[error("ID 必须是正整数且不能等于 self_id ({self_id})")]
-    InvalidTarget { self_id: i64 },
     #[error(transparent)]
     Identity(#[from] IdentityError),
     #[error(transparent)]
@@ -17,14 +15,6 @@ pub(crate) enum EditError {
     Storage(#[from] store::Error),
     #[error(transparent)]
     Task(#[from] JoinError),
-}
-
-fn validate_target(id: i64, self_id: i64) -> Result<(), EditError> {
-    if id > 0 && id != self_id {
-        Ok(())
-    } else {
-        Err(EditError::InvalidTarget { self_id })
-    }
 }
 
 pub(crate) struct LiveMappings<'a> {
@@ -62,25 +52,12 @@ impl<'a> LiveMappings<'a> {
         self.store.identities().custom_number(kind, openid).await
     }
 
-    pub(crate) async fn known_identities(
-        &self,
-        query: String,
-        offset: i64,
-        limit: i64,
-    ) -> Result<Vec<KnownIdentity>, store::Error> {
-        self.store
-            .identities()
-            .known_identities(query, offset, limit)
-            .await
-    }
-
     pub(crate) async fn bind(
         &self,
         kind: IdentityKind,
         openid: &str,
         id: i64,
     ) -> Result<MappingChange, EditError> {
-        validate_target(id, self.self_id)?;
         Ok(self
             .store
             .identities()
@@ -130,7 +107,10 @@ impl Mappings<'_> {
                 path: live.path.map(Path::to_path_buf).unwrap_or_default(),
                 mappings: live.store.identities().custom_mappings().await?,
                 known_identities: if include_known {
-                    live.known_identities(String::new(), 0, -1).await?
+                    live.store
+                        .identities()
+                        .known_identities(String::new(), 0, -1)
+                        .await?
                 } else {
                     Vec::new()
                 },
@@ -156,7 +136,10 @@ impl Mappings<'_> {
         match self {
             Self::Running(live) => Ok(Binding::Applied(live.bind(kind, &openid, id).await?)),
             Self::Setup { path, self_id } => {
-                validate_target(id, self_id)?;
+                kind.validate_openid(&openid)?;
+                if id <= 0 || id == self_id {
+                    return Err(IdentityError::InvalidTarget { self_id }.into());
+                }
                 spawn_blocking(move || {
                     let mut mappings = CustomMappings::load(&path, self_id)?;
                     mappings.entries_mut(kind).insert(openid, id);
@@ -185,16 +168,18 @@ impl Mappings<'_> {
                     new_id,
                 },
             }),
-            Self::Setup { path, self_id } => Ok(spawn_blocking(move || {
-                let mut mappings = CustomMappings::load(&path, self_id)?;
+            Self::Setup { path, self_id } => {
                 kind.validate_openid(&openid)?;
-                let Some(previous_id) = mappings.entries_mut(kind).remove(&openid) else {
-                    return Ok::<_, MappingError>(Removal::NotMapped);
-                };
-                mappings.save(&path)?;
-                Ok(Removal::Staged { previous_id })
-            })
-            .await??),
+                Ok(spawn_blocking(move || {
+                    let mut mappings = CustomMappings::load(&path, self_id)?;
+                    let Some(previous_id) = mappings.entries_mut(kind).remove(&openid) else {
+                        return Ok::<_, MappingError>(Removal::NotMapped);
+                    };
+                    mappings.save(&path)?;
+                    Ok(Removal::Staged { previous_id })
+                })
+                .await??)
+            }
         }
     }
 }

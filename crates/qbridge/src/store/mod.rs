@@ -685,22 +685,12 @@ impl Store {
             )
             .map_err(database)?;
         schema::prepare(&mut connection, Some(path), Some(app_id))?;
-        let stored: Option<String> = connection
-            .query_row("SELECT app_id FROM meta WHERE id=1", [], |row| row.get(0))
-            .optional()
+        connection
+            .execute(
+                "INSERT INTO meta(id, app_id) VALUES(1, ?1) ON CONFLICT(id) DO NOTHING",
+                params![app_id],
+            )
             .map_err(database)?;
-        match stored {
-            Some(stored) if stored != app_id => return Err(Error::AppMismatch),
-            Some(_) => {}
-            None => {
-                connection
-                    .execute(
-                        "INSERT INTO meta(id, app_id) VALUES(1, ?1)",
-                        params![app_id],
-                    )
-                    .map_err(database)?;
-            }
-        }
         identity_options.bind_policy(&connection)?;
         let connection = Arc::new(Mutex::new(connection));
         let writer = Writer::start(connection.clone())?;

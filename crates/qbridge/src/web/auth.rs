@@ -1,7 +1,10 @@
 //! Web 面板鉴权、密码修改门禁、令牌生成与统一错误响应。
 
 use super::WebState;
-use crate::config::{Error as ConfigError, Secret, WebConfig};
+use crate::{
+    config::{Error as ConfigError, Secret, WebConfig},
+    infra::constant_time_eq,
+};
 use axum::{
     Json,
     extract::{ConnectInfo, Request, State},
@@ -9,15 +12,13 @@ use axum::{
     middleware::Next,
     response::{IntoResponse, Response},
 };
-use hmac::{Hmac, Mac};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use sha1::Sha1;
 use std::{
     collections::HashMap,
     future::Future,
     net::{IpAddr, Ipv4Addr, SocketAddr},
-    sync::{LazyLock, Mutex},
+    sync::Mutex,
     time::{Duration, Instant},
 };
 
@@ -26,12 +27,6 @@ const AUTH_FREE_FAILURES: u32 = 5;
 const AUTH_MAX_LOCKOUT_SECS: u64 = 60;
 const AUTH_FAILURE_WINDOW: Duration = Duration::from_secs(300);
 const AUTH_TRACKER_LIMIT: usize = 4096;
-
-static TOKEN_MAC_KEY: LazyLock<[u8; 32]> = LazyLock::new(|| {
-    let mut key = [0u8; 32];
-    getrandom::fill(&mut key).expect("operating system randomness is unavailable");
-    key
-});
 
 struct FailureRecord {
     failures: u32,
@@ -112,16 +107,6 @@ pub(crate) fn try_generate_token() -> Result<String, std::io::Error> {
         let _ = write!(&mut output, "{byte:02x}");
     }
     Ok(output)
-}
-
-fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
-    let key = &*TOKEN_MAC_KEY;
-    let mut left_mac = Hmac::<Sha1>::new_from_slice(key).expect("HMAC accepts 32-byte key");
-    left_mac.update(left);
-    let mut right_mac = Hmac::<Sha1>::new_from_slice(key).expect("HMAC accepts 32-byte key");
-    right_mac.update(right);
-    let right_tag = right_mac.finalize().into_bytes();
-    left_mac.verify_slice(&right_tag).is_ok()
 }
 
 pub(super) struct WebError {
@@ -253,19 +238,14 @@ pub(super) async fn require_changed_password(
 pub(super) async fn config_mutation<F, Fut>(
     state: WebState,
     headers: HeaderMap,
-    require_changed_password: bool,
     operation: F,
 ) -> WebResult
 where
     F: FnOnce(WebState) -> Fut + Send + 'static,
     Fut: Future<Output = WebResult> + Send + 'static,
 {
-    authorize(&state, &headers).await?;
     let guard = state.config.lock_owned().await;
     authorize(&state, &headers).await?;
-    if require_changed_password {
-        password_change_gate(&state)?;
-    }
     tokio::spawn(async move {
         let _guard = guard;
         operation(state).await
@@ -284,10 +264,7 @@ pub(super) async fn change_password(
     headers: HeaderMap,
     Json(request): Json<ChangePasswordRequest>,
 ) -> WebResult {
-    config_mutation(state, headers, false, |state| {
-        persist_password(state, request)
-    })
-    .await
+    config_mutation(state, headers, |state| persist_password(state, request)).await
 }
 
 async fn persist_password(state: WebState, request: ChangePasswordRequest) -> WebResult {

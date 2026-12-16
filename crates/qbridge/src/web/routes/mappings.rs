@@ -99,7 +99,8 @@ pub(in crate::web) async fn get_mappings(
         mappings,
         known_identities,
     } = runtime
-        .mappings(&state.config, state.web_bind)
+        .mappings(&state.config)
+        .await
         .map_err(WebError::internal)?
         .summary(query.include_known.unwrap_or(true))
         .await
@@ -135,7 +136,7 @@ pub(in crate::web) async fn add_mapping(
     headers: HeaderMap,
     Json(request): Json<MappingUpsertRequest>,
 ) -> WebResult {
-    config_mutation(state, headers, true, |state| upsert_mapping(state, request)).await
+    config_mutation(state, headers, |state| upsert_mapping(state, request)).await
 }
 
 async fn upsert_mapping(state: WebState, request: MappingUpsertRequest) -> WebResult {
@@ -143,7 +144,8 @@ async fn upsert_mapping(state: WebState, request: MappingUpsertRequest) -> WebRe
     let openid = request.openid.trim().to_owned();
     let runtime = state.runtime.read().await.clone();
     let binding = runtime
-        .mappings(&state.config, state.web_bind)
+        .mappings(&state.config)
+        .await
         .map_err(WebError::internal)?
         .bind(kind, openid, request.id)
         .await
@@ -155,9 +157,8 @@ async fn upsert_mapping(state: WebState, request: MappingUpsertRequest) -> WebRe
             EditError::Identity(IdentityError::InvalidMapping) => {
                 WebError::bad_request("OpenID 或目标 ID 无效")
             }
-            EditError::InvalidTarget { .. } | EditError::File(MappingError::Invalid(_)) => {
-                WebError::bad_request(error.to_string())
-            }
+            EditError::Identity(IdentityError::InvalidTarget { .. })
+            | EditError::File(MappingError::Invalid(_)) => WebError::bad_request(error.to_string()),
             other => WebError::internal(other),
         })?;
     Ok(Json(match binding {
@@ -176,7 +177,7 @@ pub(in crate::web) async fn delete_mapping(
     headers: HeaderMap,
     Json(request): Json<MappingDeleteRequest>,
 ) -> WebResult {
-    config_mutation(state, headers, true, |state| remove_mapping(state, request)).await
+    config_mutation(state, headers, |state| remove_mapping(state, request)).await
 }
 
 async fn remove_mapping(state: WebState, request: MappingDeleteRequest) -> WebResult {
@@ -184,7 +185,8 @@ async fn remove_mapping(state: WebState, request: MappingDeleteRequest) -> WebRe
     let openid = request.openid.trim().to_owned();
     let runtime = state.runtime.read().await.clone();
     let removal = runtime
-        .mappings(&state.config, state.web_bind)
+        .mappings(&state.config)
+        .await
         .map_err(WebError::internal)?
         .unbind(kind, openid)
         .await

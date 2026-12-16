@@ -748,7 +748,9 @@ async fn execute_register(
                 format!("已将{target_label}绑定到{id_label} {target_id}。")
             }
         }
-        Err(EditError::InvalidTarget { self_id }) if target_id == self_id => {
+        Err(EditError::Identity(IdentityError::InvalidTarget { self_id }))
+            if target_id == self_id =>
+        {
             format!("绑定失败，目标号码不能与机器人自身的号码（{self_id}）相同。")
         }
         Err(EditError::Identity(IdentityError::Conflict)) => {

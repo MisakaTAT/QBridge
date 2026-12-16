@@ -2,8 +2,7 @@ use qbridge::{VERSION, app, config::Config, logging::Logging};
 use std::path::PathBuf;
 use tracing_subscriber::util::SubscriberInitExt;
 
-#[tokio::main]
-async fn main() {
+fn main() {
     let mut config_path = PathBuf::from("qbridge.toml");
     let mut check = false;
     let mut healthcheck = false;
@@ -37,13 +36,6 @@ async fn main() {
         eprintln!("--check and --healthcheck cannot be used together");
         std::process::exit(2);
     }
-    if healthcheck {
-        if let Err(error) = app::healthcheck(&config_path).await {
-            eprintln!("healthcheck failed: {error}");
-            std::process::exit(1);
-        }
-        return;
-    }
     if check {
         match Config::load(&config_path).and_then(|config| config.validate_with_mappings()) {
             Ok(_) => println!("configuration is valid"),
@@ -54,9 +46,23 @@ async fn main() {
         }
         return;
     }
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap_or_else(|error| {
+            eprintln!("cannot start async runtime: {error}");
+            std::process::exit(1);
+        });
+    if healthcheck {
+        if let Err(error) = runtime.block_on(app::healthcheck(&config_path)) {
+            eprintln!("healthcheck failed: {error}");
+            std::process::exit(1);
+        }
+        return;
+    }
     let (logging, subscriber) = Logging::new();
     subscriber.init();
-    if let Err(error) = app::run_with_logging(config_path, logging).await {
+    if let Err(error) = runtime.block_on(app::run_with_logging(config_path, logging)) {
         eprintln!("qbridge stopped: {error}");
         std::process::exit(1);
     }

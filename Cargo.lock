@@ -1143,6 +1143,7 @@ dependencies = [
  "tokio-tungstenite",
  "tokio-util",
  "toml",
+ "tower",
  "tracing",
  "tracing-appender",
  "tracing-subscriber",

@@ -4,7 +4,7 @@ use super::super::{
     RuntimeState, WebState,
     auth::{WebError, WebResult, config_mutation},
     dto::ConfigDto,
-    reload_pending,
+    load_config_blocking, reload_pending,
 };
 use crate::config::{Config, Error as ConfigError, ResolvedConfig};
 use axum::{
@@ -16,7 +16,7 @@ use serde_json::json;
 use std::sync::atomic::Ordering;
 
 pub(in crate::web) async fn get_config(State(state): State<WebState>) -> WebResult {
-    let (config, is_default, parse_error) = match state.config.load() {
+    let (config, is_default, parse_error) = match load_config_blocking(&state).await {
         Ok(Some(config)) => (config, false, None),
         Ok(None) => (Config::starter_template(state.web_bind), true, None),
         Err(error @ ConfigError::Toml(_))
@@ -44,7 +44,7 @@ async fn build_and_validate_config(
     dto: ConfigDto,
     current_token: &str,
 ) -> Result<(Config, ResolvedConfig), (StatusCode, String)> {
-    let existing = match state.config.load() {
+    let existing = match load_config_blocking(state).await {
         Ok(existing) => existing,
         Err(ConfigError::Toml(_))
             if matches!(*state.runtime.read().await, RuntimeState::Setup { .. }) =>
@@ -86,7 +86,7 @@ pub(in crate::web) async fn save_config(
     headers: HeaderMap,
     Json(dto): Json<ConfigDto>,
 ) -> WebResult {
-    config_mutation(state, headers, true, |state| persist_config(state, dto)).await
+    config_mutation(state, headers, |state| persist_config(state, dto)).await
 }
 
 async fn persist_config(state: WebState, dto: ConfigDto) -> WebResult {

@@ -3,6 +3,7 @@
 use crate::store;
 use qbridge_ob11::ParseError;
 use qbridge_qq::Error as QqError;
+use std::borrow::Cow;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UnsupportedKind {
@@ -118,56 +119,57 @@ impl ActionError {
         match self {
             Self::Platform(error) => error.log_detail(),
             Self::BadParam(message) => qbridge_qq::redact::text(message),
-            _ => self.message(),
+            _ => self.message().into_owned(),
         }
     }
 
     /// 面向调用方的说明，不用于机器判断。
-    pub fn message(&self) -> String {
+    pub fn message(&self) -> Cow<'_, str> {
         match self {
-            Self::BadParam(message) => message.clone(),
-            Self::ImageTooLarge { limit_bytes, .. } => {
-                format!("image exceeds the {} MB limit", limit_bytes / 1_000_000)
+            Self::BadParam(message) => Cow::Borrowed(message),
+            Self::ImageTooLarge { limit_bytes, .. } => Cow::Owned(format!(
+                "image exceeds the {} MB limit",
+                limit_bytes / 1_000_000
+            )),
+            Self::LocalImageChanged => {
+                Cow::Borrowed("local image changed while being read or uploaded")
             }
-            Self::LocalImageChanged => "local image changed while being read or uploaded".into(),
-            Self::UnknownAction => "unknown action".into(),
-            Self::Unsupported(kind) => match kind {
-                UnsupportedKind::Action => "this action is not supported".into(),
-                UnsupportedKind::Segment => "this message segment is not supported".into(),
+            Self::UnknownAction => Cow::Borrowed("unknown action"),
+            Self::Unsupported(kind) => Cow::Borrowed(match kind {
+                UnsupportedKind::Action => "this action is not supported",
+                UnsupportedKind::Segment => "this message segment is not supported",
                 UnsupportedKind::GroupMemberMentionsDisabled => {
-                    "group member mentions are disabled by qq.group_member_mentions".into()
+                    "group member mentions are disabled by qq.group_member_mentions"
                 }
                 UnsupportedKind::MessageCombination => {
-                    "this combination of message segments is not supported".into()
+                    "this combination of message segments is not supported"
                 }
-                UnsupportedKind::SegmentOption => {
-                    "this message segment option is not supported".into()
-                }
+                UnsupportedKind::SegmentOption => "this message segment option is not supported",
                 UnsupportedKind::ForwardMedia => {
-                    "cached forward images require an HTTP(S) URL or QQ material reference".into()
+                    "cached forward images require an HTTP(S) URL or QQ material reference"
                 }
-            },
-            Self::NotFound(kind) => match kind {
-                NotFoundKind::MessageNotCached => "message is not cached".into(),
-                NotFoundKind::MediaNotFound => "media is not cached".into(),
-                NotFoundKind::UnknownTarget => "unknown target".into(),
-            },
-            Self::QueueFull => "action queue is full".into(),
-            Self::ShuttingDown => "bridge is shutting down".into(),
-            Self::IdExhausted => "message id space is exhausted".into(),
-            Self::Storage(detail) => detail.clone(),
-            Self::ReplyContext(kind) => match kind {
-                ReplyContextKind::Unavailable => "reply context is unavailable".into(),
-                ReplyContextKind::LimitExceeded => "reply limit exceeded".into(),
-                ReplyContextKind::QuoteReferenceUnavailable => {
-                    "quote reference is unavailable".into()
-                }
-            },
+            }),
+            Self::NotFound(kind) => Cow::Borrowed(match kind {
+                NotFoundKind::MessageNotCached => "message is not cached",
+                NotFoundKind::MediaNotFound => "media is not cached",
+                NotFoundKind::UnknownTarget => "unknown target",
+            }),
+            Self::QueueFull => Cow::Borrowed("action queue is full"),
+            Self::ShuttingDown => Cow::Borrowed("bridge is shutting down"),
+            Self::IdExhausted => Cow::Borrowed("message id space is exhausted"),
+            Self::Storage(detail) => Cow::Borrowed(detail),
+            Self::ReplyContext(kind) => Cow::Borrowed(match kind {
+                ReplyContextKind::Unavailable => "reply context is unavailable",
+                ReplyContextKind::LimitExceeded => "reply limit exceeded",
+                ReplyContextKind::QuoteReferenceUnavailable => "quote reference is unavailable",
+            }),
             Self::SendOutcomeUnknown => {
-                "QQ accepted the message but local caching failed; do not retry".into()
+                Cow::Borrowed("QQ accepted the message but local caching failed; do not retry")
             }
-            Self::NotOwned => "only bot messages and group member messages can be recalled".into(),
-            Self::Platform(error) => error.to_string(),
+            Self::NotOwned => {
+                Cow::Borrowed("only bot messages and group member messages can be recalled")
+            }
+            Self::Platform(error) => Cow::Owned(error.to_string()),
         }
     }
 }
@@ -233,6 +235,10 @@ impl From<QqError> for ActionError {
 
 impl From<ActionError> for qbridge_ob11::Response {
     fn from(error: ActionError) -> Self {
-        Self::failed(error.retcode(), error.reason(), error.message())
+        Self::failed(
+            error.retcode(),
+            error.reason(),
+            error.message().into_owned(),
+        )
     }
 }

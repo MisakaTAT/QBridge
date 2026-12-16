@@ -57,9 +57,10 @@ async fn resolve_remote(bridge: &Bridge, url: &str) -> Result<MarkdownImage, Act
         Ok(Some(size)) => Some(size),
         Err(ActionError::ShuttingDown) => return Err(ActionError::ShuttingDown),
         result => {
+            let reason = result.as_ref().err().map(ActionError::message);
             tracing::warn!(
                 host = host_for_log(url),
-                reason = result.err().map(|error| error.message()),
+                reason = reason.as_deref(),
                 "image dimensions unavailable; sending original URL"
             );
             None
