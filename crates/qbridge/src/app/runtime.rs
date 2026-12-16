@@ -459,8 +459,7 @@ impl Handler for AppHandler {
         &self,
         context: &serde_json::Map<String, Value>,
         operation: &serde_json::Map<String, Value>,
-    ) -> Result<Vec<qbridge_ob11::quick_operation::ExpandedAction>, qbridge_ob11::action::ParseError>
-    {
+    ) -> Result<Vec<qbridge_ob11::Action>, qbridge_ob11::action::ParseError> {
         self.bridge.expand_quick_operation(context, operation)
     }
 

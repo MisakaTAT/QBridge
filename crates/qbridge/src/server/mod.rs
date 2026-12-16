@@ -95,7 +95,7 @@ pub trait Handler: Send + Sync + 'static {
         &self,
         context: &serde_json::Map<String, Value>,
         operation: &serde_json::Map<String, Value>,
-    ) -> Result<Vec<quick_operation::ExpandedAction>, qbridge_ob11::action::ParseError> {
+    ) -> Result<Vec<Action>, qbridge_ob11::action::ParseError> {
         quick_operation::expand_with_sender_mention(self.self_id(), context, operation, |reply| {
             self.should_mention_sender(reply)
         })
@@ -757,8 +757,8 @@ impl Hub {
             }
             return;
         }
-        let expanded = match self.handler.expand_quick_operation(context, operation) {
-            Ok(expanded) => expanded,
+        let actions = match self.handler.expand_quick_operation(context, operation) {
+            Ok(actions) => actions,
             Err(error) => {
                 tracing::debug!(
                     reason = %qbridge_qq::redact::text(&error.to_string()),
@@ -767,22 +767,13 @@ impl Hub {
                 return;
             }
         };
-        let mut calls = Vec::with_capacity(expanded.len());
-        for (name, params) in expanded {
-            match Call::parse(name, params) {
-                Ok(call) => calls.push(call),
-                Err(error) => {
-                    tracing::warn!(
-                        action = name,
-                        reason = %ActionError::from(error).log_detail(),
-                        "quick operation contains an action that cannot be executed"
-                    );
-                    return;
-                }
-            }
-        }
-        for call in calls {
-            let response = self.dispatch(call).await;
+        for action in actions {
+            let response = self
+                .dispatch(Call {
+                    action,
+                    mode: Mode::Sync,
+                })
+                .await;
             if response.retcode != 0 && response.retcode != 1 {
                 tracing::warn!(
                     retcode = response.retcode,

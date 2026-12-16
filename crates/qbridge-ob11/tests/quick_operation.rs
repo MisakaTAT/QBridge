@@ -1,5 +1,8 @@
-use qbridge_ob11::ParseError;
-use qbridge_ob11::quick_operation::expand;
+use qbridge_ob11::{
+    Action, AtTarget, Message, ParseError, Segment, Target,
+    action::{MessageRef, SendMsg, SetGroupAddRequest, SetGroupBan, SetGroupKick},
+    quick_operation::expand,
+};
 use serde_json::{Map, Value, json};
 
 fn object(value: Value) -> Map<String, Value> {
@@ -9,13 +12,8 @@ fn object(value: Value) -> Map<String, Value> {
     }
 }
 
-fn run(context: Value, operation: Value) -> Result<Vec<(&'static str, Value)>, ParseError> {
-    expand(42, &object(context), &object(operation)).map(|actions| {
-        actions
-            .into_iter()
-            .map(|(name, params)| (name, Value::Object(params)))
-            .collect()
-    })
+fn run(context: Value, operation: Value) -> Result<Vec<Action>, ParseError> {
+    expand(42, &object(context), &object(operation))
 }
 
 fn group_context() -> Value {
@@ -27,13 +25,14 @@ fn group_reply_mentions_sender_by_default() {
     let actions = run(group_context(), json!({"reply": "hi"})).unwrap();
     assert_eq!(
         actions,
-        vec![(
-            "send_group_msg",
-            json!({"group_id": 7, "message": [
-                {"type": "at", "data": {"qq": "9"}},
-                {"type": "text", "data": {"text": "hi"}},
-            ]})
-        )]
+        vec![Action::SendMsg(SendMsg {
+            target: Target::Group(7),
+            message: Message(vec![
+                Segment::At(AtTarget::User(9)),
+                Segment::Text("hi".into()),
+            ]),
+            extra: Map::new(),
+        })]
     );
 }
 
@@ -45,8 +44,12 @@ fn at_sender_can_be_disabled_and_auto_escape_respected() {
     )
     .unwrap();
     assert_eq!(
-        actions[0].1["message"],
-        json!([{"type": "text", "data": {"text": "[CQ:face,id=1]"}}])
+        actions,
+        vec![Action::SendMsg(SendMsg {
+            target: Target::Group(7),
+            message: Message::text("[CQ:face,id=1]"),
+            extra: Map::new(),
+        })]
     );
 }
 
@@ -60,10 +63,11 @@ fn private_reply_never_mentions() {
     .unwrap();
     assert_eq!(
         actions,
-        vec![(
-            "send_private_msg",
-            json!({"user_id": 9, "message": [{"type": "text", "data": {"text": "hi"}}]})
-        )]
+        vec![Action::SendMsg(SendMsg {
+            target: Target::Private(9),
+            message: Message::text("hi"),
+            extra: Map::new(),
+        })]
     );
 }
 
@@ -74,24 +78,42 @@ fn group_management_operations_expand_in_order() {
         json!({"delete": true, "kick": true, "ban": true, "ban_duration": 60}),
     )
     .unwrap();
-    let names: Vec<_> = actions.iter().map(|(name, _)| *name).collect();
-    assert_eq!(names, ["delete_msg", "set_group_kick", "set_group_ban"]);
-    assert_eq!(actions[0].1, json!({"message_id": 3}));
     assert_eq!(
-        actions[2].1,
-        json!({"group_id": 7, "user_id": 9, "duration": 60})
+        actions,
+        vec![
+            Action::DeleteMsg(MessageRef { message_id: 3 }),
+            Action::SetGroupKick(SetGroupKick {
+                group_id: 7,
+                user_id: 9,
+                reject_add_request: false,
+                add_blacklist: false,
+            }),
+            Action::SetGroupBan(SetGroupBan {
+                group_id: 7,
+                user_id: 9,
+                duration: 60,
+            }),
+        ]
     );
 }
 
 #[test]
-fn anonymous_senders_are_banned_by_flag_and_never_kicked() {
+fn anonymous_senders_never_mention_or_kick_and_ban_is_unsupported() {
     let mut context = group_context();
     context["anonymous"] = json!({"id": 1, "name": "a", "flag": "f"});
-    let actions = run(context, json!({"reply": "hi", "kick": true, "ban": true})).unwrap();
-    let names: Vec<_> = actions.iter().map(|(name, _)| *name).collect();
-    assert_eq!(names, ["send_group_msg", "set_group_anonymous_ban"]);
-    assert_eq!(actions[0].1["message"].as_array().unwrap().len(), 1);
-    assert_eq!(actions[1].1["duration"], 1800);
+    let actions = run(context.clone(), json!({"reply": "hi", "kick": true})).unwrap();
+    assert_eq!(
+        actions,
+        vec![Action::SendMsg(SendMsg {
+            target: Target::Group(7),
+            message: Message::text("hi"),
+            extra: Map::new(),
+        })]
+    );
+    assert_eq!(
+        run(context, json!({"reply": "hi", "kick": true, "ban": true})),
+        Err(ParseError::Unsupported("set_group_anonymous_ban".into()))
+    );
 }
 
 #[test]
@@ -99,19 +121,18 @@ fn requests_expand_to_approval_actions() {
     let friend =
         json!({"post_type": "request", "request_type": "friend", "flag": "f", "user_id": 9});
     assert_eq!(
-        run(friend, json!({"approve": true, "remark": "r"})).unwrap(),
-        vec![(
-            "set_friend_add_request",
-            json!({"flag": "f", "approve": true, "remark": "r"})
-        )]
+        run(friend, json!({"approve": true, "remark": "r"})),
+        Err(ParseError::Unsupported("set_friend_add_request".into()))
     );
     let group = json!({"post_type": "request", "request_type": "group", "sub_type": "add", "flag": "g", "user_id": 9, "group_id": 7});
     assert_eq!(
         run(group.clone(), json!({"approve": false, "reason": "no"})).unwrap(),
-        vec![(
-            "set_group_add_request",
-            json!({"flag": "g", "sub_type": "add", "approve": false, "reason": "no"})
-        )]
+        vec![Action::SetGroupAddRequest(SetGroupAddRequest {
+            flag: "g".into(),
+            sub_type: "add".into(),
+            approve: false,
+            reason: "no".into(),
+        })]
     );
     assert!(run(group, json!({})).unwrap().is_empty());
 }

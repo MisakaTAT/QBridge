@@ -21,7 +21,7 @@ use crate::{
     mappings::LiveMappings,
     store::{SENT_CACHE_TTL, Store},
 };
-use qbridge_ob11::{Action, Call, Event, action::QuickOperation, quick_operation};
+use qbridge_ob11::{Action, Event, action::QuickOperation, quick_operation};
 use qbridge_qq::{Client, Envelope, GroupOpenId, MemberOpenId, Peer, UserOpenId};
 use serde_json::{Map, Value, json};
 use std::{
@@ -387,13 +387,9 @@ impl Bridge {
         {
             return Err(crate::store::Error::ReplyContextUnavailable.into());
         }
-        let expanded = self.expand_quick_operation(&operation.context, &operation.operation)?;
-        let mut calls = Vec::with_capacity(expanded.len());
-        for (name, params) in expanded {
-            calls.push(Call::parse(name, params)?);
-        }
-        for call in calls {
-            self.execute_action(call.action).await?;
+        let actions = self.expand_quick_operation(&operation.context, &operation.operation)?;
+        for action in actions {
+            self.execute_action(action).await?;
         }
         Ok(Value::Null)
     }
@@ -402,7 +398,7 @@ impl Bridge {
         &self,
         context: &Map<String, Value>,
         operation: &Map<String, Value>,
-    ) -> Result<Vec<quick_operation::ExpandedAction>, qbridge_ob11::action::ParseError> {
+    ) -> Result<Vec<Action>, qbridge_ob11::action::ParseError> {
         quick_operation::expand_with_sender_mention(
             self.self_id,
             context,
@@ -416,12 +412,8 @@ impl Bridge {
         context: &Map<String, Value>,
         operation: &Map<String, Value>,
     ) -> Result<(), ActionError> {
-        let calls = self
-            .expand_quick_operation(context, operation)?
-            .into_iter()
-            .map(|(name, params)| Call::parse(name, params))
-            .collect::<Result<Vec<_>, _>>()?;
-        if calls.is_empty() {
+        let actions = self.expand_quick_operation(context, operation)?;
+        if actions.is_empty() {
             return Ok(());
         }
         let unavailable = crate::store::Error::ReplyContextUnavailable;
@@ -450,8 +442,8 @@ impl Bridge {
                 .ok_or(crate::store::Error::ReplyContextUnavailable)?,
         };
         let mut first_error = None;
-        for call in calls {
-            let result = match call.action {
+        for action in actions {
+            let result = match action {
                 Action::SendMsg(request) => {
                     send::send_bound(self, request, now, Some(&binding)).await
                 }

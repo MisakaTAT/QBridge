@@ -63,6 +63,10 @@ pub(crate) fn scalar_text(value: &Value) -> Option<String> {
 }
 
 pub(crate) fn parse_int(value: Value) -> Result<i64, String> {
+    parse_int_ref(&value)
+}
+
+pub(crate) fn parse_int_ref(value: &Value) -> Result<i64, String> {
     match value {
         Value::Number(number) => number.as_i64().ok_or_else(|| "expected an integer".into()),
         Value::String(text) => text
@@ -71,4 +75,9 @@ pub(crate) fn parse_int(value: Value) -> Result<i64, String> {
             .map_err(|error| format!("expected an integer: {error}")),
         _ => Err("expected an integer".into()),
     }
+}
+
+pub(crate) fn parse_uint_ref(value: &Value) -> Result<u64, String> {
+    let value = parse_int_ref(value)?;
+    u64::try_from(value).map_err(|error| format!("expected a non-negative integer: {error}"))
 }
