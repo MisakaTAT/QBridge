@@ -4,9 +4,8 @@
 //! 不能将尚未保存的事件标记为已处理。
 
 use super::notices::{
-    translate_c2c_message_notice, translate_friend, translate_group_join_request,
-    translate_group_member, translate_group_message_notice, translate_group_robot,
-    translate_interaction,
+    translate_group_join_request, translate_group_member, translate_group_robot_notice,
+    translate_interaction, translate_user_notice,
 };
 use crate::{
     bridge::{Bridge, face},
@@ -150,64 +149,72 @@ async fn translate_event(
             translate_message(bridge, envelope, validated, outbox).await
         }
         Dispatch::FriendAdd(event) => {
-            translate_friend(
+            translate_user_notice(
                 bridge,
                 event_id.as_deref(),
                 event,
                 "FRIEND_ADD",
                 "friend_add",
+                None,
             )
             .await
         }
         Dispatch::FriendDel(event) => {
-            translate_friend(
+            translate_user_notice(
                 bridge,
                 event_id.as_deref(),
                 event,
                 "FRIEND_DEL",
                 "friend_decrease",
+                None,
             )
             .await
         }
         Dispatch::GroupAddRobot(event) => {
-            translate_group_robot(
+            translate_group_robot_notice(
                 bridge,
                 event_id.as_deref(),
                 event,
                 "GROUP_ADD_ROBOT",
                 "group_increase",
                 "invite",
+                true,
             )
             .await
         }
         Dispatch::GroupDelRobot(event) => {
-            translate_group_robot(
+            translate_group_robot_notice(
                 bridge,
                 event_id.as_deref(),
                 event,
                 "GROUP_DEL_ROBOT",
                 "group_decrease",
                 "kick_me",
+                true,
             )
             .await
         }
         Dispatch::GroupMsgReceive(event) => {
-            translate_group_message_notice(
+            translate_group_robot_notice(
                 bridge,
                 event_id.as_deref(),
                 event,
                 "GROUP_MSG_RECEIVE",
                 "group_receive",
+                "create",
+                false,
             )
             .await
         }
         Dispatch::GroupMsgReject(event) => {
-            translate_group_message_notice(
+            translate_group_robot_notice(
                 bridge,
                 event_id.as_deref(),
                 event,
                 "GROUP_MSG_REJECT",
                 "group_reject",
+                "create",
+                false,
             )
             .await
         }
@@ -229,22 +236,24 @@ async fn translate_event(
             translate_group_join_request(bridge, event_id.as_deref(), event).await
         }
         Dispatch::C2cMsgReceive(event) => {
-            translate_c2c_message_notice(
+            translate_user_notice(
                 bridge,
                 event_id.as_deref(),
                 event,
                 "C2C_MSG_RECEIVE",
                 "c2c_msg_receive",
+                Some("create"),
             )
             .await
         }
         Dispatch::C2cMsgReject(event) => {
-            translate_c2c_message_notice(
+            translate_user_notice(
                 bridge,
                 event_id.as_deref(),
                 event,
                 "C2C_MSG_REJECT",
                 "c2c_msg_reject",
+                Some("create"),
             )
             .await
         }
@@ -673,30 +682,20 @@ pub(super) fn next_group_mention(text: &str) -> Option<(usize, GroupMention<'_>)
                 },
             ));
         }
-        if let Some(rest) = candidate.strip_prefix("<@!")
-            && let Some(end) = rest.find('>')
-        {
-            let id = &rest[..end];
-            if !id.is_empty() && !id.contains('<') && !id.chars().any(char::is_whitespace) {
-                let len = "<@!".len() + end + 1;
-                if id.eq_ignore_ascii_case("all") || id.eq_ignore_ascii_case("everyone") {
-                    return Some((start, GroupMention::All(len)));
-                }
-                return Some((start, GroupMention::User { id, len }));
-            }
-        }
-        if let Some(rest) = candidate.strip_prefix("<@")
-            && !rest.starts_with('!')
-            && let Some(end) = rest.find('>')
-        {
-            let id = &rest[..end];
-            if !id.is_empty() && !id.contains('<') && !id.chars().any(char::is_whitespace) {
-                let len = "<@".len() + end + 1;
-                if id.eq_ignore_ascii_case("all") || id.eq_ignore_ascii_case("everyone") {
-                    return Some((start, GroupMention::All(len)));
-                }
-                if qbridge_qq::MemberOpenId::new(id).is_ok() {
-                    return Some((start, GroupMention::User { id, len }));
+        for (prefix, validate_openid) in [("<@!", false), ("<@", true)] {
+            if let Some(rest) = candidate.strip_prefix(prefix)
+                && (!validate_openid || !rest.starts_with('!'))
+                && let Some(end) = rest.find('>')
+            {
+                let id = &rest[..end];
+                if !id.is_empty() && !id.contains('<') && !id.chars().any(char::is_whitespace) {
+                    let len = prefix.len() + end + 1;
+                    if id.eq_ignore_ascii_case("all") || id.eq_ignore_ascii_case("everyone") {
+                        return Some((start, GroupMention::All(len)));
+                    }
+                    if !validate_openid || qbridge_qq::MemberOpenId::new(id).is_ok() {
+                        return Some((start, GroupMention::User { id, len }));
+                    }
                 }
             }
         }

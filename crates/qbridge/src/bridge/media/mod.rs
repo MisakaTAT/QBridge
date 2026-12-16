@@ -12,10 +12,47 @@ use crate::{
     error::ActionError,
     store::Store,
 };
+use base64::{Engine, engine::general_purpose::STANDARD};
 use qbridge_qq::{Client, Peer, UploadedMediaImage};
-use std::{net::SocketAddr, path::Path, sync::Arc};
+use std::{
+    net::SocketAddr,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 pub(super) use remote_image::{ImageBytes, detect_image_file_name, host_for_log, is_http_url};
+
+pub(super) enum LocalMedia {
+    Bytes(bytes::Bytes),
+    File(PathBuf),
+}
+
+/// 统一解析 `base64://` 与 `file://` 本地媒体来源；若非这两种协议则返回 `Ok(None)`。
+pub(super) fn decode_local_media(
+    raw: &str,
+    max_base64_bytes: Option<usize>,
+    label: &str,
+) -> Result<Option<LocalMedia>, ActionError> {
+    if let Some(encoded) = raw.strip_prefix("base64://") {
+        let bytes = STANDARD
+            .decode(encoded)
+            .map_err(|error| ActionError::BadParam(format!("invalid {label} base64: {error}")))?;
+        if let Some(limit) = max_base64_bytes
+            && (bytes.is_empty() || bytes.len() > limit)
+        {
+            return Err(ActionError::BadParam(format!(
+                "{label} must contain 1 byte to {} MiB",
+                limit / (1024 * 1024)
+            )));
+        }
+        return Ok(Some(LocalMedia::Bytes(bytes.into())));
+    }
+    if raw.starts_with("file://") {
+        let path = super::send::parse_file_uri(raw)?;
+        return Ok(Some(LocalMedia::File(path)));
+    }
+    Ok(None)
+}
 
 /// 桥接层的媒体子系统，聚合后台任务生命周期、远程/本地图片缓存、素材库与富媒体上传。
 pub(crate) struct MediaPipeline {

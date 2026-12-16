@@ -1,7 +1,12 @@
 //! 发送计划：把 OB11 消息段分类并校验组合规则。纯函数，不做 IO。
 
-use crate::error::{ActionError, UnsupportedKind};
-use base64::{Engine, engine::general_purpose::STANDARD};
+use crate::{
+    bridge::{
+        media::{self, LocalMedia},
+        params,
+    },
+    error::{ActionError, UnsupportedKind},
+};
 use bytes::Bytes;
 use qbridge_ob11::{AtTarget, Media, Message, Node, Segment, Target};
 use qbridge_qq::{Ark, ArkKv, Keyboard, KeyboardContent, Markdown, MarkdownParam};
@@ -400,12 +405,7 @@ fn validate_private_user(
     segment: &str,
 ) -> Result<(), ActionError> {
     if let Some(user) = data.get(field) {
-        let user = match user {
-            Value::Number(number) => number.as_i64(),
-            Value::String(text) => text.parse().ok(),
-            _ => None,
-        }
-        .ok_or_else(|| ActionError::BadParam(format!("{segment} {field} must be an integer")))?;
+        let user = params::int(user, &format!("{segment} {field}"))?;
         if !matches!(target, Target::Private(id) if id == user) {
             return Err(ActionError::BadParam(format!(
                 "{segment} {field} must match the private target"
@@ -453,31 +453,30 @@ fn direct_media(kind: MediaKind, media: &Media) -> Result<MediaPlan, ActionError
 }
 
 fn media_source(kind: MediaKind, media: &Media) -> Result<(MediaSource, String), ActionError> {
-    if let Some(encoded) = media.file.strip_prefix("base64://") {
-        let bytes = STANDARD
-            .decode(encoded)
-            .map_err(|error| ActionError::BadParam(format!("invalid media base64: {error}")))?;
-        if bytes.is_empty() || bytes.len() > qbridge_qq::limits::DIRECT_MEDIA_MAX_BYTES {
-            return Err(ActionError::BadParam(
-                "direct media must contain 1 byte to 5 MiB".into(),
-            ));
-        }
-        let file_name = if kind == MediaKind::Image {
-            super::media::detect_image_file_name(&bytes).unwrap_or(kind.default_name())
-        } else {
-            kind.default_name()
-        };
-        return Ok((MediaSource::Bytes(bytes.into()), file_name.into()));
-    }
-    if media.file.starts_with("file://") {
-        let path = super::send::parse_file_uri(&media.file)?;
-        let name = path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .filter(|name| !name.is_empty())
-            .unwrap_or(kind.default_name())
-            .to_owned();
-        return Ok((MediaSource::File(path), name));
+    if let Some(local) = media::decode_local_media(
+        &media.file,
+        Some(qbridge_qq::limits::DIRECT_MEDIA_MAX_BYTES),
+        "direct media",
+    )? {
+        return Ok(match local {
+            LocalMedia::Bytes(bytes) => {
+                let file_name = if kind == MediaKind::Image {
+                    media::detect_image_file_name(&bytes).unwrap_or(kind.default_name())
+                } else {
+                    kind.default_name()
+                };
+                (MediaSource::Bytes(bytes), file_name.into())
+            }
+            LocalMedia::File(path) => {
+                let name = path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .filter(|name| !name.is_empty())
+                    .unwrap_or(kind.default_name())
+                    .to_owned();
+                (MediaSource::File(path), name)
+            }
+        });
     }
     let (url, original) = match (Url::parse(&media.file), kind, media.url.as_deref()) {
         (Err(url::ParseError::RelativeUrlWithoutBase), MediaKind::Image, Some(remote)) => {
@@ -514,15 +513,7 @@ fn media_source(kind: MediaKind, media: &Media) -> Result<(MediaSource, String),
 }
 
 fn integer_field(data: &Map<String, Value>, key: &str) -> Result<i64, ActionError> {
-    match data.get(key) {
-        Some(Value::Number(number)) => number
-            .as_i64()
-            .ok_or_else(|| ActionError::BadParam(format!("{key} must be an integer"))),
-        Some(Value::String(text)) => text
-            .parse()
-            .map_err(|error| ActionError::BadParam(format!("{key} must be an integer: {error}"))),
-        _ => Err(ActionError::BadParam(format!("{key} is required"))),
-    }
+    params::required_int(data, key)
 }
 
 fn parse_ark(data: &Map<String, Value>) -> Result<Ark, ActionError> {
@@ -592,15 +583,7 @@ fn parse_input_notify(data: &Map<String, Value>) -> Result<(u8, u16), ActionErro
     let parse = |key: &str, default: u64| -> Result<u64, ActionError> {
         match data.get(key) {
             None => Ok(default),
-            Some(Value::Number(number)) => number.as_u64().ok_or_else(|| {
-                ActionError::BadParam(format!("input_notify {key} must be a positive integer"))
-            }),
-            Some(Value::String(text)) => text
-                .parse()
-                .map_err(|error| ActionError::BadParam(format!("input_notify {key}: {error}"))),
-            Some(_) => Err(ActionError::BadParam(format!(
-                "input_notify {key} must be a positive integer"
-            ))),
+            Some(value) => params::uint(value, &format!("input_notify {key}")),
         }
     };
     let input_type = parse("type", 1)?;
@@ -714,18 +697,7 @@ fn validate_keyboard(content: &KeyboardContent) -> Result<(), ActionError> {
 
 /// 解析可选布尔扩展参数。数字 0/1 与字符串形式也接受。
 pub fn flag(extra: &Map<String, Value>, key: &str) -> Result<Option<bool>, ActionError> {
-    match extra.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::Bool(value)) => Ok(Some(*value)),
-        Some(Value::Number(number)) => match number.as_u64() {
-            Some(0) => Ok(Some(false)),
-            Some(1) => Ok(Some(true)),
-            _ => Err(ActionError::BadParam(format!("{key} must be a boolean"))),
-        },
-        Some(Value::String(value)) if value == "true" || value == "1" => Ok(Some(true)),
-        Some(Value::String(value)) if value == "false" || value == "0" => Ok(Some(false)),
-        Some(_) => Err(ActionError::BadParam(format!("{key} must be a boolean"))),
-    }
+    params::optional_bool(extra, key)
 }
 
 #[cfg(test)]

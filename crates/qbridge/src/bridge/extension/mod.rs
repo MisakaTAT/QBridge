@@ -55,37 +55,19 @@ pub async fn execute(
     }
 }
 
-pub(super) fn optional_u32(
-    params: &Map<String, Value>,
-    key: &str,
-) -> Result<Option<u32>, ActionError> {
-    match params.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::Number(number)) => number
-            .as_u64()
-            .and_then(|value| u32::try_from(value).ok())
-            .map(Some)
-            .ok_or_else(|| ActionError::BadParam(format!("{key} must be a positive integer"))),
-        Some(Value::String(text)) => text.parse().map(Some).map_err(|error| {
-            ActionError::BadParam(format!("{key} must be a positive integer: {error}"))
-        }),
-        Some(_) => Err(ActionError::BadParam(format!(
-            "{key} must be a positive integer"
-        ))),
-    }
-}
+pub(super) use crate::bridge::params::{optional_u32, required_int as integer};
 
 pub(super) fn user_ids(params: &Map<String, Value>) -> Result<Vec<i64>, ActionError> {
     let mut ids = Vec::new();
     if let Some(id) = params.get("user_id") {
-        ids.push(integer_value(id, "user_id")?);
+        ids.push(crate::bridge::params::int(id, "user_id")?);
     }
     if let Some(values) = params.get("user_ids") {
         let values = values
             .as_array()
             .ok_or_else(|| ActionError::BadParam("user_ids must be an array".into()))?;
         for value in values {
-            ids.push(integer_value(value, "user_ids")?);
+            ids.push(crate::bridge::params::int(value, "user_ids")?);
         }
     }
     if ids.is_empty() || ids.len() > 20 {
@@ -94,41 +76,4 @@ pub(super) fn user_ids(params: &Map<String, Value>) -> Result<Vec<i64>, ActionEr
         ));
     }
     Ok(ids)
-}
-
-fn integer_value(value: &Value, key: &str) -> Result<i64, ActionError> {
-    match value {
-        Value::Number(number) => number
-            .as_i64()
-            .ok_or_else(|| ActionError::BadParam(format!("{key} must contain integers"))),
-        Value::String(text) => text.parse().map_err(|error| {
-            ActionError::BadParam(format!("{key} must contain integers: {error}"))
-        }),
-        _ => Err(ActionError::BadParam(format!(
-            "{key} must contain integers"
-        ))),
-    }
-}
-
-pub(super) fn integer(params: &Map<String, Value>, key: &str) -> Result<i64, ActionError> {
-    integer_field(params.get(key).unwrap_or(&Value::Null), key).map_err(ActionError::BadParam)
-}
-
-fn integer_field(value: &Value, key: &str) -> Result<i64, String> {
-    if let Value::String(text) = value
-        && text.trim() != text
-    {
-        let error = text.parse::<i64>().unwrap_err();
-        return Err(format!("{key} must be an integer: {error}"));
-    }
-    qbridge_ob11::lenient::int(value).map_err(|error| match value {
-        Value::Number(_) => format!("{key} must be an integer"),
-        Value::String(_) => format!(
-            "{key} must be an integer: {}",
-            error
-                .to_string()
-                .trim_start_matches("expected an integer: ")
-        ),
-        _ => format!("{key} is required"),
-    })
 }

@@ -2,10 +2,12 @@
 
 use super::optional_u32;
 use crate::{
-    bridge::{Bridge, media, send},
+    bridge::{
+        Bridge,
+        media::{self, LocalMedia},
+    },
     error::ActionError,
 };
-use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
@@ -133,24 +135,21 @@ pub(super) async fn upload_media_image(
         .filter(|name| !name.trim().is_empty());
     let uploaded = if media::is_http_url(file) {
         bridge.media.upload_material_url(file, name).await?
-    } else if let Some(encoded) = file.strip_prefix("base64://") {
-        let data = STANDARD.decode(encoded).map_err(|error| {
-            ActionError::BadParam(format!("invalid media image base64: {error}"))
-        })?;
-        bridge
-            .media
-            .upload_material_bytes(data.into(), name)
-            .await?
-    } else if file.starts_with("file://") {
-        let path = send::parse_file_uri(file)?;
-        let file_name = name
-            .or_else(|| path.file_name().and_then(|name| name.to_str()))
-            .unwrap_or("image.png");
-        bridge.media.upload_material_file(&path, file_name).await?
     } else {
-        return Err(ActionError::BadParam(
-            "upload_media_image file must use HTTP(S), base64:// or file://".into(),
-        ));
+        match media::decode_local_media(file, None, "media image")? {
+            Some(LocalMedia::Bytes(data)) => bridge.media.upload_material_bytes(data, name).await?,
+            Some(LocalMedia::File(path)) => {
+                let file_name = name
+                    .or_else(|| path.file_name().and_then(|name| name.to_str()))
+                    .unwrap_or("image.png");
+                bridge.media.upload_material_file(&path, file_name).await?
+            }
+            None => {
+                return Err(ActionError::BadParam(
+                    "upload_media_image file must use HTTP(S), base64:// or file://".into(),
+                ));
+            }
+        }
     };
     Ok(serde_json::to_value(uploaded).unwrap_or(Value::Null))
 }

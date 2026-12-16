@@ -10,6 +10,7 @@ mod markdown;
 mod media;
 mod message_cache;
 pub(crate) mod notices;
+mod params;
 pub mod plan;
 pub mod query;
 pub mod send;

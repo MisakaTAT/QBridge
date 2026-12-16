@@ -418,7 +418,7 @@ impl RemoteImages {
     async fn probe_uncached(&self, url: &str) -> Result<Option<Dimensions>, ActionError> {
         // 整图在途时先复用结果。超限的大图仍可能从前缀取得尺寸
         let mut download_limit_error = None;
-        if let Some(existing) = self.downloads.existing(&url.to_owned()) {
+        if let Some(existing) = self.downloads.existing(url) {
             match existing.await {
                 Ok(image) => return Ok(image.dimensions),
                 Err(error @ ActionError::ImageTooLarge { .. }) => {

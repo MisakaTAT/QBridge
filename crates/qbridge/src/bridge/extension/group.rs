@@ -112,13 +112,9 @@ pub(super) async fn set_member_blacklist(
     };
     let ids = user_ids(&params)?;
     let group = group_openid(bridge, group_id).await?;
-    let members = ids
-        .into_iter()
-        .map(|id| async move { member_openid(bridge, id).await })
-        .collect::<Vec<_>>();
-    let mut resolved = Vec::with_capacity(members.len());
-    for member in members {
-        resolved.push(member.await?);
+    let mut resolved = Vec::with_capacity(ids.len());
+    for id in ids {
+        resolved.push(member_openid(bridge, id).await?);
     }
     Ok(bridge
         .qq
@@ -198,31 +194,24 @@ pub(super) async fn group_ban(
     let group_id = integer(&params, "group_id")?;
     let group = group_openid(bridge, group_id).await?;
     let mut response = bridge.qq.group_mute_setting(&group).await?;
-    let members = response
-        .get("members")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    if !members.is_empty() {
-        let mut mapped = Vec::with_capacity(members.len());
-        for mut member in members {
-            if let Some(openid) = member
+    if let Some(members) = response.get_mut("members").and_then(Value::as_array_mut) {
+        for member in members {
+            let Some(openid) = member
                 .get("member_openid")
                 .and_then(Value::as_str)
                 .map(str::to_owned)
-            {
-                let user_id = bridge
-                    .store
-                    .identities()
-                    .identity(IdentityKind::User, &openid)
-                    .await?;
-                if let Value::Object(object) = &mut member {
-                    object.insert("user_id".into(), user_id.into());
-                }
+            else {
+                continue;
+            };
+            let user_id = bridge
+                .store
+                .identities()
+                .identity(IdentityKind::User, &openid)
+                .await?;
+            if let Value::Object(object) = member {
+                object.insert("user_id".into(), user_id.into());
             }
-            mapped.push(member);
         }
-        response["members"] = Value::Array(mapped);
     }
     if let Value::Object(object) = &mut response {
         object.insert("group_id".into(), group_id.into());
@@ -238,49 +227,39 @@ fn strategy_id(params: &Map<String, Value>) -> Result<&str, ActionError> {
         .ok_or_else(|| ActionError::BadParam("strategy_id is required".into()))
 }
 
+async fn replace_group_ids(
+    bridge: &Bridge,
+    map: &mut Map<String, Value>,
+    field_label: &str,
+    insert_empty: bool,
+) -> Result<(), ActionError> {
+    let Some(ids) = map.remove("group_ids") else {
+        return Ok(());
+    };
+    let ids = ids
+        .as_array()
+        .ok_or_else(|| ActionError::BadParam(format!("{field_label} must be an array")))?;
+    let mut openids = Vec::with_capacity(ids.len());
+    for id in ids {
+        let id = id
+            .as_i64()
+            .ok_or_else(|| ActionError::BadParam(format!("{field_label} must contain integers")))?;
+        openids.push(Value::String(
+            group_openid(bridge, id).await?.as_str().to_owned(),
+        ));
+    }
+    if insert_empty || !openids.is_empty() {
+        map.insert("group_openids".into(), Value::Array(openids));
+    }
+    Ok(())
+}
+
 async fn strategy_body(bridge: &Bridge, params: &Map<String, Value>) -> Result<Value, ActionError> {
     let mut body = params.clone();
     body.remove("strategy_id");
-    let mut groups = Vec::new();
-    if let Some(ids) = body.remove("group_ids") {
-        let ids = ids
-            .as_array()
-            .ok_or_else(|| ActionError::BadParam("group_ids must be an array".into()))?;
-        for id in ids {
-            let id = id
-                .as_i64()
-                .ok_or_else(|| ActionError::BadParam("group_ids must contain integers".into()))?;
-            groups.push(group_openid(bridge, id).await?);
-        }
-    }
-    if let Some(action) = body.get_mut("group_action").and_then(Value::as_object_mut)
-        && let Some(ids) = action.remove("group_ids")
-    {
-        let ids = ids.as_array().ok_or_else(|| {
-            ActionError::BadParam("group_action.group_ids must be an array".into())
-        })?;
-        let mut openids = Vec::new();
-        for id in ids {
-            let id = id.as_i64().ok_or_else(|| {
-                ActionError::BadParam("group_action.group_ids must contain integers".into())
-            })?;
-            openids.push(group_openid(bridge, id).await?.as_str().to_owned());
-        }
-        action.insert(
-            "group_openids".into(),
-            Value::Array(openids.into_iter().map(Value::String).collect()),
-        );
-    }
-    if !groups.is_empty() {
-        body.insert(
-            "group_openids".into(),
-            Value::Array(
-                groups
-                    .iter()
-                    .map(|group| Value::String(group.as_str().to_owned()))
-                    .collect(),
-            ),
-        );
+    replace_group_ids(bridge, &mut body, "group_ids", false).await?;
+    if let Some(action) = body.get_mut("group_action").and_then(Value::as_object_mut) {
+        replace_group_ids(bridge, action, "group_action.group_ids", true).await?;
     }
     Ok(Value::Object(body))
 }

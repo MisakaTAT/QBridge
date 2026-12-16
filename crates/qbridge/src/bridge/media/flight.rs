@@ -3,6 +3,7 @@
 use crate::error::ActionError;
 use futures_util::future::{self, BoxFuture, FutureExt, Shared};
 use std::{
+    borrow::Borrow,
     collections::HashMap,
     future::Future,
     hash::Hash,
@@ -127,7 +128,11 @@ where
     K: Clone + Eq + Hash + Send + Sync + 'static,
     V: Send + Sync + 'static,
 {
-    pub(super) fn existing(&self, key: &K) -> Option<Wait<K, V>> {
+    pub(super) fn existing<Q>(&self, key: &Q) -> Option<Wait<K, V>>
+    where
+        K: Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
         lock_entries(&self.0).get(key).and_then(Self::wait_for)
     }
 

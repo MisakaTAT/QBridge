@@ -176,26 +176,12 @@ async fn bound_member(
 }
 
 fn integer_param(data: &Map<String, Value>, key: &str) -> Result<i64, ActionError> {
-    data.get(key)
-        .and_then(Value::as_i64)
-        .or_else(|| {
-            data.get(key)
-                .and_then(Value::as_str)
-                .and_then(|value| value.parse().ok())
-        })
-        .ok_or_else(|| ActionError::BadParam(format!("set_group requires integer {key}")))
+    crate::bridge::params::required_int(data, key)
+        .map_err(|_| ActionError::BadParam(format!("set_group requires integer {key}")))
 }
 
 fn bool_param(data: &Map<String, Value>, key: &str) -> Result<bool, ActionError> {
-    match data.get(key) {
-        None => Ok(false),
-        Some(Value::Bool(value)) => Ok(*value),
-        Some(Value::String(value)) if value == "true" => Ok(true),
-        Some(Value::String(value)) if value == "false" => Ok(false),
-        _ => Err(ActionError::BadParam(format!(
-            "set_group {key} must be boolean"
-        ))),
-    }
+    Ok(crate::bridge::params::optional_bool(data, key)?.unwrap_or(false))
 }
 
 fn parse_user_ids(data: &Map<String, Value>) -> Result<Vec<i64>, ActionError> {

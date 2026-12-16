@@ -129,21 +129,13 @@ pub(super) async fn delete_group_msg(
     bridge: &Bridge,
     params: Map<String, Value>,
 ) -> Result<Value, ActionError> {
-    let message_id = params
-        .get("message_id")
-        .ok_or_else(|| ActionError::BadParam("message_id is required".into()))?;
-    let message_id = super::integer_field(message_id, "message_id")
-        .map_err(ActionError::BadParam)
-        .and_then(|id| {
-            i32::try_from(id).map_err(|error| {
-                ActionError::BadParam(format!("message_id must be an int32: {error}"))
-            })
-        })?;
+    let message_id = super::integer(&params, "message_id").and_then(|id| {
+        i32::try_from(id)
+            .map_err(|error| ActionError::BadParam(format!("message_id must be an int32: {error}")))
+    })?;
     let expected_group = match params.get("group_id") {
         None | Some(Value::Null) => None,
-        Some(value) => {
-            Some(super::integer_field(value, "group_id").map_err(ActionError::BadParam)?)
-        }
+        Some(value) => Some(crate::bridge::params::int(value, "group_id")?),
     };
     let target = bridge.store.messages().recall_target(message_id).await?;
     let qbridge_qq::Peer::Group(group) = &target.peer else {

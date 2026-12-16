@@ -65,6 +65,20 @@ pub enum MentionTarget {
     Member(String),
 }
 
+impl MentionTarget {
+    fn resolve_identity<'a>(
+        &'a self,
+        group_openid: &'a str,
+        sender_openid: &'a str,
+    ) -> (IdentityKind, &'a str) {
+        match self {
+            Self::Default => (IdentityKind::Group, group_openid),
+            Self::SelfMember => (IdentityKind::User, sender_openid),
+            Self::Member(openid) => (IdentityKind::User, openid.as_str()),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
     GetOpenId {
@@ -375,32 +389,14 @@ fn parse_register_mapping(
         if !plain_at && !text_args.is_empty() {
             return Err(ParseCommandError::Usage(register_usage(command)));
         }
-        let target = if let Some(id) = mention {
-            MentionTarget::Member(id.to_owned())
-        } else if plain_at {
-            match event_mentions {
-                [id] => MentionTarget::Member((*id).to_owned()),
-                [] => {
-                    return Err(ParseCommandError::Usage(format!(
-                        "未收到被提及成员的 OpenID。请在 QQ 中选择要提及的成员，或发送 {command} unbind me 解除自己的绑定。"
-                    )));
-                }
-                _ => {
-                    return Err(ParseCommandError::Usage("每次只能解绑一名成员。".into()));
-                }
-            }
-        } else if self_member {
-            MentionTarget::SelfMember
-        } else if !event_mentions.is_empty() {
-            match event_mentions {
-                [id] => MentionTarget::Member((*id).to_owned()),
-                _ => {
-                    return Err(ParseCommandError::Usage("每次只能解绑一名成员。".into()));
-                }
-            }
-        } else {
-            MentionTarget::Default
-        };
+        let target = resolve_group_target(
+            mention,
+            plain_at,
+            self_member,
+            event_mentions,
+            "解绑",
+            &format!("发送 {command} unbind me 解除自己的绑定"),
+        )?;
         return Ok(Command::UnregisterMapping { target });
     }
 
@@ -416,49 +412,53 @@ fn parse_register_mapping(
         None
     };
 
-    if plain_at {
-        let resolved_mention = match event_mentions {
-            [id] => *id,
-            [] => {
-                return Err(ParseCommandError::Usage(format!(
-                    "未收到被提及成员的 OpenID。请在 QQ 中选择要提及的成员，或发送 {command} me <QQ号> 绑定自己。"
-                )));
-            }
-            _ => {
-                return Err(ParseCommandError::Usage("每次只能绑定一名成员。".into()));
-            }
-        };
-        let Some(number_text) = number_text else {
-            return Err(ParseCommandError::Usage(register_usage(command)));
-        };
-        let target_id = parse_positive_id(number_text, command)?;
-        return Ok(Command::RegisterMapping {
-            target: MentionTarget::Member(resolved_mention.to_owned()),
-            target_id,
-        });
-    }
-
+    let target = resolve_group_target(
+        mention,
+        plain_at,
+        self_member,
+        event_mentions,
+        "绑定",
+        &format!("发送 {command} me <QQ号> 绑定自己"),
+    )?;
     let Some(number_text) = number_text else {
         return Err(ParseCommandError::Usage(register_usage(command)));
     };
     let target_id = parse_positive_id(number_text, command)?;
-
-    let target = if let Some(id) = mention {
-        MentionTarget::Member(id.to_owned())
-    } else if self_member {
-        MentionTarget::SelfMember
-    } else if !event_mentions.is_empty() {
-        match event_mentions {
-            [id] => MentionTarget::Member((*id).to_owned()),
-            _ => {
-                return Err(ParseCommandError::Usage("每次只能绑定一名成员。".into()));
-            }
-        }
-    } else {
-        MentionTarget::Default
-    };
-
     Ok(Command::RegisterMapping { target, target_id })
+}
+
+fn resolve_group_target(
+    mention: Option<&str>,
+    plain_at: bool,
+    self_member: bool,
+    event_mentions: &[&str],
+    verb: &str,
+    self_hint: &str,
+) -> Result<MentionTarget, ParseCommandError> {
+    if let Some(id) = mention {
+        return Ok(MentionTarget::Member(id.to_owned()));
+    }
+    if plain_at {
+        return match event_mentions {
+            [id] => Ok(MentionTarget::Member((*id).to_owned())),
+            [] => Err(ParseCommandError::Usage(format!(
+                "未收到被提及成员的 OpenID。请在 QQ 中选择要提及的成员，或{self_hint}。"
+            ))),
+            _ => Err(ParseCommandError::Usage(format!(
+                "每次只能{verb}一名成员。"
+            ))),
+        };
+    }
+    if self_member {
+        return Ok(MentionTarget::SelfMember);
+    }
+    match event_mentions {
+        [] => Ok(MentionTarget::Default),
+        [id] => Ok(MentionTarget::Member((*id).to_owned())),
+        _ => Err(ParseCommandError::Usage(format!(
+            "每次只能{verb}一名成员。"
+        ))),
+    }
 }
 
 fn parse_private_register_mapping(
@@ -670,37 +670,22 @@ pub(super) async fn prepare_group(
                 if !is_admin && !is_self_group_target(&target, sender_openid) {
                     "权限不足，普通用户只能查询自己的 OpenID。".to_owned()
                 } else {
-                    match target {
-                        MentionTarget::Default => {
-                            let group_openid = message.group_openid.as_str();
-                            let mapped =
-                                custom_mapped_id(bridge, IdentityKind::Group, group_openid).await;
-                            format_openid_reply("群 OpenID", group_openid, "群号", mapped)
-                        }
-                        MentionTarget::SelfMember => {
-                            let mapped =
-                                custom_mapped_id(bridge, IdentityKind::User, sender_openid).await;
-                            format_openid_reply("成员 OpenID", sender_openid, "QQ 号", mapped)
-                        }
-                        MentionTarget::Member(member_openid) => {
-                            let mapped =
-                                custom_mapped_id(bridge, IdentityKind::User, &member_openid).await;
-                            format_openid_reply("成员 OpenID", &member_openid, "QQ 号", mapped)
-                        }
-                    }
+                    let (kind, openid) =
+                        target.resolve_identity(message.group_openid.as_str(), sender_openid);
+                    let mapped = custom_mapped_id(bridge, kind, openid).await;
+                    let (openid_label, id_label) = match kind {
+                        IdentityKind::Group => ("群 OpenID", "群号"),
+                        IdentityKind::User => ("成员 OpenID", "QQ 号"),
+                    };
+                    format_openid_reply(openid_label, openid, id_label, mapped)
                 }
             }
             Ok(Command::RegisterMapping { target, target_id }) => {
                 if !is_admin && !is_self_group_target(&target, sender_openid) {
                     "权限不足，普通用户只能绑定自己的 QQ 号。".to_owned()
                 } else {
-                    let (kind, openid) = match target {
-                        MentionTarget::Default => {
-                            (IdentityKind::Group, message.group_openid.as_str())
-                        }
-                        MentionTarget::SelfMember => (IdentityKind::User, sender_openid),
-                        MentionTarget::Member(ref openid) => (IdentityKind::User, openid.as_str()),
-                    };
+                    let (kind, openid) =
+                        target.resolve_identity(message.group_openid.as_str(), sender_openid);
                     execute_register(bridge, kind, openid, target_id).await
                 }
             }
@@ -708,13 +693,8 @@ pub(super) async fn prepare_group(
                 if !is_admin && !is_self_group_target(&target, sender_openid) {
                     "权限不足，普通用户只能解除自己的绑定。".to_owned()
                 } else {
-                    let (kind, openid) = match target {
-                        MentionTarget::Default => {
-                            (IdentityKind::Group, message.group_openid.as_str())
-                        }
-                        MentionTarget::SelfMember => (IdentityKind::User, sender_openid),
-                        MentionTarget::Member(ref openid) => (IdentityKind::User, openid.as_str()),
-                    };
+                    let (kind, openid) =
+                        target.resolve_identity(message.group_openid.as_str(), sender_openid);
                     execute_unregister(bridge, kind, openid).await
                 }
             }

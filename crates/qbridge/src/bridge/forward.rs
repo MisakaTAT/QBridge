@@ -4,13 +4,12 @@ use crate::{
     bridge::{
         Bridge, face,
         markdown::{self, push_escaped},
-        media::{ImageBytes, markdown_image},
+        media::{self, ImageBytes, LocalMedia, markdown_image},
         message_cache::{self, SendOpenIds},
     },
     error::{ActionError, UnsupportedKind},
     store::IdentityKind,
 };
-use base64::{Engine, engine::general_purpose::STANDARD};
 use qbridge_ob11::{AtTarget, EventKind, Media, Message, Node, Segment};
 use qbridge_qq::Peer;
 
@@ -82,24 +81,22 @@ async fn upload_local_image(
     bridge: &Bridge,
     file: &str,
 ) -> Result<markdown_image::MarkdownImage, ActionError> {
-    if let Some(encoded) = file.strip_prefix("base64://") {
-        let data = STANDARD.decode(encoded).map_err(|error| {
-            ActionError::BadParam(format!("invalid forward image base64: {error}"))
-        })?;
-        let image = ImageBytes::new(data.into());
-        markdown_image::upload(bridge, &image, image.file_name).await
-    } else if file.starts_with("file://") {
-        let path = super::send::parse_file_uri(file)?;
-        let file_name = path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or("forward.png")
-            .to_owned();
-        markdown_image::upload_file(bridge, &path, &file_name).await
-    } else {
-        Err(ActionError::BadParam(
+    match media::decode_local_media(file, None, "forward image")? {
+        Some(LocalMedia::Bytes(data)) => {
+            let image = ImageBytes::new(data);
+            markdown_image::upload(bridge, &image, image.file_name).await
+        }
+        Some(LocalMedia::File(path)) => {
+            let file_name = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("forward.png")
+                .to_owned();
+            markdown_image::upload_file(bridge, &path, &file_name).await
+        }
+        None => Err(ActionError::BadParam(
             "forward image must use HTTP(S), qqbot-media://, base64:// or file://".into(),
-        ))
+        )),
     }
 }
 
