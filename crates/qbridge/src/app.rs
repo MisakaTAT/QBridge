@@ -146,21 +146,10 @@ async fn run_inner(
                                     last_error: Some(message),
                                 })
                                 .await;
-                            match wait_for_setup_reload(&mut reload_rx, stop.as_ref()).await {
-                                Outcome::Stop => break Ok(()),
-                                Outcome::Restart(delay) => {
-                                    if sleep_or_stop(
-                                        Duration::from_millis(delay),
-                                        stop.as_ref(),
-                                        &mut reload_rx,
-                                    )
-                                    .await
-                                    {
-                                        break Ok(());
-                                    }
-                                    continue;
-                                }
+                            if wait_for_reload_or_stop(&mut reload_rx, stop.as_ref()).await {
+                                break Ok(());
                             }
+                            continue;
                         }
                         break Err(error);
                     }
@@ -203,19 +192,8 @@ async fn run_inner(
                                     last_error: last_error.clone(),
                                 })
                                 .await;
-                            match wait_for_setup_reload(&mut reload_rx, stop.as_ref()).await {
-                                Outcome::Stop => break Ok(()),
-                                Outcome::Restart(delay) => {
-                                    if sleep_or_stop(
-                                        Duration::from_millis(delay),
-                                        stop.as_ref(),
-                                        &mut reload_rx,
-                                    )
-                                    .await
-                                    {
-                                        break Ok(());
-                                    }
-                                }
+                            if wait_for_reload_or_stop(&mut reload_rx, stop.as_ref()).await {
+                                break Ok(());
                             }
                         } else {
                             break Err(error);
@@ -259,19 +237,8 @@ async fn run_inner(
                 {
                     break Err(error);
                 }
-                match wait_for_setup_reload(&mut reload_rx, stop.as_ref()).await {
-                    Outcome::Stop => break Ok(()),
-                    Outcome::Restart(delay) => {
-                        if sleep_or_stop(
-                            Duration::from_millis(delay),
-                            stop.as_ref(),
-                            &mut reload_rx,
-                        )
-                        .await
-                        {
-                            break Ok(());
-                        }
-                    }
+                if wait_for_reload_or_stop(&mut reload_rx, stop.as_ref()).await {
+                    break Ok(());
                 }
             }
         }
@@ -294,6 +261,18 @@ fn load_resolved(config_path: &Path) -> Result<ResolvedConfig, ConfigLoadError> 
         Err(error) => return Err(ConfigLoadError::Other(error.to_string())),
     };
     ConfigController::validate(&config).map_err(|error| ConfigLoadError::Other(error.to_string()))
+}
+
+async fn wait_for_reload_or_stop(
+    reload_rx: &mut mpsc::Receiver<u64>,
+    stop: Option<&CancellationToken>,
+) -> bool {
+    match wait_for_setup_reload(reload_rx, stop).await {
+        Outcome::Stop => true,
+        Outcome::Restart(delay) => {
+            sleep_or_stop(Duration::from_millis(delay), stop, reload_rx).await
+        }
+    }
 }
 
 async fn wait_for_setup_reload(
@@ -379,5 +358,22 @@ mod tests {
         let stopped = sleep_or_stop(Duration::from_millis(40), None, &mut reload_rx).await;
         assert!(!stopped);
         assert!(started.elapsed() >= Duration::from_millis(30));
+    }
+
+    #[tokio::test]
+    async fn wait_for_reload_or_stop_handles_reload_delay_and_cancellation() {
+        let (reload_tx, mut reload_rx) = mpsc::channel::<u64>(1);
+        let stop = CancellationToken::new();
+
+        reload_tx.send(10).await.unwrap();
+        assert!(!wait_for_reload_or_stop(&mut reload_rx, Some(&stop)).await);
+
+        let stopper = stop.clone();
+        reload_tx.send(5_000).await.unwrap();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            stopper.cancel();
+        });
+        assert!(wait_for_reload_or_stop(&mut reload_rx, Some(&stop)).await);
     }
 }
