@@ -289,17 +289,19 @@ async fn rejects_callback_validation_signing_oracle_and_invalid_paths() {
     let webhook = Webhook::new(SECRET).unwrap();
     for bad_path in ["/qq/{bad", "/qq/{}", "/qq?a=1", "/qq#frag", "/qq path"] {
         assert!(
-            webhook
-                .serve(
-                    WebhookConfig {
-                        bind: "127.0.0.1:0".parse().unwrap(),
-                        path: bad_path.into(),
-                    },
-                    4,
-                )
-                .await
-                .is_err(),
-            "expected invalid webhook path {bad_path:?} to be rejected"
+            matches!(
+                webhook
+                    .serve(
+                        WebhookConfig {
+                            bind: "127.0.0.1:0".parse().unwrap(),
+                            path: bad_path.into(),
+                        },
+                        4,
+                    )
+                    .await,
+                Err(qbridge_qq::Error::InvalidInput(_))
+            ),
+            "expected invalid webhook path {bad_path:?} to be rejected as InvalidInput"
         );
     }
 }

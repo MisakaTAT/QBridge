@@ -7,8 +7,8 @@ use axum::{
     routing::any,
 };
 use qbridge_qq::{
-    Client, Error, GroupOpenId, MediaSource, MediaUpload, MemberOpenId, MuteOp, OutgoingMessage,
-    Peer, UserOpenId,
+    BlacklistOp, Client, Error, GroupOpenId, MediaSource, MediaUpload, MemberOpenId, MuteOp,
+    OutgoingMessage, Peer, UserOpenId, Webhook, WebhookConfig,
 };
 use serde_json::{Value, json};
 use std::{
@@ -667,21 +667,95 @@ async fn rejects_empty_path_segments_before_requesting_a_token() {
         .recall(&Peer::Group(group()), "")
         .await
         .unwrap_err();
-    assert!(matches!(error, Error::Decode(_)), "{error:?}");
+    assert!(matches!(error, Error::InvalidInput(_)), "{error:?}");
     assert_eq!(service.fake.token_calls(), 0);
     assert!(service.fake.requests().is_empty());
 }
 
 #[test]
 fn rejects_insecure_or_incomplete_configuration() {
-    assert!(
-        Client::with_endpoints("", "s", "https://api.example", "https://token.example").is_err()
-    );
-    assert!(
-        Client::with_endpoints("app", "s", "http://api.example", "https://token.example").is_err()
-    );
+    assert!(matches!(
+        Client::with_endpoints("", "s", "https://api.example", "https://token.example"),
+        Err(Error::Auth(_))
+    ));
+    assert!(matches!(
+        Client::with_endpoints("app", "s", "http://api.example", "https://token.example"),
+        Err(Error::InvalidInput(_))
+    ));
     assert!(
         Client::with_endpoints("app", "s", "https://api.example", "https://token.example").is_ok()
+    );
+}
+
+#[tokio::test]
+async fn classifies_invalid_inputs_and_local_io_errors_distinct_from_decode() {
+    let client = Client::with_endpoints(
+        "app",
+        "secret",
+        "https://api.example",
+        "https://token.example",
+    )
+    .unwrap();
+    let member = MemberOpenId::new("M1").unwrap();
+    assert!(matches!(
+        client.remove_group_members(&group(), &[], false).await,
+        Err(Error::InvalidInput(_))
+    ));
+    assert!(matches!(
+        client
+            .update_group_blacklist(&group(), BlacklistOp::Add, &[])
+            .await,
+        Err(Error::InvalidInput(_))
+    ));
+    assert!(matches!(
+        client
+            .approve_join_request(&group(), &member, "", true, None)
+            .await,
+        Err(Error::InvalidInput(_))
+    ));
+    assert!(matches!(
+        client.set_member_mute(&group(), &[]).await,
+        Err(Error::InvalidInput(_))
+    ));
+    assert!(matches!(
+        client
+            .upload_media_chunked(&Peer::Group(group()), 1, "empty.bin", &[])
+            .await,
+        Err(Error::InvalidInput(_))
+    ));
+    assert!(matches!(
+        client
+            .upload_media_image(&[], "empty.png", "image/png")
+            .await,
+        Err(Error::InvalidInput(_))
+    ));
+    let missing = std::env::temp_dir().join("qbridge-qq-nonexistent-media-file-5-4.bin");
+    assert!(matches!(
+        client
+            .upload_file_chunked(&Peer::Group(group()), 1, "missing.bin", &missing)
+            .await,
+        Err(Error::Io(_))
+    ));
+    let webhook = Webhook::new("secret").unwrap();
+    assert!(matches!(
+        webhook
+            .serve(
+                WebhookConfig {
+                    bind: "127.0.0.1:0".parse().unwrap(),
+                    path: "no-leading-slash".into(),
+                },
+                4,
+            )
+            .await,
+        Err(Error::InvalidInput(_))
+    ));
+    assert_eq!(
+        serde_json::to_value(BlacklistOp::Add).unwrap(),
+        json!("add")
+    );
+    assert_eq!(
+        serde_json::to_value(BlacklistOp::Delete).unwrap(),
+        json!("del")
     );
 }
 

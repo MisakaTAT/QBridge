@@ -65,6 +65,8 @@ impl ActionError {
                 QqError::Auth(_) => 121,
                 QqError::Network(_) => 122,
                 QqError::Decode(_) => 123,
+                QqError::InvalidInput(_) => 1400,
+                QqError::Io(_) => 124,
             },
         }
     }
@@ -105,6 +107,8 @@ impl ActionError {
                 QqError::Auth(_) => "QQ_AUTH_ERROR",
                 QqError::Network(_) => "QQ_NETWORK_ERROR",
                 QqError::Decode(_) => "QQ_DECODE_ERROR",
+                QqError::InvalidInput(_) => "BAD_PARAMETER",
+                QqError::Io(_) => "QQ_IO_ERROR",
             },
         }
     }

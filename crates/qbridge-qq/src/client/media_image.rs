@@ -45,7 +45,9 @@ impl Client {
         content_type: &str,
     ) -> Result<UploadedMediaImage, Error> {
         if data.is_empty() || data.len() > crate::limits::MARKDOWN_IMAGE_MAX_BYTES {
-            return Err(Error::decode("markdown image must be 1 byte to 10 MB"));
+            return Err(Error::invalid_input(
+                "markdown image must be 1 byte to 10 MB",
+            ));
         }
         let bytes = Bytes::copy_from_slice(data);
         let md5 = md5_hex_async(bytes.clone()).await?;
@@ -63,7 +65,7 @@ impl Client {
         md5: &str,
     ) -> Result<UploadedMediaImage, MediaImageUploadError> {
         if data.is_empty() || data.len() > crate::limits::MARKDOWN_IMAGE_MAX_BYTES {
-            return Err(MediaImageUploadError::Qq(Error::decode(
+            return Err(MediaImageUploadError::Qq(Error::invalid_input(
                 "markdown image must be 1 byte to 10 MB",
             )));
         }

@@ -127,7 +127,7 @@ impl Webhook {
         delivery: Delivery,
     ) -> Result<WebhookListener, Error> {
         if !is_valid_path(&config.path) {
-            return Err(Error::auth(
+            return Err(Error::invalid_input(
                 "webhook path must start with '/', be at most 128 bytes, and contain no query, fragment, braces, or whitespace",
             ));
         }

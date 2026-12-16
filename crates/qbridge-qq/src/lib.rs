@@ -24,7 +24,7 @@ pub use dispatch::{Dispatch, Envelope};
 pub use error::Error;
 pub use gateway::{GatewayConfig, GatewayStream, Session, SessionStore, Shard, ShardConfig};
 pub use message::{
-    Ark, ArkKv, ArkObj, ArkObjKv, BotProfile, Card, CardContent, GroupInfo, Keyboard,
+    Ark, ArkKv, ArkObj, ArkObjKv, BlacklistOp, BotProfile, Card, CardContent, GroupInfo, Keyboard,
     KeyboardContent, Markdown, MarkdownParam, MediaSource, MediaUpload, Member, MemberPage,
     MessageReference, MuteOp, OutgoingMessage, SentMessage, UploadedMedia, UploadedMediaImage,
     UserInfo,

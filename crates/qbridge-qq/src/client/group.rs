@@ -1,7 +1,7 @@
 use super::{Client, http::pagination_query};
 use crate::{
     error::Error,
-    message::{GroupInfo, Member, MemberPage, MuteOp},
+    message::{BlacklistOp, GroupInfo, Member, MemberPage, MuteOp},
     openid::{GroupOpenId, MemberOpenId},
 };
 use reqwest::Method;
@@ -31,7 +31,7 @@ impl Client {
         add_to_blacklist: bool,
     ) -> Result<(), Error> {
         if members.is_empty() || members.len() > 20 {
-            return Err(Error::decode(
+            return Err(Error::invalid_input(
                 "remove_group_members requires 1 to 20 members",
             ));
         }
@@ -101,12 +101,12 @@ impl Client {
     pub async fn update_group_blacklist(
         &self,
         group: &GroupOpenId,
-        op: &str,
+        op: BlacklistOp,
         members: &[MemberOpenId],
     ) -> Result<Value, Error> {
-        if !matches!(op, "add" | "del") || members.is_empty() || members.len() > 20 {
-            return Err(Error::decode(
-                "blacklist op must be add/del with 1 to 20 members",
+        if members.is_empty() || members.len() > 20 {
+            return Err(Error::invalid_input(
+                "update_group_blacklist requires 1 to 20 members",
             ));
         }
         let openids = members.iter().map(MemberOpenId::as_str).collect::<Vec<_>>();
@@ -184,7 +184,7 @@ impl Client {
         reason: Option<&str>,
     ) -> Result<(), Error> {
         if join_request_id.is_empty() {
-            return Err(Error::decode("join_request_id is empty"));
+            return Err(Error::invalid_input("join_request_id is empty"));
         }
         let mut body = json!({
             "op": if approve { "approve" } else { "decline" },
@@ -252,10 +252,13 @@ impl Client {
     /// 批量设置群成员禁言状态。
     pub async fn set_member_mute(&self, group: &GroupOpenId, ops: &[MuteOp]) -> Result<(), Error> {
         if ops.is_empty() {
-            return Err(Error::decode("at least one mute operation is required"));
+            return Err(Error::invalid_input(
+                "at least one mute operation is required",
+            ));
         }
-        let members = serde_json::to_value(ops)
-            .map_err(|error| Error::decode(format!("cannot encode mute operations: {error}")))?;
+        let members = serde_json::to_value(ops).map_err(|error| {
+            Error::invalid_input(format!("cannot encode mute operations: {error}"))
+        })?;
         let body = json!({ "members": members });
         self.request::<serde::de::IgnoredAny>(
             Method::POST,

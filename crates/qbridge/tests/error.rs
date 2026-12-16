@@ -96,6 +96,16 @@ fn pairs() -> Vec<(ActionError, i64, &'static str)> {
             123,
             "QQ_DECODE_ERROR",
         ),
+        (
+            ActionError::Platform(QqError::InvalidInput("x".into())),
+            1400,
+            "BAD_PARAMETER",
+        ),
+        (
+            ActionError::Platform(QqError::Io("x".into())),
+            124,
+            "QQ_IO_ERROR",
+        ),
     ]
 }
 

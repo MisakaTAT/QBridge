@@ -105,11 +105,11 @@ pub(super) async fn set_member_blacklist(
     params: Map<String, Value>,
 ) -> Result<Value, ActionError> {
     let group_id = integer(&params, "group_id")?;
-    let op = params
-        .get("op")
-        .and_then(Value::as_str)
-        .filter(|op| matches!(*op, "add" | "del"))
-        .ok_or_else(|| ActionError::BadParam("op must be add or del".into()))?;
+    let op = match params.get("op").and_then(Value::as_str) {
+        Some("add") => qbridge_qq::BlacklistOp::Add,
+        Some("del") => qbridge_qq::BlacklistOp::Delete,
+        _ => return Err(ActionError::BadParam("op must be add or del".into())),
+    };
     let ids = user_ids(&params)?;
     let group = group_openid(bridge, group_id).await?;
     let members = ids

@@ -312,7 +312,7 @@ impl Client {
         limit: Option<u32>,
     ) -> Result<Value, Error> {
         if scope.is_empty() {
-            return Err(Error::decode("panel scope is required"));
+            return Err(Error::invalid_input("panel scope is required"));
         }
         let mut owned = vec![("scope", scope.to_owned())];
         owned.extend(pagination_query(cursor, limit));

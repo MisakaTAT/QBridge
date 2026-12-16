@@ -423,6 +423,10 @@ pub enum Error {
     Network(String),
     /// 响应无法解析或缺少必需字段。
     Decode(String),
+    /// 调用参数或客户端配置不合法。
+    InvalidInput(String),
+    /// 本地文件读写或后台计算任务失败。
+    Io(String),
 }
 
 impl Error {
@@ -445,6 +449,14 @@ impl Error {
 
     pub fn decode(message: impl Into<String>) -> Self {
         Self::Decode(message.into())
+    }
+
+    pub fn invalid_input(message: impl Into<String>) -> Self {
+        Self::InvalidInput(message.into())
+    }
+
+    pub fn io(message: impl Into<String>) -> Self {
+        Self::Io(message.into())
     }
 
     /// 返回 HTTP 状态码（如果存在）。
@@ -597,6 +609,8 @@ impl fmt::Display for Error {
             }
             Self::Network(message) => write!(formatter, "QQ network error: {message}"),
             Self::Decode(message) => write!(formatter, "QQ response decode error: {message}"),
+            Self::InvalidInput(message) => write!(formatter, "QQ invalid input: {message}"),
+            Self::Io(message) => write!(formatter, "QQ local I/O error: {message}"),
         }
     }
 }

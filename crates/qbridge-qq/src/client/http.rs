@@ -135,7 +135,7 @@ impl Client {
         let url = self
             .base
             .join(&path)
-            .map_err(|error| Error::decode(format!("cannot build API URL: {error}")))?;
+            .map_err(|error| Error::invalid_input(format!("cannot build API URL: {error}")))?;
         let mut request = self
             .http
             .request(method, url)
@@ -244,7 +244,8 @@ pub(super) fn pagination_query(
 }
 
 pub(super) fn endpoint(raw: &str) -> Result<Url, Error> {
-    let url = Url::parse(raw).map_err(|error| Error::auth(format!("invalid endpoint: {error}")))?;
+    let url = Url::parse(raw)
+        .map_err(|error| Error::invalid_input(format!("invalid endpoint: {error}")))?;
     let loopback = match url.host() {
         Some(url::Host::Domain(host)) => host.eq_ignore_ascii_case("localhost"),
         Some(url::Host::Ipv4(host)) => host.is_loopback(),
@@ -258,7 +259,7 @@ pub(super) fn endpoint(raw: &str) -> Result<Url, Error> {
         || url.query().is_some()
         || url.fragment().is_some()
     {
-        return Err(Error::auth(
+        return Err(Error::invalid_input(
             "endpoint must use HTTPS (or HTTP on loopback) without credentials, query or fragment",
         ));
     }
@@ -273,14 +274,14 @@ fn fill_route(route: &str, path_args: &[&str]) -> Result<String, Error> {
         path.push_str(&rest[..start]);
         let after = &rest[start + 1..];
         let Some(end) = after.find('}') else {
-            return Err(Error::decode("malformed route template"));
+            return Err(Error::invalid_input("malformed route template"));
         };
         let name = &after[..end];
         if name.is_empty() {
-            return Err(Error::decode("malformed route template"));
+            return Err(Error::invalid_input("malformed route template"));
         }
         let Some(argument) = path_args.get(index) else {
-            return Err(Error::decode("route argument missing"));
+            return Err(Error::invalid_input("route argument missing"));
         };
         path.push_str(&encode_path_segment(argument));
         index += 1;
@@ -288,14 +289,14 @@ fn fill_route(route: &str, path_args: &[&str]) -> Result<String, Error> {
     }
     path.push_str(rest);
     if index != path_args.len() {
-        return Err(Error::decode("unused route argument"));
+        return Err(Error::invalid_input("unused route argument"));
     }
     Ok(path)
 }
 
 pub(super) fn path_segment<'a>(value: &'a str, label: &str) -> Result<&'a str, Error> {
     if value.is_empty() {
-        return Err(Error::decode(format!("invalid {label}")));
+        return Err(Error::invalid_input(format!("invalid {label}")));
     }
     Ok(value)
 }

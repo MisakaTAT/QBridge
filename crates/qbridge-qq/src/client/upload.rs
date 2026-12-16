@@ -153,9 +153,10 @@ impl MediaHashes {
         loop {
             let mut filled = 0;
             while filled < buffer.len() {
-                let read = file.read(&mut buffer[filled..]).await.map_err(|error| {
-                    Error::decode(format!("cannot read local media file: {error}"))
-                })?;
+                let read = file
+                    .read(&mut buffer[filled..])
+                    .await
+                    .map_err(|error| Error::io(format!("cannot read local media file: {error}")))?;
                 if read == 0 {
                     break;
                 }
@@ -170,7 +171,7 @@ impl MediaHashes {
                     (hashers, buffer)
                 })
                 .await
-                .map_err(|error| Error::decode(format!("media hashing task failed: {error}")))?;
+                .map_err(|error| Error::io(format!("media hashing task failed: {error}")))?;
                 hashers = updated;
                 buffer = reused;
             } else {
@@ -196,7 +197,7 @@ impl MediaHashes {
             md5_10m: md5_hex(&data[..data.len().min(MD5_10M_BYTES)]),
         })
         .await
-        .map_err(|error| Error::decode(format!("media hashing task failed: {error}")))
+        .map_err(|error| Error::io(format!("media hashing task failed: {error}")))
     }
 }
 
@@ -219,11 +220,11 @@ impl ChunkSource<'_> {
         let mut file = file.lock().await;
         file.seek(SeekFrom::Start(offset))
             .await
-            .map_err(|error| Error::decode(format!("cannot seek local media file: {error}")))?;
+            .map_err(|error| Error::io(format!("cannot seek local media file: {error}")))?;
         let mut chunk = vec![0u8; size];
         file.read_exact(&mut chunk)
             .await
-            .map_err(|error| Error::decode(format!("cannot read local media part: {error}")))?;
+            .map_err(|error| Error::io(format!("cannot read local media part: {error}")))?;
         Ok(chunk.into())
     }
 }
@@ -234,7 +235,7 @@ pub(super) async fn md5_hex_async(data: Bytes) -> Result<String, Error> {
     }
     tokio::task::spawn_blocking(move || md5_hex(&data))
         .await
-        .map_err(|error| Error::decode(format!("media hashing task failed: {error}")))
+        .map_err(|error| Error::io(format!("media hashing task failed: {error}")))
 }
 
 pub(super) async fn sha1_hex_async(data: Bytes) -> Result<String, Error> {
@@ -243,7 +244,7 @@ pub(super) async fn sha1_hex_async(data: Bytes) -> Result<String, Error> {
     }
     tokio::task::spawn_blocking(move || sha1_hex(&data))
         .await
-        .map_err(|error| Error::decode(format!("media hashing task failed: {error}")))
+        .map_err(|error| Error::io(format!("media hashing task failed: {error}")))
 }
 
 fn md5_hex(data: &[u8]) -> String {
@@ -304,7 +305,7 @@ impl Client {
     ) -> Result<UploadedMedia, Error> {
         let mut file = tokio::fs::File::open(path)
             .await
-            .map_err(|error| Error::decode(format!("cannot open local media file: {error}")))?;
+            .map_err(|error| Error::io(format!("cannot open local media file: {error}")))?;
         let hashes = MediaHashes::read(&mut file).await?;
         self.upload_open_file_chunked(to, file_type, file_name, &Mutex::new(file), &hashes)
             .await
@@ -333,7 +334,7 @@ impl Client {
     ) -> Result<UploadedMedia, Error> {
         let size = hashes.size;
         if size == 0 {
-            return Err(Error::decode("cannot upload empty media"));
+            return Err(Error::invalid_input("cannot upload empty media"));
         }
         let prepare = self
             .prepare_chunked(to, file_type, file_name, hashes)

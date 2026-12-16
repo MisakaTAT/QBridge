@@ -5,13 +5,13 @@ use crate::{
     error::ActionError,
 };
 use qbridge_ob11::Target;
-use qbridge_qq::{GroupOpenId, MemberOpenId, MuteOp};
+use qbridge_qq::{BlacklistOp, GroupOpenId, MemberOpenId, MuteOp};
 use serde_json::{Map, Value};
 
 pub(super) enum GroupAction {
     Ban(GroupOpenId, MuteOp),
     Kick(GroupOpenId, Vec<MemberOpenId>, bool),
-    Blacklist(GroupOpenId, &'static str, Vec<MemberOpenId>),
+    Blacklist(GroupOpenId, BlacklistOp, Vec<MemberOpenId>),
     AddRequest(GroupOpenId, MemberOpenId, String, bool, String),
     ExecuteStrategy(String),
     DeleteStrategy(String),
@@ -97,9 +97,9 @@ pub(super) async fn prepare(
                 ))
             } else {
                 let operation = if action == "blacklist_add" {
-                    "add"
+                    BlacklistOp::Add
                 } else {
-                    "del"
+                    BlacklistOp::Delete
                 };
                 Ok(GroupAction::Blacklist(group_openid, operation, members))
             }

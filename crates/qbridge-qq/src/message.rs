@@ -491,6 +491,24 @@ pub struct MemberPage {
     pub next_cursor: String,
 }
 
+/// 群成员黑名单操作类型。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub enum BlacklistOp {
+    #[serde(rename = "add")]
+    Add,
+    #[serde(rename = "del")]
+    Delete,
+}
+
+impl BlacklistOp {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Add => "add",
+            Self::Delete => "del",
+        }
+    }
+}
+
 /// 成员禁言操作。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MuteOp {

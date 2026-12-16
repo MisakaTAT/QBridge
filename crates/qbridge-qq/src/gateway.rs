@@ -280,11 +280,11 @@ fn resolve_shards(setting: ShardConfig, recommended: u32) -> Result<Vec<Shard>, 
             let count = recommended.max(1);
             Ok((0..count).map(|id| Shard { id, count }).collect())
         }
-        ShardConfig::Count(0) => Err(Error::decode("gateway shard count must be positive")),
+        ShardConfig::Count(0) => Err(Error::invalid_input("gateway shard count must be positive")),
         ShardConfig::Count(count) => Ok((0..count).map(|id| Shard { id, count }).collect()),
         ShardConfig::Single { id, count } => {
             if count == 0 || id >= count {
-                return Err(Error::decode(
+                return Err(Error::invalid_input(
                     "invalid gateway shard specification: shard id must be smaller than shard count",
                 ));
             }

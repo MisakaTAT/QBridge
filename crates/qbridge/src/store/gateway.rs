@@ -83,22 +83,20 @@ impl Store {
 #[async_trait::async_trait]
 impl SessionStore for Store {
     async fn load(&self, shard_id: u32) -> Result<Option<Session>, qbridge_qq::Error> {
-        self.gateway_session(shard_id).await.map_err(|error| {
-            qbridge_qq::Error::decode(format!("cannot load Gateway session: {error}"))
-        })
+        self.gateway_session(shard_id)
+            .await
+            .map_err(|error| qbridge_qq::Error::io(format!("cannot load Gateway session: {error}")))
     }
 
     async fn save(&self, shard_id: u32, session: &Session) -> Result<(), qbridge_qq::Error> {
         self.save_gateway_session(shard_id, session)
             .await
-            .map_err(|error| {
-                qbridge_qq::Error::decode(format!("cannot save Gateway session: {error}"))
-            })
+            .map_err(|error| qbridge_qq::Error::io(format!("cannot save Gateway session: {error}")))
     }
 
     async fn clear(&self, shard_id: u32) -> Result<(), qbridge_qq::Error> {
         self.clear_gateway_session(shard_id).await.map_err(|error| {
-            qbridge_qq::Error::decode(format!("cannot clear Gateway session: {error}"))
+            qbridge_qq::Error::io(format!("cannot clear Gateway session: {error}"))
         })
     }
 }
