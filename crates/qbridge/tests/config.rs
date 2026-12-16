@@ -1,5 +1,6 @@
 use qbridge::config::{
-    Config, Error, IntentName, LogLevel, LogRotation, MessageFormatConfig, QqSource,
+    Config, Error, IntentName, LogLevel, LogRotation, MessageFormatConfig, ResolvedQqSource,
+    WebhookConfig,
 };
 use qbridge_ob11::MessageFormat;
 use qbridge_qq::{Intents, ShardConfig};
@@ -75,8 +76,13 @@ fn parses_and_resolves_the_transport_sections() {
     let resolved = config.resolve().unwrap();
     assert_eq!(resolved.qq.app_id, "1234");
     assert_eq!(resolved.qq.secret, "literal-secret");
-    assert_eq!(resolved.qq.source, QqSource::Gateway);
-    assert_eq!(resolved.qq.intents, Intents::default());
+    assert_eq!(
+        resolved.qq.source,
+        ResolvedQqSource::Gateway {
+            intents: Intents::default(),
+            shards: ShardConfig::Auto,
+        }
+    );
     assert_eq!(resolved.storage_path.to_str().unwrap(), "data/test.sqlite");
     assert_eq!(resolved.self_id, 10_000);
     assert_eq!(resolved.access_token.as_deref(), Some("ob11-token"));
@@ -115,9 +121,13 @@ secret = "s"
     )
     .unwrap();
     let resolved = config.resolve().unwrap();
-    assert_eq!(resolved.qq.source, QqSource::Gateway);
-    assert_eq!(resolved.qq.intents, Intents::default());
-    assert_eq!(resolved.qq.shards, ShardConfig::Auto);
+    assert_eq!(
+        resolved.qq.source,
+        ResolvedQqSource::Gateway {
+            intents: Intents::default(),
+            shards: ShardConfig::Auto,
+        }
+    );
     assert_eq!(
         resolved.storage_path.to_str().unwrap(),
         "data/qbridge.sqlite"
@@ -514,7 +524,13 @@ cleanup_interval_secs = 30
     .unwrap()
     .resolve()
     .unwrap();
-    assert_eq!(count.qq.shards, ShardConfig::Count(4));
+    assert_eq!(
+        count.qq.source,
+        ResolvedQqSource::Gateway {
+            intents: Intents::default(),
+            shards: ShardConfig::Count(4),
+        }
+    );
     assert_eq!(count.cache.inbound_ttl_secs, 7200);
     assert_eq!(count.cache.sent_ttl_secs, 1800);
     assert_eq!(count.cache.profile_ttl_secs, 1200);
@@ -536,7 +552,38 @@ shards = [2, 4]
     .unwrap()
     .resolve()
     .unwrap();
-    assert_eq!(single.qq.shards, ShardConfig::Single { id: 2, count: 4 });
+    assert_eq!(
+        single.qq.source,
+        ResolvedQqSource::Gateway {
+            intents: Intents::default(),
+            shards: ShardConfig::Single { id: 2, count: 4 },
+        }
+    );
+
+    let webhook = Config::parse(
+        r#"
+self_id = 1
+
+[qq]
+app_id = "1"
+secret = "s"
+source = "webhook"
+
+[qq.webhook]
+bind = "127.0.0.1:8080"
+path = "/qq/webhook"
+"#,
+    )
+    .unwrap()
+    .resolve()
+    .unwrap();
+    assert_eq!(
+        webhook.qq.source,
+        ResolvedQqSource::Webhook(WebhookConfig {
+            bind: "127.0.0.1:8080".parse().unwrap(),
+            path: "/qq/webhook".into(),
+        })
+    );
 
     for invalid in [
         "self_id = 1\n[forward_ws]\n[qq]\napp_id = \"1\"\nsecret = \"s\"\nshards = 0\n",

@@ -1,6 +1,6 @@
 use async_trait::async_trait;
 use qbridge::{
-    app::{self, Endpoints, StartupOptions},
+    app::{self, CustomEndpoints, StartupOptions},
     bridge::Bridge,
     config::Config,
     error::ActionError,
@@ -575,10 +575,10 @@ async fn first_run_init_forces_password_change_starts_without_ob11_then_enables_
     let app_task = tokio::spawn(app::run_with_options(
         config_path.clone(),
         StartupOptions {
-            endpoints: Endpoints {
-                api_base: Some("http://127.0.0.1:9".into()),
-                token_url: Some("http://127.0.0.1:9/token".into()),
-            },
+            endpoints: Some(CustomEndpoints {
+                api_base: "http://127.0.0.1:9".into(),
+                token_url: "http://127.0.0.1:9/token".into(),
+            }),
             web_bind_override: Some(web_addr),
             web_token_override: Some("temp-init-pass".into()),
         },

@@ -279,7 +279,7 @@ fn default_intents() -> Vec<IntentName> {
     ]
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct WebhookConfig {
     pub bind: SocketAddr,
@@ -589,15 +589,21 @@ pub struct ResolvedWeb {
     pub token: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResolvedQqSource {
+    Gateway {
+        intents: Intents,
+        shards: ShardConfig,
+    },
+    Webhook(WebhookConfig),
+}
+
 pub struct ResolvedQq {
     pub app_id: String,
     pub group_member_mentions: bool,
     pub prepend_self_mention_on_group_at: bool,
     pub secret: String,
-    pub source: QqSource,
-    pub intents: Intents,
-    pub shards: ShardConfig,
-    pub webhook: Option<WebhookConfig>,
+    pub source: ResolvedQqSource,
 }
 
 pub struct ResolvedReverseWs {
@@ -803,11 +809,6 @@ impl QqConfig {
                 IntentName::Interaction => Intents::INTERACTION,
             });
         }
-        if self.source == QqSource::Webhook && self.webhook.is_none() {
-            return Err(Error::Invalid(
-                "qq.webhook is required when source is webhook".into(),
-            ));
-        }
         if let Some(webhook) = &self.webhook
             && !qbridge_qq::webhook::is_valid_path(&webhook.path)
         {
@@ -831,15 +832,20 @@ impl QqConfig {
                 ShardConfig::Single { id, count }
             }
         };
+        let source = match self.source {
+            QqSource::Gateway => ResolvedQqSource::Gateway { intents, shards },
+            QqSource::Webhook => {
+                ResolvedQqSource::Webhook(self.webhook.clone().ok_or_else(|| {
+                    Error::Invalid("qq.webhook is required when source is webhook".into())
+                })?)
+            }
+        };
         Ok(ResolvedQq {
             app_id: app_id.to_owned(),
             group_member_mentions: self.group_member_mentions,
             prepend_self_mention_on_group_at: self.prepend_self_mention_on_group_at,
             secret,
-            source: self.source,
-            intents,
-            shards,
-            webhook: self.webhook.clone(),
+            source,
         })
     }
 }

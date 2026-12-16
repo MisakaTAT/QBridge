@@ -244,11 +244,13 @@ fn resolve_healthcheck_target(
     if config.web.enabled {
         return Some(HealthcheckTarget::Web(probe_addr(config.web.bind)));
     }
-    let tcp = config.http_bind.or(config.forward_ws_bind).or_else(|| {
-        (config.qq.source == crate::config::QqSource::Webhook)
-            .then(|| config.qq.webhook.as_ref().map(|webhook| webhook.bind))
-            .flatten()
-    });
+    let tcp = config
+        .http_bind
+        .or(config.forward_ws_bind)
+        .or(match &config.qq.source {
+            crate::config::ResolvedQqSource::Webhook(webhook) => Some(webhook.bind),
+            crate::config::ResolvedQqSource::Gateway { .. } => None,
+        });
     tcp.map(|bind| HealthcheckTarget::Tcp(probe_addr(bind)))
 }
 
@@ -432,6 +434,31 @@ enabled = false
         assert_eq!(
             resolve_healthcheck_target(Some(&reverse_only), default_bind),
             None
+        );
+
+        let webhook_only = Config::parse(
+            r#"
+self_id = 10000
+
+[qq]
+app_id = "1234"
+secret = "secret"
+source = "webhook"
+
+[qq.webhook]
+bind = "0.0.0.0:8081"
+path = "/qq/webhook"
+
+[web]
+enabled = false
+"#,
+        )
+        .unwrap()
+        .resolve()
+        .unwrap();
+        assert_eq!(
+            resolve_healthcheck_target(Some(&webhook_only), default_bind),
+            Some(HealthcheckTarget::Tcp("127.0.0.1:8081".parse().unwrap()))
         );
     }
 

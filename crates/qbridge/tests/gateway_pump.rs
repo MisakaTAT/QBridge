@@ -3,7 +3,7 @@ use axum::{
     routing::{get, post},
 };
 use futures_util::{SinkExt, StreamExt};
-use qbridge::app::{self, Endpoints};
+use qbridge::app::{self, CustomEndpoints};
 use serde_json::{Value, json};
 use std::{sync::Arc, time::Duration};
 use tokio::{
@@ -123,10 +123,10 @@ async fn failed_delivery_write_blocks_checkpoint_and_retries_in_order() {
     let stop = CancellationToken::new();
     let task = tokio::spawn(app::run_until(
         path,
-        Endpoints {
-            api_base: Some(format!("http://{addr}")),
-            token_url: Some(format!("http://{addr}/token")),
-        },
+        Some(CustomEndpoints {
+            api_base: format!("http://{addr}"),
+            token_url: format!("http://{addr}/token"),
+        }),
         stop.clone(),
     ));
     let (mut socket, _) = handshake(&gateway).await;
@@ -306,10 +306,10 @@ queue_capacity = 4
     let stop = CancellationToken::new();
     let task = tokio::spawn(app::run_until(
         config,
-        Endpoints {
-            api_base: Some(format!("http://{addr}")),
-            token_url: Some(format!("http://{addr}/token")),
-        },
+        Some(CustomEndpoints {
+            api_base: format!("http://{addr}"),
+            token_url: format!("http://{addr}/token"),
+        }),
         stop.clone(),
     ));
     let (mut ws, auth) = handshake(&gateway_listener).await;

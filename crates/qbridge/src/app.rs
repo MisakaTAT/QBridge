@@ -25,28 +25,28 @@ pub use health::healthcheck;
 pub type AppError = Box<dyn std::error::Error + Send + Sync>;
 
 /// 测试与私有部署可覆盖 QQ API 地址。
-#[derive(Debug, Clone, Default)]
-pub struct Endpoints {
-    pub api_base: Option<String>,
-    pub token_url: Option<String>,
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CustomEndpoints {
+    pub api_base: String,
+    pub token_url: String,
 }
 
 /// 启动选项（测试可覆盖 Web 监听地址与初始密码，避免污染进程环境变量）。
 #[derive(Debug, Clone, Default)]
 pub struct StartupOptions {
-    pub endpoints: Endpoints,
+    pub endpoints: Option<CustomEndpoints>,
     pub web_bind_override: Option<SocketAddr>,
     pub web_token_override: Option<String>,
 }
 
 /// 加载配置并运行，直到收到退出信号。配置文件缺失或无效时自动进入 Web 初始化模式。
 pub async fn run(config_path: PathBuf) -> Result<(), AppError> {
-    run_with_endpoints(config_path, Endpoints::default()).await
+    run_with_endpoints(config_path, None).await
 }
 
 pub async fn run_with_endpoints(
     config_path: PathBuf,
-    endpoints: Endpoints,
+    endpoints: Option<CustomEndpoints>,
 ) -> Result<(), AppError> {
     run_with_options(
         config_path,
@@ -62,7 +62,7 @@ pub async fn run_with_endpoints(
 /// 可由调用方取消的运行入口，用于端到端测试或嵌入其它运行时。
 pub async fn run_until(
     config_path: PathBuf,
-    endpoints: Endpoints,
+    endpoints: Option<CustomEndpoints>,
     stop: CancellationToken,
 ) -> Result<(), AppError> {
     run_with_options(
@@ -159,7 +159,7 @@ async fn run_inner(
 
                 match runtime::run(
                     &config,
-                    &options.endpoints,
+                    options.endpoints.as_ref(),
                     stop.as_ref(),
                     &web_manager,
                     &mut reload_rx,

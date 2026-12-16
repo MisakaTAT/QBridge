@@ -1,13 +1,14 @@
 //! 桥接服务的启动、任务管理与停机。
 
 use super::{
-    AppError, Endpoints, Outcome, pump, pump::EventSource, shutdown_signal, wait_for_stop,
+    AppError, CustomEndpoints, Outcome, pump, pump::EventSource, shutdown_signal, wait_for_stop,
     web_manager::WebManager,
 };
 use crate::{
     bridge::{Bridge, CachePolicy},
     config::{
-        QqSource, ResolvedCache, ResolvedConfig, ResolvedHttpPost, ResolvedLimits, ResolvedQq,
+        ResolvedCache, ResolvedConfig, ResolvedHttpPost, ResolvedLimits, ResolvedQq,
+        ResolvedQqSource,
     },
     error::ActionError,
     management::RuntimeState,
@@ -20,7 +21,9 @@ use crate::{
 };
 use async_trait::async_trait;
 use qbridge_ob11::{Action, Call, event::LifecycleType};
-use qbridge_qq::{Client, GatewayConfig, Webhook, WebhookConfig, webhook::WebhookListener};
+use qbridge_qq::{
+    Client, GatewayConfig, Intents, ShardConfig, Webhook, WebhookConfig, webhook::WebhookListener,
+};
 use serde_json::Value;
 use std::{io, sync::Arc, time::Duration};
 use tokio::{net::TcpListener, sync::mpsc, task::JoinSet};
@@ -28,7 +31,7 @@ use tokio_util::sync::CancellationToken;
 
 pub(super) async fn run(
     config: &ResolvedConfig,
-    endpoints: &Endpoints,
+    endpoints: Option<&CustomEndpoints>,
     stop: Option<&CancellationToken>,
     web_manager: &WebManager,
     web_reload_rx: &mut mpsc::Receiver<u64>,
@@ -57,7 +60,7 @@ struct Runtime {
 impl Runtime {
     async fn start(
         config: &ResolvedConfig,
-        endpoints: &Endpoints,
+        endpoints: Option<&CustomEndpoints>,
         web_manager: &WebManager,
     ) -> Result<Self, AppError> {
         let store = Store::open_with_identity(
@@ -66,33 +69,37 @@ impl Runtime {
             config.identity.clone(),
         )
         .inspect_err(|error| tracing::error!(path = %config.storage_path.display(), reason = %error, "could not open bridge database"))?;
-        let qq = Arc::new(match (&endpoints.api_base, &endpoints.token_url) {
-            (Some(api_base), Some(token_url)) => {
-                Client::with_endpoints(&config.qq.app_id, &config.qq.secret, api_base, token_url)?
-            }
-            (None, None) => Client::new(&config.qq.app_id, &config.qq.secret)?,
-            _ => return Err(io::Error::other("both endpoint overrides are required").into()),
+        let qq = Arc::new(match endpoints {
+            Some(custom) => Client::with_endpoints(
+                &config.qq.app_id,
+                &config.qq.secret,
+                &custom.api_base,
+                &custom.token_url,
+            )?,
+            None => Client::new(&config.qq.app_id, &config.qq.secret)?,
         });
         let listeners = bind_listeners(config).await?;
-        let webhook = bind_webhook(&config.qq, &config.limits, &store).await?;
+        let bound_source = prepare_source(&config.qq, &config.limits, &store).await?;
         // 先检查端口和映射，再启动事件接收与消息上报，避免启动失败时仍发送积压消息。
         // 在面板切换到运行状态前持有写锁，防止面板在此期间修改已读取的映射文件。
         let guard = web_manager.lock_config_write().await;
         LiveMappings::new(&store, Some(&config.mapping_file), config.self_id)
             .apply_file()
             .await?;
-        let source = match webhook {
-            Some((listener, inbox)) => EventSource::Webhook(listener.start(), inbox),
-            None => EventSource::Gateway(qbridge_qq::gateway::connect(
-                qq.clone(),
-                GatewayConfig {
-                    intents: config.qq.intents,
-                    shard: config.qq.shards,
-                    event_capacity: config.limits.queue_capacity,
-                    ..GatewayConfig::default()
-                },
-                Arc::new(store.clone()),
-            )),
+        let source = match bound_source {
+            BoundSource::Webhook(listener, inbox) => EventSource::Webhook(listener.start(), inbox),
+            BoundSource::Gateway { intents, shards } => {
+                EventSource::Gateway(qbridge_qq::gateway::connect(
+                    qq.clone(),
+                    GatewayConfig {
+                        intents,
+                        shard: shards,
+                        event_capacity: config.limits.queue_capacity,
+                        ..GatewayConfig::default()
+                    },
+                    Arc::new(store.clone()),
+                ))
+            }
         };
         let online = source.online();
         let bridge = Arc::new(
@@ -359,18 +366,25 @@ async fn bind_listeners(config: &ResolvedConfig) -> io::Result<Vec<(TcpListener,
     Ok(listeners)
 }
 
-async fn bind_webhook(
+enum BoundSource {
+    Gateway {
+        intents: Intents,
+        shards: ShardConfig,
+    },
+    Webhook(WebhookListener, InboxReader),
+}
+
+async fn prepare_source(
     qq_config: &ResolvedQq,
     limits: &ResolvedLimits,
     store: &Store,
-) -> Result<Option<(WebhookListener, InboxReader)>, AppError> {
-    match qq_config.source {
-        QqSource::Gateway => Ok(None),
-        QqSource::Webhook => {
-            let webhook = qq_config
-                .webhook
-                .as_ref()
-                .ok_or_else(|| io::Error::other("webhook source requires qq.webhook"))?;
+) -> Result<BoundSource, AppError> {
+    match &qq_config.source {
+        ResolvedQqSource::Gateway { intents, shards } => Ok(BoundSource::Gateway {
+            intents: *intents,
+            shards: *shards,
+        }),
+        ResolvedQqSource::Webhook(webhook) => {
             let inbox = Inbox::new(store.clone(), limits.queue_capacity);
             let listener = Webhook::new(&qq_config.secret)?
                 .bind_with_inbox(
@@ -381,7 +395,7 @@ async fn bind_webhook(
                     inbox.clone(),
                 )
                 .await?;
-            Ok(Some((listener, inbox.reader())))
+            Ok(BoundSource::Webhook(listener, inbox.reader()))
         }
     }
 }
@@ -534,9 +548,9 @@ bind = "{http}"
         .unwrap()
         .resolve()
         .unwrap();
-        let endpoints = Endpoints {
-            api_base: Some("http://127.0.0.1:9".into()),
-            token_url: Some("http://127.0.0.1:9/token".into()),
+        let endpoints = CustomEndpoints {
+            api_base: "http://127.0.0.1:9".into(),
+            token_url: "http://127.0.0.1:9/token".into(),
         };
         let (reload_tx, _reload_rx) = mpsc::channel(1);
         let web_manager =
@@ -544,7 +558,7 @@ bind = "{http}"
         std::fs::write(&mappings, "[invalid TOML").unwrap();
         drop((http_reservation, webhook_reservation));
 
-        let error = Runtime::start(&config, &endpoints, &web_manager)
+        let error = Runtime::start(&config, Some(&endpoints), &web_manager)
             .await
             .err()
             .expect("invalid mappings should prevent startup");
@@ -554,7 +568,7 @@ bind = "{http}"
         ));
         std::fs::remove_file(mappings).unwrap();
 
-        let runtime = Runtime::start(&config, &endpoints, &web_manager)
+        let runtime = Runtime::start(&config, Some(&endpoints), &web_manager)
             .await
             .unwrap();
         runtime.stop().await;

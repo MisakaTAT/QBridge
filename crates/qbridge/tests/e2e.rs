@@ -3,7 +3,7 @@ mod common;
 use axum::{Router, body::Bytes, extract::State, http::StatusCode, routing::any};
 use common::*;
 use ed25519_dalek::{Signer, SigningKey};
-use qbridge::app::{self, Endpoints};
+use qbridge::app::{self, CustomEndpoints};
 use reqwest::{
     Client,
     header::{HeaderMap, HeaderValue},
@@ -128,10 +128,10 @@ url = "{qq}/events"
     let stop = CancellationToken::new();
     let task = tokio::spawn(app::run_until(
         config,
-        Endpoints {
-            token_url: Some(format!("{qq}/token")),
-            api_base: Some(qq),
-        },
+        Some(CustomEndpoints {
+            token_url: format!("{qq}/token"),
+            api_base: qq,
+        }),
         stop.clone(),
     ));
     let deadline = Duration::from_secs(5);
@@ -312,11 +312,7 @@ url = "http://{post_address}/"
     );
     std::fs::write(&config_path, config).unwrap();
     let cancel = CancellationToken::new();
-    let mut app_task = tokio::spawn(app::run_until(
-        config_path.clone(),
-        Endpoints::default(),
-        cancel.clone(),
-    ));
+    let mut app_task = tokio::spawn(app::run_until(config_path.clone(), None, cancel.clone()));
     let lifecycle = async {
         loop {
             if receiver
@@ -373,10 +369,10 @@ async fn webhook_ack_requires_durable_write_and_pending_events_replay_after_rest
     let start = |stop| {
         tokio::spawn(app::run_until(
             path.clone(),
-            Endpoints {
-                api_base: Some(qq.base.clone()),
-                token_url: Some(format!("{}/token", qq.base)),
-            },
+            Some(CustomEndpoints {
+                api_base: qq.base.clone(),
+                token_url: format!("{}/token", qq.base),
+            }),
             stop,
         ))
     };
@@ -487,10 +483,10 @@ async fn pending_post_survives_restart_and_replies_to_the_original_peer() {
     );
     qq.fake
         .respond_to("/v2/users/ORIGINAL/messages", 200, json!({"id": "OUT"}));
-    let endpoints = Endpoints {
-        api_base: Some(qq.base.clone()),
-        token_url: Some(format!("{}/token", qq.base)),
-    };
+    let endpoints = Some(CustomEndpoints {
+        api_base: qq.base.clone(),
+        token_url: format!("{}/token", qq.base),
+    });
     let dir = tempfile::tempdir().unwrap();
     let config_path = dir.path().join("qbridge.toml");
     let mappings_path = dir.path().join("mappings.toml");
@@ -702,10 +698,10 @@ rate_limit_ms = 10
     );
     std::fs::write(&config_path, &config).unwrap();
 
-    let endpoints = Endpoints {
-        api_base: Some(qq.base.clone()),
-        token_url: Some(format!("{}/token", qq.base)),
-    };
+    let endpoints = Some(CustomEndpoints {
+        api_base: qq.base.clone(),
+        token_url: format!("{}/token", qq.base),
+    });
     let cancel = CancellationToken::new();
     let app_task = tokio::spawn(app::run_until(
         config_path.clone(),
@@ -1126,10 +1122,10 @@ rate_limit_ms = 10
     );
     std::fs::write(&config_path, &config).unwrap();
 
-    let endpoints = Endpoints {
-        api_base: Some(qq.base.clone()),
-        token_url: Some(format!("{}/token", qq.base)),
-    };
+    let endpoints = Some(CustomEndpoints {
+        api_base: qq.base.clone(),
+        token_url: format!("{}/token", qq.base),
+    });
     let http = Client::new();
     let api_url = format!("http://{http_address}");
 
