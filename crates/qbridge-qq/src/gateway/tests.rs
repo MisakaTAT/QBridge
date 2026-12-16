@@ -158,19 +158,19 @@ async fn gateway_attempt(url: url::Url) -> String {
     let client =
         Client::with_endpoints("app", "dummy", "http://localhost", "http://localhost/token")
             .unwrap();
-    let result = run_once(
-        &client,
-        &GatewayConfig::default(),
+    let mut runner = ShardRunner {
+        client: Arc::new(client),
+        config: GatewayConfig::default(),
         shard,
-        Some(url),
-        &checkpoint,
-        &CancellationToken::new(),
-        &out,
-        &Arc::new(OnlineTracker::new(Arc::default())),
-        &IdentifyLimiter::new(1, Duration::ZERO),
-        &mut None,
-    )
-    .await;
+        initial_url: Some(url),
+        checkpoint,
+        cancel: CancellationToken::new(),
+        out,
+        tracker: Arc::new(OnlineTracker::new(Arc::default())),
+        limiter: Arc::new(IdentifyLimiter::new(1, Duration::ZERO)),
+        session: None,
+    };
+    let result = runner.run_once().await;
     let Err(Failure::Reconnect { reason, .. }) = result else {
         panic!("expected reconnect")
     };
@@ -191,6 +191,108 @@ async fn handshake_rejection_preserves_http_status_without_peer_content() {
         reason.contains("handshake") && reason.contains("403") && !reason.contains("sensitive"),
         "{reason}"
     );
+}
+
+#[tokio::test]
+async fn shard_connection_handles_dispatch_heartbeat_and_session_reset() {
+    use super::*;
+    use tokio_tungstenite::tungstenite::protocol::{CloseFrame, frame::coding::CloseCode};
+
+    let client = Arc::new(
+        Client::with_endpoints("1", "secret", "http://127.0.0.1:9", "http://127.0.0.1:9").unwrap(),
+    );
+    let shard = Shard { id: 0, count: 1 };
+    let (out, mut out_rx) = mpsc::channel(8);
+    let mut runner = ShardRunner {
+        client,
+        config: GatewayConfig::default(),
+        shard,
+        initial_url: None,
+        checkpoint: Arc::new(CheckpointWriter::new(Arc::new(NoopSessionStore), shard)),
+        cancel: CancellationToken::new(),
+        out,
+        tracker: Arc::new(OnlineTracker::new(Arc::default())),
+        limiter: Arc::new(IdentifyLimiter::new(1, Duration::ZERO)),
+        session: None,
+    };
+    let (control_tx, mut control_rx) = mpsc::channel(8);
+    let writer = tokio::spawn(async { Ok(()) });
+    let (fail_tx, _fail_rx) = mpsc::channel(1);
+    let deadline = tokio::time::sleep(Duration::from_secs(10));
+    tokio::pin!(deadline);
+
+    let mut conn = ShardConnection::new(&mut runner, control_tx, writer, fail_tx);
+    conn.ack_pending.store(true, Ordering::Release);
+    assert!(matches!(
+        conn.handle_text_frame(r#"{"op":11}"#, deadline.as_mut())
+            .await
+            .unwrap(),
+        LoopAction::Continue
+    ));
+    assert!(!conn.ack_pending.load(Ordering::Acquire));
+
+    assert!(matches!(
+        conn.handle_text_frame(
+            r#"{"op":0,"s":1,"t":"READY","d":{"session_id":"S1"}}"#,
+            deadline.as_mut()
+        )
+        .await
+        .unwrap(),
+        LoopAction::Continue
+    ));
+    assert!(conn.ready);
+    assert_eq!(
+        conn.runner.session.as_ref().map(|s| s.session_id.as_str()),
+        Some("S1")
+    );
+    assert!(out_rx.try_recv().is_ok());
+
+    // Duplicate sequence <= 1 is ignored.
+    assert!(matches!(
+        conn.handle_text_frame(
+            r#"{"op":0,"s":1,"t":"FRIEND_ADD","d":{"openid":"U1"}}"#,
+            deadline.as_mut()
+        )
+        .await
+        .unwrap(),
+        LoopAction::Continue
+    ));
+    assert!(out_rx.try_recv().is_err());
+
+    // op=1 triggers immediate heartbeat with latest seq.
+    assert!(matches!(
+        conn.handle_text_frame(r#"{"op":1}"#, deadline.as_mut())
+            .await
+            .unwrap(),
+        LoopAction::Continue
+    ));
+    let Some(Control::Text(hb)) = control_rx.recv().await else {
+        panic!("expected heartbeat frame");
+    };
+    assert_eq!(
+        serde_json::from_str::<Value>(&hb).unwrap(),
+        json!({"op": 1, "d": 1})
+    );
+
+    // op=9 clears session and requests reconnect with ready=false.
+    let err = conn
+        .handle_text_frame(r#"{"op":9}"#, deadline.as_mut())
+        .await
+        .err()
+        .unwrap();
+    assert!(matches!(err, Failure::Reconnect { ready: false, .. }));
+    assert!(conn.runner.session.is_none());
+    assert_eq!(conn.sequence.load(Ordering::Acquire), 0);
+
+    // Fatal close code produces Failure::Fatal.
+    let fatal = conn
+        .handle_close(Some(CloseFrame {
+            code: CloseCode::from(4004),
+            reason: "auth failed".into(),
+        }))
+        .await;
+    assert!(matches!(fatal, Failure::Fatal(Error::Auth(_))));
+    conn.shutdown();
 }
 
 #[tokio::test]

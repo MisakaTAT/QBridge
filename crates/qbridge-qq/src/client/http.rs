@@ -66,6 +66,49 @@ impl Client {
         .await
     }
 
+    /// 发起 GET 请求；若使用的是缓存令牌且触发认证失败，自动刷新令牌后重试一次。
+    pub(super) async fn request_retry_cached_auth<T: DeserializeOwned>(
+        &self,
+        method: Method,
+        route: &str,
+    ) -> Result<T, Error> {
+        let started = Instant::now();
+        let span = tracing::debug_span!(
+            "qq_api",
+            method = %method,
+            route,
+            http_status = tracing::field::Empty
+        );
+        async move {
+            let (token, from_cache) = self.access_token_with_cache_status().await?;
+            let result = match self
+                .execute_with_token::<T, ()>(method.clone(), route, &[], &[], None, &token)
+                .await
+            {
+                Err(Error::Auth(_)) if from_cache => {
+                    let fresh = self.access_token().await?;
+                    self.execute_with_token::<T, ()>(method, route, &[], &[], None, &fresh)
+                        .await
+                }
+                other => other,
+            };
+            match &result {
+                Ok(_) => tracing::debug!(
+                    elapsed_ms = started.elapsed().as_millis() as u64,
+                    "QQ API request completed"
+                ),
+                Err(error) => tracing::debug!(
+                    elapsed_ms = started.elapsed().as_millis() as u64,
+                    reason = %error.log_detail(),
+                    "QQ API request failed"
+                ),
+            }
+            result
+        }
+        .instrument(span)
+        .await
+    }
+
     async fn execute_request<T: DeserializeOwned, B: Serialize + ?Sized>(
         &self,
         method: Method,
@@ -74,12 +117,25 @@ impl Client {
         query: &[(&str, &str)],
         body: Option<&B>,
     ) -> Result<T, Error> {
+        let token = self.access_token().await?;
+        self.execute_with_token(method, route, path_args, query, body, &token)
+            .await
+    }
+
+    async fn execute_with_token<T: DeserializeOwned, B: Serialize + ?Sized>(
+        &self,
+        method: Method,
+        route: &str,
+        path_args: &[&str],
+        query: &[(&str, &str)],
+        body: Option<&B>,
+        token: &str,
+    ) -> Result<T, Error> {
         let path = fill_route(route, path_args)?;
         let url = self
             .base
             .join(&path)
             .map_err(|error| Error::decode(format!("cannot build API URL: {error}")))?;
-        let token = self.access_token().await?;
         let mut request = self
             .http
             .request(method, url)
@@ -102,7 +158,7 @@ impl Client {
             parse_response_body(&bytes, status)
         };
         if status == reqwest::StatusCode::UNAUTHORIZED {
-            self.invalidate_token(&token).await;
+            self.invalidate_token(token).await;
             let (code, message, trace_id) = error_body(parsed, header_trace_id);
             return Err(Error::auth(format_auth_detail(
                 status.as_u16(),
@@ -123,7 +179,7 @@ impl Client {
                     trace_id,
                 });
             }
-            self.invalidate_token(&token).await;
+            self.invalidate_token(token).await;
             return Err(Error::auth(format_auth_detail(
                 status.as_u16(),
                 code,
@@ -149,7 +205,7 @@ impl Client {
             && code != 0
         {
             if token_invalid(code) {
-                self.invalidate_token(&token).await;
+                self.invalidate_token(token).await;
             }
             return Err(Error::Api {
                 http_status: status.as_u16(),

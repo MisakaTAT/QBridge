@@ -376,7 +376,7 @@ impl Client {
 
     /// 获取 Gateway WebSocket 地址。
     pub async fn gateway_url(&self) -> Result<String, Error> {
-        let response: GatewayUrl = self.request(Method::GET, GATEWAY, &[], &[], None).await?;
+        let response: GatewayUrl = self.request_retry_cached_auth(Method::GET, GATEWAY).await?;
         if response.url.is_empty() {
             return Err(Error::decode("gateway response omitted url"));
         }
@@ -386,7 +386,7 @@ impl Client {
     /// 获取带分片建议与启动限额的 Gateway 信息。
     pub async fn gateway_bot(&self) -> Result<GatewayBot, Error> {
         let response: GatewayBot = self
-            .request(Method::GET, GATEWAY_BOT, &[], &[], None)
+            .request_retry_cached_auth(Method::GET, GATEWAY_BOT)
             .await?;
         if response.url.is_empty() {
             return Err(Error::decode("gateway/bot response omitted url"));

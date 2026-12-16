@@ -41,11 +41,16 @@ fn deserialize_seconds<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Res
 impl Client {
     /// 获取 access token，临近过期时自动刷新。
     pub async fn access_token(&self) -> Result<String, Error> {
+        Ok(self.access_token_with_cache_status().await?.0)
+    }
+
+    /// 返回 `(token, from_cache)`，便于调用方在缓存令牌失效时精确重试一次。
+    pub(super) async fn access_token_with_cache_status(&self) -> Result<(String, bool), Error> {
         let mut cached = self.token.lock().await;
         if let Some(token) = cached.as_ref()
             && token.deadline > Instant::now()
         {
-            return Ok(token.value.clone());
+            return Ok((token.value.clone(), true));
         }
         let (value, expires_in) = self.fetch_token().await.map_err(|error| match error {
             Error::Auth(detail) => Error::auth(format!("getAppAccessToken {detail}")),
@@ -60,7 +65,7 @@ impl Client {
             value: value.clone(),
             deadline,
         });
-        Ok(value)
+        Ok((value, false))
     }
 
     async fn fetch_token(&self) -> Result<(String, u64), Error> {
@@ -134,14 +139,6 @@ impl Client {
             "QQ access token refreshed"
         );
         Ok((response.access_token, response.expires_in))
-    }
-
-    pub(crate) async fn has_cached_token(&self) -> bool {
-        self.token
-            .lock()
-            .await
-            .as_ref()
-            .is_some_and(|token| token.deadline > Instant::now())
     }
 
     pub(super) async fn invalidate_token(&self, failed_token: &str) {
