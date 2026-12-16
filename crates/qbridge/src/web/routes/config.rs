@@ -6,7 +6,7 @@ use super::super::{
     dto::ConfigDto,
     reload_pending,
 };
-use crate::config::{Config, ConfigController, Error as ConfigError, ResolvedConfig};
+use crate::config::{Config, Error as ConfigError, ResolvedConfig};
 use axum::{
     Json,
     extract::State,
@@ -61,8 +61,9 @@ async fn build_and_validate_config(
     let config = dto
         .into_config(existing.as_ref(), session_token)
         .map_err(invalid)?;
-    let resolved =
-        ConfigController::validate(&config).map_err(|error| invalid(error.to_string()))?;
+    let resolved = config
+        .validate_with_mappings()
+        .map_err(|error| invalid(error.to_string()))?;
     Ok((config, resolved))
 }
 

@@ -241,7 +241,7 @@ impl ActionIds {
 
 impl Hub {
     pub fn new(handler: Arc<dyn Handler>, options: HubOptions) -> Arc<Self> {
-        Self::build(handler, options, None)
+        Self::build(handler, options, None, CancellationToken::new())
     }
 
     pub(crate) fn with_outbox(
@@ -249,8 +249,9 @@ impl Hub {
         options: HubOptions,
         outbox: Option<Arc<dyn OutboxStore>>,
         websocket: bool,
+        cancel: CancellationToken,
     ) -> Arc<Self> {
-        let hub = Self::build(handler, options, outbox);
+        let hub = Self::build(handler, options, outbox, cancel);
         if websocket {
             hub.spawn_websocket_delivery();
         }
@@ -261,6 +262,7 @@ impl Hub {
         handler: Arc<dyn Handler>,
         options: HubOptions,
         outbox: Option<Arc<dyn OutboxStore>>,
+        cancel: CancellationToken,
     ) -> Arc<Self> {
         let capacity = options.queue_capacity.max(1);
         let events_capacity = capacity.max(16);
@@ -301,7 +303,7 @@ impl Hub {
             outbox,
             async_tx,
             rate_tx,
-            cancel: CancellationToken::new(),
+            cancel,
             tasks: TaskTracker::new(),
             shutting_down: AtomicBool::new(false),
             next_request: AtomicU64::new(1),
@@ -454,7 +456,7 @@ impl Hub {
     }
 
     pub(crate) fn is_shutting_down(&self) -> bool {
-        self.shutting_down.load(Ordering::Acquire)
+        self.shutting_down.load(Ordering::Acquire) || self.cancel.is_cancelled()
     }
 
     /// 序列化一次，字符串广播给 WS，JSON 同时进入每个 POST 队列。
@@ -1033,6 +1035,7 @@ mod tests {
             },
             Some(outbox.clone()),
             true,
+            CancellationToken::new(),
         );
         let mut events = hub.subscribe();
         tokio::time::timeout(deadline, outbox.read_empty.notified())
@@ -1126,6 +1129,7 @@ mod tests {
             },
             Some(outbox.clone()),
             true,
+            CancellationToken::new(),
         );
         assert!(
             crate::bridge::events::translate_with_outbox(

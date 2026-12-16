@@ -124,13 +124,10 @@ async fn run_inner(
             Ok(config) => {
                 let web_enabled = config.web.enabled;
                 if web_enabled {
-                    let mut web_cfg = config.web.clone();
-                    if let Some(bind) = web_manager.bind_override() {
-                        web_cfg.bind = bind;
-                    }
+                    let web_cfg = config.web.clone();
                     if let Err(error) = web_manager
                         .ensure(
-                            Some(web_cfg.clone()),
+                            web_cfg.clone(),
                             false,
                             RuntimeState::Setup { last_error: None },
                         )
@@ -169,6 +166,9 @@ async fn run_inner(
                     Ok(Outcome::Stop) => break Ok(()),
                     Ok(Outcome::Restart(delay)) => {
                         last_error = None;
+                        web_manager
+                            .set_runtime(RuntimeState::Setup { last_error: None })
+                            .await;
                         tracing::info!(delay_ms = delay, "restarting QBridge in process");
                         if sleep_or_stop(
                             Duration::from_millis(delay),
@@ -217,17 +217,14 @@ async fn run_inner(
                         "configuration file not found; starting Web initialization mode"
                     );
                 }
-                let bind = web_manager
-                    .bind_override()
-                    .unwrap_or_else(crate::config::default_web_bind);
                 let setup_web = ResolvedWeb {
                     enabled: true,
-                    bind,
+                    bind: crate::config::default_web_bind(),
                     token: None,
                 };
                 if let Err(error) = web_manager
                     .ensure(
-                        Some(setup_web),
+                        setup_web,
                         init_mode,
                         RuntimeState::Setup {
                             last_error: setup_error.or(last_error.take()),
@@ -260,7 +257,9 @@ fn load_resolved(config_path: &Path) -> Result<ResolvedConfig, ConfigLoadError> 
         Ok(None) => return Err(ConfigLoadError::Missing),
         Err(error) => return Err(ConfigLoadError::Other(error.to_string())),
     };
-    ConfigController::validate(&config).map_err(|error| ConfigLoadError::Other(error.to_string()))
+    config
+        .resolve()
+        .map_err(|error| ConfigLoadError::Other(error.to_string()))
 }
 
 async fn wait_for_reload_or_stop(
@@ -375,5 +374,26 @@ mod tests {
             stopper.cancel();
         });
         assert!(wait_for_reload_or_stop(&mut reload_rx, Some(&stop)).await);
+    }
+
+    #[test]
+    fn load_resolved_defers_mapping_file_validation_to_runtime() {
+        let dir = tempfile::tempdir().unwrap();
+        let mappings = dir.path().join("mappings.toml");
+        std::fs::write(&mappings, "[invalid toml").unwrap();
+        let config_path = dir.path().join("qbridge.toml");
+        std::fs::write(
+            &config_path,
+            format!(
+                "self_id = 10000\n[qq]\napp_id = \"1\"\nsecret = \"s\"\n[identity]\nmapping_file = {:?}\n[web]\nbind = \"127.0.0.1:5799\"\n",
+                mappings
+            ),
+        )
+        .unwrap();
+
+        let resolved = load_resolved(&config_path).unwrap_or_else(|_| panic!("expected Ok"));
+        assert_eq!(resolved.web.bind, "127.0.0.1:5799".parse().unwrap());
+        let config = crate::config::Config::load(&config_path).unwrap();
+        assert!(config.validate_with_mappings().is_err());
     }
 }

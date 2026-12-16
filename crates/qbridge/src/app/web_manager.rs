@@ -1,6 +1,6 @@
 //! Web 管理面板生命周期管理：安全切换监听地址、保留旧监听恢复能力与配置写锁协调。
 
-use super::AppError;
+use super::{AppError, health::loopback_addr};
 use crate::{
     config::{ConfigController, ResolvedWeb},
     logging::Logging,
@@ -9,7 +9,7 @@ use crate::{
 };
 use std::{
     io::{self, IsTerminal},
-    net::{Ipv4Addr, Ipv6Addr, SocketAddr},
+    net::SocketAddr,
     path::PathBuf,
     time::Duration,
 };
@@ -61,24 +61,19 @@ impl WebManager {
         })
     }
 
-    pub(super) fn bind_override(&self) -> Option<SocketAddr> {
-        self.bind_override
-    }
-
     pub(super) async fn lock_config_write(&self) -> MutexGuard<'_, ()> {
         self.config.lock().await
     }
 
     pub(super) async fn ensure(
         &mut self,
-        desired: Option<ResolvedWeb>,
+        mut web_cfg: ResolvedWeb,
         init_mode: bool,
         runtime: RuntimeState,
     ) -> Result<(), AppError> {
-        let Some(web_cfg) = desired else {
-            self.stop().await;
-            return Ok(());
-        };
+        if let Some(bind) = self.bind_override {
+            web_cfg.bind = bind;
+        }
         let (configured_token, auto_generated) = if let Some(token) = web_cfg.token {
             (Some(token), false)
         } else if let Some(token) = &self.token_override {
@@ -171,19 +166,18 @@ impl WebManager {
             prev_persist.unwrap_or(init_mode)
         };
         let mode = if init_mode {
-            "First-run setup"
+            BannerMode::FirstRunSetup
         } else if matches!(
             &runtime,
             RuntimeState::Setup {
                 last_error: Some(_)
             }
         ) {
-            "Recovery"
+            BannerMode::Recovery
         } else {
-            "Management"
+            BannerMode::Management
         };
-        let generated_password =
-            (auto_generated && token == self.fallback_token).then_some(token.as_str());
+        let generated_password = using_generated.then_some(token.as_str());
         let styled = io::stdout().is_terminal()
             && std::env::var_os("NO_COLOR").is_none()
             && std::env::var_os("TERM").as_deref() != Some(std::ffi::OsStr::new("dumb"));
@@ -269,9 +263,26 @@ impl WebManager {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BannerMode {
+    FirstRunSetup,
+    Recovery,
+    Management,
+}
+
+impl BannerMode {
+    fn label(self) -> &'static str {
+        match self {
+            Self::FirstRunSetup => "FIRST-RUN SETUP",
+            Self::Recovery => "RECOVERY",
+            Self::Management => "MANAGEMENT",
+        }
+    }
+}
+
 fn web_banner(
     bind: SocketAddr,
-    mode: &str,
+    mode: BannerMode,
     generated_password: Option<&str>,
     must_change_password: bool,
     styled: bool,
@@ -282,33 +293,26 @@ fn web_banner(
 \___\_\/____/_/ /_/\_,_/\_, /\__/
                        /___/";
 
-    let address = match bind {
-        SocketAddr::V4(address) if address.ip().is_unspecified() => {
-            SocketAddr::from((Ipv4Addr::LOCALHOST, address.port()))
-        }
-        SocketAddr::V6(address) if address.ip().is_unspecified() => {
-            SocketAddr::from((Ipv6Addr::LOCALHOST, address.port()))
-        }
-        _ => bind,
-    };
+    let address = loopback_addr(bind);
     let ansi = |code: &'static str| if styled { code } else { "" };
     let dim = ansi("\x1b[2m");
     let accent = ansi("\x1b[1;36m");
     let highlight = ansi("\x1b[1;33m");
     let reset = ansi("\x1b[0m");
-    let mode_color = if mode == "Management" {
-        accent
-    } else {
-        highlight
+    let mode_color = match mode {
+        BannerMode::Management => accent,
+        BannerMode::FirstRunSetup | BannerMode::Recovery => highlight,
     };
-    let mode = mode.to_ascii_uppercase();
+    let mode_label = mode.label();
     let version = crate::VERSION;
     let width = 60_usize;
-    let gap = width.saturating_sub(1 + version.len() + mode.len()).max(2);
+    let gap = width
+        .saturating_sub(1 + version.len() + mode_label.len())
+        .max(2);
     let divider = if styled { "─" } else { "-" }.repeat(width);
     let wordmark = WORDMARK.replace('\n', "\n  ");
     let mut banner = format!(
-        "  {accent}{wordmark}{reset}\n\n  {dim}v{version}{reset}{:gap$}{mode_color}{mode}{reset}\n  {dim}{divider}{reset}",
+        "  {accent}{wordmark}{reset}\n\n  {dim}v{version}{reset}{:gap$}{mode_color}{mode_label}{reset}\n  {dim}{divider}{reset}",
         ""
     );
     let mut row = |label: &str, value: &str| {
@@ -343,7 +347,7 @@ mod tests {
     fn banner_shows_local_access_for_wildcard_listeners() {
         let ipv4 = web_banner(
             "0.0.0.0:5780".parse().unwrap(),
-            "First-run setup",
+            BannerMode::FirstRunSetup,
             Some("generated-password"),
             true,
             false,
@@ -360,7 +364,13 @@ mod tests {
         );
         assert!(!ipv4.contains('\x1b'));
 
-        let ipv6 = web_banner("[::]:5780".parse().unwrap(), "Recovery", None, false, true);
+        let ipv6 = web_banner(
+            "[::]:5780".parse().unwrap(),
+            BannerMode::Recovery,
+            None,
+            false,
+            true,
+        );
         assert!(ipv6.contains("http://[::1]:5780"));
         assert!(ipv6.contains("[::]:5780"));
         assert!(ipv6.contains("Use your configured or existing password"));
@@ -377,12 +387,10 @@ mod tests {
         let unassigned = "127.0.0.1:0".parse().unwrap();
         let occupied = TcpListener::bind(unassigned).await.unwrap();
         let blocked_address = occupied.local_addr().unwrap();
-        let config = |bind| {
-            Some(ResolvedWeb {
-                enabled: true,
-                bind,
-                token: Some("test-password".into()),
-            })
+        let config = |bind| ResolvedWeb {
+            enabled: true,
+            bind,
+            token: Some("test-password".into()),
         };
         let setup = || RuntimeState::Setup { last_error: None };
         manager
@@ -438,11 +446,11 @@ mod tests {
         let unassigned = "127.0.0.1:0".parse().unwrap();
         manager
             .ensure(
-                Some(ResolvedWeb {
+                ResolvedWeb {
                     enabled: true,
                     bind: unassigned,
                     token: None,
-                }),
+                },
                 true,
                 RuntimeState::Setup { last_error: None },
             )

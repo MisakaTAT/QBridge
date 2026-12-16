@@ -1,5 +1,4 @@
-use super::{Config, Error, ResolvedConfig};
-use crate::store::CustomMappings;
+use super::{Config, Error};
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
@@ -48,13 +47,6 @@ impl ConfigController {
 
     pub(crate) fn save(&self, config: &Config) -> Result<(), Error> {
         config.save(self.path())
-    }
-
-    pub(crate) fn validate(config: &Config) -> Result<ResolvedConfig, Error> {
-        let resolved = config.resolve()?;
-        CustomMappings::load(&resolved.mapping_file, resolved.self_id)
-            .map_err(|error| Error::Invalid(error.to_string()))?;
-        Ok(resolved)
     }
 
     pub(crate) fn request_reload(&self) -> bool {

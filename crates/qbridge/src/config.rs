@@ -722,6 +722,14 @@ impl Config {
         Ok(())
     }
 
+    /// 解析配置并连同自定义映射文件一起校验，供 `--check` 与 `/api/config/validate` 共用。
+    pub fn validate_with_mappings(&self) -> Result<ResolvedConfig, Error> {
+        let resolved = self.resolve()?;
+        crate::store::CustomMappings::load(&resolved.mapping_file, resolved.self_id)
+            .map_err(|error| Error::Invalid(error.to_string()))?;
+        Ok(resolved)
+    }
+
     pub fn resolve(&self) -> Result<ResolvedConfig, Error> {
         if self.logging.file.enabled && self.logging.file.directory.as_os_str().is_empty() {
             return Err(Error::Invalid("logging.file.directory is empty".into()));

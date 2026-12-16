@@ -41,10 +41,6 @@ pub(super) async fn run(
     runtime.hub.publish_lifecycle(LifecycleType::Disable);
     tokio::time::sleep(Duration::from_millis(100)).await;
     runtime.stop().await;
-    let last_error = outcome.as_ref().err().map(ToString::to_string);
-    web_manager
-        .set_runtime(RuntimeState::Setup { last_error })
-        .await;
     outcome
 }
 
@@ -155,6 +151,7 @@ impl Runtime {
             websocket,
         )
         .map(Arc::new);
+        let cancel = CancellationToken::new();
         let hub = Hub::with_outbox(
             handler,
             options,
@@ -162,12 +159,13 @@ impl Runtime {
                 .clone()
                 .map(|outbox| outbox as Arc<dyn crate::infra::OutboxStore>),
             websocket,
+            cancel.child_token(),
         );
         let mut runtime = Self {
             bridge,
             hub,
             store: store.clone(),
-            cancel: CancellationToken::new(),
+            cancel,
             tasks: JoinSet::new(),
             restart_rx,
         };
@@ -231,10 +229,8 @@ impl Runtime {
         let cancel = self.cancel.clone();
         let capacity = config.limits.queue_capacity;
         self.tasks.spawn(async move {
-            let hub_cancel = hub.cancellation();
             let result = tokio::select! {
                 _ = cancel.cancelled() => Ok(()),
-                _ = hub_cancel.cancelled() => Ok(()),
                 result = pump::pump(&mut source, bridge, &hub, outbox.as_deref(), capacity) => result,
             };
             source.stop().await;
@@ -242,7 +238,6 @@ impl Runtime {
         });
         let bridge = self.bridge.clone();
         let cancel = self.cancel.clone();
-        let hub_cancel = self.hub.cancellation();
         let cleanup_interval = config.cache.cleanup_interval;
         self.tasks.spawn(async move {
             let mut ticker = tokio::time::interval(cleanup_interval);
@@ -250,7 +245,6 @@ impl Runtime {
             loop {
                 tokio::select! {
                     _ = cancel.cancelled() => break,
-                    _ = hub_cancel.cancelled() => break,
                     _ = ticker.tick() => {
                         let now = store.now();
                         if let Err(error) = store.clean_expired(now).await {
@@ -300,7 +294,7 @@ impl Runtime {
     }
 
     async fn stop(mut self) {
-        self.cancel();
+        self.cancel.cancel();
         let shutdown = async {
             self.bridge.stop_image_tasks().await;
             self.hub.wait_stopped().await;
@@ -321,22 +315,21 @@ impl Runtime {
             tracing::warn!("timed out waiting for tasks to stop; aborting remaining tasks");
             let _ = tokio::time::timeout(Duration::from_secs(1), self.tasks.shutdown()).await;
         }
-        if let Ok(Err(error)) =
-            tokio::time::timeout(Duration::from_secs(2), self.store.flush()).await
-        {
-            tracing::warn!(reason = %error, "failed to flush SQLite writer on shutdown");
+        match tokio::time::timeout(Duration::from_secs(2), self.store.flush()).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                tracing::warn!(reason = %error, "failed to flush SQLite writer on shutdown");
+            }
+            Err(_) => {
+                tracing::warn!("timed out waiting for SQLite writer flush on shutdown");
+            }
         }
-    }
-
-    fn cancel(&self) {
-        self.cancel.cancel();
-        self.hub.shutdown();
     }
 }
 
 impl Drop for Runtime {
     fn drop(&mut self) {
-        self.cancel();
+        self.cancel.cancel();
     }
 }
 

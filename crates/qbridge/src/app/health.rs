@@ -223,7 +223,7 @@ enum HealthcheckTarget {
     Tcp(SocketAddr),
 }
 
-fn probe_addr(bind: SocketAddr) -> SocketAddr {
+pub(super) fn loopback_addr(bind: SocketAddr) -> SocketAddr {
     if bind.ip().is_unspecified() {
         match bind {
             SocketAddr::V4(v4) => SocketAddr::from(([127, 0, 0, 1], v4.port())),
@@ -239,10 +239,10 @@ fn resolve_healthcheck_target(
     default_web_bind: SocketAddr,
 ) -> Option<HealthcheckTarget> {
     let Some(config) = resolved else {
-        return Some(HealthcheckTarget::Web(probe_addr(default_web_bind)));
+        return Some(HealthcheckTarget::Web(loopback_addr(default_web_bind)));
     };
     if config.web.enabled {
-        return Some(HealthcheckTarget::Web(probe_addr(config.web.bind)));
+        return Some(HealthcheckTarget::Web(loopback_addr(config.web.bind)));
     }
     let tcp = config
         .http_bind
@@ -251,7 +251,7 @@ fn resolve_healthcheck_target(
             crate::config::ResolvedQqSource::Webhook(webhook) => Some(webhook.bind),
             crate::config::ResolvedQqSource::Gateway { .. } => None,
         });
-    tcp.map(|bind| HealthcheckTarget::Tcp(probe_addr(bind)))
+    tcp.map(|bind| HealthcheckTarget::Tcp(loopback_addr(bind)))
 }
 
 /// 探测本地运行中的 QBridge 实例健康状态，供容器 `HEALTHCHECK` 使用。
@@ -326,17 +326,17 @@ mod tests {
     use crate::config::Config;
 
     #[test]
-    fn probe_addr_maps_unspecified_ips_to_loopback() {
+    fn loopback_addr_maps_unspecified_ips_to_loopback() {
         assert_eq!(
-            probe_addr("0.0.0.0:5780".parse().unwrap()),
+            loopback_addr("0.0.0.0:5780".parse().unwrap()),
             "127.0.0.1:5780".parse().unwrap()
         );
         assert_eq!(
-            probe_addr("[::]:5780".parse().unwrap()),
+            loopback_addr("[::]:5780".parse().unwrap()),
             "[::1]:5780".parse().unwrap()
         );
         assert_eq!(
-            probe_addr("127.0.0.2:5780".parse().unwrap()),
+            loopback_addr("127.0.0.2:5780".parse().unwrap()),
             "127.0.0.2:5780".parse().unwrap()
         );
     }
