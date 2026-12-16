@@ -89,6 +89,24 @@ pub enum Error {
     Json(#[from] serde_json::Error),
 }
 
+impl Error {
+    pub(crate) fn is_transient(&self) -> bool {
+        matches!(self, Self::Database(_))
+    }
+
+    pub(crate) fn is_skippable_event(&self) -> bool {
+        matches!(
+            self,
+            Self::InvalidContent
+                | Self::InvalidConfig
+                | Self::SelfIdConflict(_)
+                | Self::IdentityCollision
+                | Self::IdExhausted
+                | Self::Json(_)
+        )
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum ReplyError {
     #[error("reply context is unavailable")]

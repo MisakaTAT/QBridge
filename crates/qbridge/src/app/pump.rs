@@ -3,7 +3,7 @@
 use crate::{
     bridge::{Bridge, events},
     server::Hub,
-    store::{Error as StoreError, InboxReader, Outbox},
+    store::{InboxReader, Outbox},
 };
 use qbridge_qq::{
     Dispatch, Envelope, Peer,
@@ -18,6 +18,35 @@ use std::{
     time::Duration,
 };
 use tokio::task::{Id, JoinSet};
+
+const DB_RETRY_MAX_ATTEMPTS: u32 = 4;
+const DB_RETRY_BASE_MS: u64 = 100;
+
+struct DbRetry {
+    attempt: u32,
+    base_ms: u64,
+    context: &'static str,
+}
+
+impl DbRetry {
+    fn new(context: &'static str) -> Self {
+        Self {
+            attempt: 0,
+            base_ms: DB_RETRY_BASE_MS,
+            context,
+        }
+    }
+
+    async fn should_retry(&mut self, error: &impl std::fmt::Display, transient: bool) -> bool {
+        if !transient || self.attempt >= DB_RETRY_MAX_ATTEMPTS {
+            return false;
+        }
+        tracing::warn!(reason = %error, attempt = self.attempt, "{}", self.context);
+        tokio::time::sleep(Duration::from_millis(self.base_ms << self.attempt)).await;
+        self.attempt += 1;
+        true
+    }
+}
 
 pub(super) enum EventSource {
     Gateway(GatewayStream),
@@ -51,7 +80,7 @@ impl EventSource {
                 .await
                 .map(|(event, ack)| (event, Acknowledgement::Gateway(ack)))),
             Self::Webhook(server, inbox) => {
-                let mut attempt = 0u32;
+                let mut retry = DbRetry::new("retrying webhook inbox read after database error");
                 loop {
                     let result = tokio::select! {
                         _ = server.stopped() => return Ok(None),
@@ -61,15 +90,7 @@ impl EventSource {
                         Ok((event, id)) => {
                             return Ok(Some((event, Acknowledgement::Webhook(id))));
                         }
-                        Err(reason @ StoreError::Database(_)) if attempt < 4 => {
-                            tracing::warn!(
-                                %reason,
-                                attempt,
-                                "retrying webhook inbox read after database error"
-                            );
-                            tokio::time::sleep(Duration::from_millis(100 << attempt)).await;
-                            attempt += 1;
-                        }
+                        Err(error) if retry.should_retry(&error, error.is_transient()).await => {}
                         Err(error) => return Err(io::Error::other(error)),
                     }
                 }
@@ -77,32 +98,44 @@ impl EventSource {
         }
     }
 
-    /// 按接收顺序保存 Gateway 恢复进度，或将 Webhook 事件标记为已处理。
+    /// 按接收顺序保存 Gateway 恢复进度，或将已完成的 Webhook 事件标记为已处理。
     /// Webhook 在写入数据库时已向 QQ 确认接收，此处只更新本地记录。
-    async fn acknowledge(&mut self, ack: Acknowledgement) -> io::Result<()> {
-        match (self, ack) {
-            (Self::Gateway(_), Acknowledgement::Gateway(Some(ack))) => ack.acknowledge().await,
-            (Self::Gateway(_), Acknowledgement::Gateway(None)) => {}
-            (Self::Webhook(_, inbox), Acknowledgement::Webhook(id)) => {
-                let mut attempt = 0u32;
-                loop {
-                    match inbox.complete(id).await {
-                        Ok(()) => break,
-                        Err(reason @ StoreError::Database(_)) if attempt < 4 => {
-                            tracing::warn!(
-                                inbox_id = id,
-                                %reason,
-                                attempt,
-                                "retrying webhook inbox completion after database error"
-                            );
-                            tokio::time::sleep(Duration::from_millis(100 << attempt)).await;
-                            attempt += 1;
-                        }
-                        Err(error) => return Err(io::Error::other(error)),
+    async fn drain_completed(&mut self, window: &mut VecDeque<Entry>) -> io::Result<()> {
+        match self {
+            Self::Gateway(_) => {
+                while window.front().is_some_and(Entry::done) {
+                    if let Some(entry) = window.pop_front()
+                        && let Acknowledgement::Gateway(Some(ack)) = entry.acknowledgement
+                    {
+                        ack.acknowledge().await;
                     }
                 }
             }
-            _ => unreachable!("event source changed during dispatch"),
+            Self::Webhook(_, inbox) => {
+                let mut index = 0;
+                while index < window.len() {
+                    if window[index].done() {
+                        let entry = window.remove(index).expect("checked index");
+                        if let Acknowledgement::Webhook(id) = entry.acknowledgement {
+                            let mut retry = DbRetry::new(
+                                "retrying webhook inbox completion after database error",
+                            );
+                            loop {
+                                match inbox.complete(id).await {
+                                    Ok(()) => break,
+                                    Err(error)
+                                        if retry
+                                            .should_retry(&error, error.is_transient())
+                                            .await => {}
+                                    Err(error) => return Err(io::Error::other(error)),
+                                }
+                            }
+                        }
+                    } else {
+                        index += 1;
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -153,29 +186,15 @@ async fn prepare_with_retry(
     outbox: Option<&Outbox>,
 ) -> io::Result<events::Prepared> {
     let envelope = Arc::new(envelope);
-    let mut attempt = 0;
+    let mut retry = DbRetry::new("retrying QQ event before acknowledgement");
     loop {
         match events::prepare(bridge, envelope.clone(), outbox).await {
             Ok(prepared) => return Ok(prepared),
-            Err(
-                reason @ (events::EventError::Invalid(_)
-                | events::EventError::Storage(
-                    StoreError::InvalidContent
-                    | StoreError::InvalidConfig
-                    | StoreError::SelfIdConflict(_)
-                    | StoreError::IdentityCollision
-                    | StoreError::IdExhausted
-                    | StoreError::Json(_),
-                )),
-            ) => {
+            Err(reason) if reason.is_skippable() => {
                 tracing::warn!(%reason, "invalid QQ event skipped");
                 return Ok(ControlFlow::Continue(None));
             }
-            Err(reason @ events::EventError::Storage(StoreError::Database(_))) if attempt < 4 => {
-                tracing::warn!(%reason, attempt, "retrying QQ event before acknowledgement");
-                tokio::time::sleep(Duration::from_millis(100 << attempt)).await;
-                attempt += 1;
-            }
+            Err(error) if retry.should_retry(&error, error.is_transient()).await => {}
             Err(error) => return Err(io::Error::other(error)),
         }
     }
@@ -194,23 +213,7 @@ pub(super) async fn pump(
     let mut replies = JoinSet::new();
     let mut open = true;
     loop {
-        if matches!(source, EventSource::Webhook(_, _)) {
-            let mut index = 0;
-            while index < window.len() {
-                if window[index].done() {
-                    let entry = window.remove(index).expect("checked index");
-                    source.acknowledge(entry.acknowledgement).await?;
-                } else {
-                    index += 1;
-                }
-            }
-        } else {
-            while window.front().is_some_and(Entry::done) {
-                if let Some(entry) = window.pop_front() {
-                    source.acknowledge(entry.acknowledgement).await?;
-                }
-            }
-        }
+        source.drain_completed(&mut window).await?;
         if let Some(index) = next_ready(&window) {
             let entry = &mut window[index];
             let envelope = entry
@@ -291,5 +294,59 @@ fn dispatch_peer(dispatch: &Dispatch) -> Option<Peer> {
             _ => None,
         },
         Dispatch::Unknown { .. } => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::Error as StoreError;
+
+    #[tokio::test]
+    async fn db_retry_bounds_transient_attempts_and_rejects_permanent_errors() {
+        let mut retry = DbRetry {
+            attempt: 0,
+            base_ms: 0,
+            context: "test",
+        };
+        let transient = StoreError::Database("busy".into());
+        for expected in 1..=DB_RETRY_MAX_ATTEMPTS {
+            assert!(
+                retry
+                    .should_retry(&transient, transient.is_transient())
+                    .await
+            );
+            assert_eq!(retry.attempt, expected);
+        }
+        assert!(
+            !retry
+                .should_retry(&transient, transient.is_transient())
+                .await
+        );
+
+        let mut retry = DbRetry {
+            attempt: 0,
+            base_ms: 0,
+            context: "test",
+        };
+        let permanent = StoreError::InvalidContent;
+        assert!(
+            !retry
+                .should_retry(&permanent, permanent.is_transient())
+                .await
+        );
+        assert_eq!(retry.attempt, 0);
+    }
+
+    #[test]
+    fn event_error_classifies_skippable_and_transient_variants() {
+        assert!(events::EventError::Invalid("bad".into()).is_skippable());
+        assert!(!events::EventError::Invalid("bad".into()).is_transient());
+        assert!(events::EventError::Storage(StoreError::InvalidContent).is_skippable());
+        assert!(events::EventError::Storage(StoreError::SelfIdConflict(1)).is_skippable());
+        assert!(events::EventError::Storage(StoreError::Database("io".into())).is_transient());
+        assert!(!events::EventError::Storage(StoreError::Database("io".into())).is_skippable());
+        assert!(!events::EventError::Storage(StoreError::AppMismatch).is_skippable());
+        assert!(!events::EventError::Storage(StoreError::AppMismatch).is_transient());
     }
 }

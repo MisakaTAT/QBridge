@@ -38,6 +38,19 @@ pub(crate) enum EventError {
     Storage(#[from] StoreError),
 }
 
+impl EventError {
+    pub(crate) fn is_skippable(&self) -> bool {
+        match self {
+            Self::Invalid(_) => true,
+            Self::Storage(error) => error.is_skippable_event(),
+        }
+    }
+
+    pub(crate) fn is_transient(&self) -> bool {
+        matches!(self, Self::Storage(error) if error.is_transient())
+    }
+}
+
 impl From<String> for EventError {
     fn from(reason: String) -> Self {
         Self::Invalid(reason)
