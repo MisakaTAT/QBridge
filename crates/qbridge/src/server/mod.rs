@@ -180,10 +180,19 @@ struct Queued {
     started: Instant,
 }
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 struct ActionIds {
     user_id: Option<i64>,
     group_id: Option<i64>,
+}
+
+enum ParsedRequest {
+    Dispatch {
+        call: Call,
+        ids: ActionIds,
+        echo: Option<Value>,
+    },
+    Reject(Response),
 }
 
 impl ActionIds {
@@ -566,6 +575,45 @@ impl Hub {
                 interval: self.heartbeat_ms,
             }),
         });
+    }
+
+    fn parse_request(
+        transport: &'static str,
+        method: Option<&str>,
+        action: &str,
+        params: serde_json::Map<String, Value>,
+        echo: Option<Value>,
+    ) -> ParsedRequest {
+        tracing::debug!(
+            transport,
+            method,
+            action,
+            echo = echo
+                .as_ref()
+                .map(qbridge_qq::redact::value)
+                .map(tracing::field::display),
+            params = %qbridge_qq::redact::map(&params),
+            "OB11 inbound request"
+        );
+        let ids = ActionIds::from_params(&params);
+        match Call::parse(action, params) {
+            Ok(call) => ParsedRequest::Dispatch { call, ids, echo },
+            Err(error) => {
+                let error = ActionError::from(error);
+                tracing::warn!(
+                    transport,
+                    method,
+                    action,
+                    user_id = ids.user_id,
+                    group_id = ids.group_id,
+                    retcode = error.retcode(),
+                    reason = error.reason(),
+                    detail = %error.log_detail(),
+                    "OB11 inbound request rejected"
+                );
+                ParsedRequest::Reject(Response::from(error).with_echo(echo))
+            }
+        }
     }
 
     /// 执行一个动作。异步与限速模式只负责入队。
@@ -1140,5 +1188,36 @@ mod tests {
             .await
             .expect("hub shutdown should cancel in-flight async tasks");
         assert!(dropped.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn parse_request_extracts_ids_and_preserves_echo_on_rejection() {
+        let mut params = serde_json::Map::new();
+        params.insert("group_id".into(), serde_json::json!(42));
+        params.insert("message".into(), serde_json::json!("hi"));
+        let ParsedRequest::Dispatch { call, ids, echo } = Hub::parse_request(
+            "http",
+            Some("POST"),
+            "send_group_msg",
+            params,
+            Some(serde_json::json!("req-1")),
+        ) else {
+            panic!("expected valid request to parse");
+        };
+        assert_eq!(action_name(&call.action), "send_msg");
+        assert_eq!(ids.group_id, Some(42));
+        assert_eq!(echo, Some(serde_json::json!("req-1")));
+
+        let ParsedRequest::Reject(rejected) = Hub::parse_request(
+            "ws",
+            None,
+            "send_group_msg",
+            serde_json::Map::new(),
+            Some(serde_json::json!(99)),
+        ) else {
+            panic!("expected invalid params to be rejected");
+        };
+        assert_eq!(rejected.status, qbridge_ob11::Status::Failed);
+        assert_eq!(rejected.echo, Some(serde_json::json!(99)));
     }
 }

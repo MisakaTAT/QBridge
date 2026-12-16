@@ -3,6 +3,7 @@ use crate::server::{ActionOutcome, CallContext, Handler, HubOptions};
 use async_trait::async_trait;
 use axum::{Router, extract::ws::WebSocketUpgrade, routing::get};
 use futures_util::{SinkExt, StreamExt};
+use qbridge_ob11::Call;
 use serde_json::json;
 use std::{
     sync::atomic::{AtomicUsize, Ordering},

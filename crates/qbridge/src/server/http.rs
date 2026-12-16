@@ -1,7 +1,7 @@
 //! OB11 HTTP API 与正向 WebSocket。
 
 use super::{
-    ActionIds, Hub,
+    Hub, ParsedRequest,
     session::{self, Role},
     ws::Ws,
 };
@@ -17,7 +17,7 @@ use axum::{
     response::{IntoResponse, Response as HttpResponse},
     routing::{any, get},
 };
-use qbridge_ob11::{Call, Response};
+use qbridge_ob11::Response;
 use serde_json::{Map, Value};
 use std::{collections::HashMap, net::SocketAddr, sync::Arc, time::Duration};
 use tokio::{sync::Semaphore, time::timeout};
@@ -202,38 +202,12 @@ async fn http_action(
         }
     }
     let echo = params.remove("echo");
-    tracing::debug!(
-        transport = "http",
-        method = %method,
-        action,
-        echo = echo
-            .as_ref()
-            .map(qbridge_qq::redact::value)
-            .map(tracing::field::display),
-        params = %qbridge_qq::redact::map(&params),
-        "OB11 inbound request"
-    );
-    let ids = ActionIds::from_params(&params);
-    let call = match Call::parse(&action, params) {
-        Ok(call) => call,
-        Err(error) => {
-            let error = ActionError::from(error);
-            tracing::warn!(
-                transport = "http",
-                method = %method,
-                action,
-                user_id = ids.user_id,
-                group_id = ids.group_id,
-                retcode = error.retcode(),
-                reason = error.reason(),
-                detail = %error.log_detail(),
-                "OB11 inbound request rejected"
-            );
-            let response = Response::from(error).with_echo(echo);
-            return Json(response).into_response();
+    let response = match Hub::parse_request("http", Some(method.as_str()), &action, params, echo) {
+        ParsedRequest::Dispatch { call, ids, echo } => {
+            hub.dispatch_with_ids(call, ids).await.with_echo(echo)
         }
+        ParsedRequest::Reject(response) => response,
     };
-    let response = hub.dispatch_with_ids(call, ids).await.with_echo(echo);
     Json(response).into_response()
 }
 

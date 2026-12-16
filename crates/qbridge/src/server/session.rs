@@ -2,10 +2,10 @@
 //!
 //! 每个连接最多保留 64 个请求任务。达到上限时暂停读取请求，继续发送已完成的响应和事件。
 
-use super::{ActionIds, Hub, ws::Ws};
+use super::{Hub, ParsedRequest, ws::Ws};
 use crate::error::ActionError;
 use qbridge_ob11::{
-    Call, Event, EventKind, Response,
+    Event, EventKind, Response,
     event::{LifecycleType, MetaEvent},
 };
 use serde_json::Value;
@@ -145,33 +145,9 @@ fn handle_request(hub: &Arc<Hub>, text: &str, tasks: &mut JoinSet<Response>) -> 
         }
     };
     let echo = object.remove("echo");
-    tracing::debug!(
-        transport = "ws",
-        action,
-        echo = echo
-            .as_ref()
-            .map(qbridge_qq::redact::value)
-            .map(tracing::field::display),
-        params = %qbridge_qq::redact::map(&params),
-        "OB11 inbound request"
-    );
-    let ids = ActionIds::from_params(&params);
-    let call = match Call::parse(&action, params) {
-        Ok(call) => call,
-        Err(error) => {
-            let error = ActionError::from(error);
-            tracing::warn!(
-                transport = "ws",
-                action,
-                user_id = ids.user_id,
-                group_id = ids.group_id,
-                retcode = error.retcode(),
-                reason = error.reason(),
-                detail = %error.log_detail(),
-                "OB11 inbound request rejected"
-            );
-            return Some(Response::from(error).with_echo(echo));
-        }
+    let (call, ids, echo) = match Hub::parse_request("ws", None, &action, params, echo) {
+        ParsedRequest::Dispatch { call, ids, echo } => (call, ids, echo),
+        ParsedRequest::Reject(response) => return Some(response),
     };
     let hub = hub.clone();
     tasks.spawn(async move { hub.dispatch_with_ids(call, ids).await.with_echo(echo) });
