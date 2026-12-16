@@ -142,13 +142,11 @@ pub enum LogRotation {
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
+#[serde(default, deny_unknown_fields)]
 pub struct ImageDownloadConfig {
-    #[serde(default)]
     pub force_upload_domains: Vec<String>,
-    #[serde(default = "default_image_memory_budget_mib")]
     pub memory_budget_mib: usize,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub proxy: Option<Secret>,
 }
 
@@ -156,14 +154,10 @@ impl Default for ImageDownloadConfig {
     fn default() -> Self {
         Self {
             force_upload_domains: Vec::new(),
-            memory_budget_mib: default_image_memory_budget_mib(),
+            memory_budget_mib: crate::bridge::DEFAULT_IMAGE_MEMORY_BUDGET_MIB,
             proxy: None,
         }
     }
-}
-
-fn default_image_memory_budget_mib() -> usize {
-    crate::bridge::DEFAULT_IMAGE_MEMORY_BUDGET_MIB
 }
 
 impl ImageDownloadConfig {
@@ -201,21 +195,15 @@ impl ImageDownloadConfig {
     }
 
     fn resolve_proxy(&self) -> Result<Option<reqwest::Proxy>, Error> {
-        let Some(proxy) = &self.proxy else {
+        let Some(value) = resolve_optional_secret(self.proxy.as_ref())? else {
             return Ok(None);
         };
-        let Some(value) = proxy.resolve_optional()? else {
-            return Ok(None);
-        };
-        let url = Url::parse(value.trim())
-            .map_err(|error| Error::Invalid(format!("image_download.proxy is invalid: {error}")))?;
-        if !matches!(url.scheme(), "http" | "https" | "socks5" | "socks5h")
-            || url.host_str().is_none()
-        {
-            return Err(Error::Invalid(
-                "image_download.proxy must be an HTTP, HTTPS, SOCKS5 or SOCKS5H URL".into(),
-            ));
-        }
+        let url = parse_url(
+            value.trim(),
+            "image_download.proxy",
+            &["http", "https", "socks5", "socks5h"],
+            "an HTTP, HTTPS, SOCKS5 or SOCKS5H URL",
+        )?;
         reqwest::Proxy::all(url).map(Some).map_err(|error| {
             Error::Invalid(format!(
                 "image_download.proxy is invalid: {}",
@@ -299,17 +287,12 @@ pub struct WebhookConfig {
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
+#[serde(default, deny_unknown_fields)]
 pub struct IdentityConfig {
-    #[serde(default)]
     pub mode: IdentityMode,
-    #[serde(default = "default_identity_salt")]
     pub salt: String,
-    #[serde(default = "default_identity_bits")]
     pub bits: u8,
-    #[serde(default = "default_mapping_file")]
     pub mapping_file: PathBuf,
-    #[serde(default)]
     pub commands: IdentityCommandsConfig,
 }
 
@@ -317,28 +300,22 @@ impl Default for IdentityConfig {
     fn default() -> Self {
         Self {
             mode: IdentityMode::Hash,
-            salt: default_identity_salt(),
-            bits: default_identity_bits(),
-            mapping_file: default_mapping_file(),
+            salt: "qbridge".into(),
+            bits: 52,
+            mapping_file: PathBuf::from("data/mappings.toml"),
             commands: IdentityCommandsConfig::default(),
         }
     }
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
+#[serde(default, deny_unknown_fields)]
 pub struct IdentityCommandsConfig {
-    #[serde(default)]
     pub get_openid: bool,
-    #[serde(default = "default_get_openid_command")]
     pub get_openid_command: String,
-    #[serde(default)]
     pub register_mapping: bool,
-    #[serde(default = "default_register_mapping_command")]
     pub register_mapping_command: String,
-    #[serde(default)]
     pub allow_self_mapping: bool,
-    #[serde(default)]
     pub admin_openids: Vec<String>,
 }
 
@@ -346,9 +323,9 @@ impl Default for IdentityCommandsConfig {
     fn default() -> Self {
         Self {
             get_openid: false,
-            get_openid_command: default_get_openid_command(),
+            get_openid_command: "/getopenid".into(),
             register_mapping: false,
-            register_mapping_command: default_register_mapping_command(),
+            register_mapping_command: "/registermapping".into(),
             allow_self_mapping: false,
             admin_openids: Vec::new(),
         }
@@ -363,43 +340,18 @@ pub enum IdentityMode {
     Hash,
 }
 
-fn default_identity_salt() -> String {
-    "qbridge".into()
-}
-
-fn default_identity_bits() -> u8 {
-    52
-}
-
-fn default_mapping_file() -> PathBuf {
-    PathBuf::from("data/mappings.toml")
-}
-
-fn default_get_openid_command() -> String {
-    "/getopenid".into()
-}
-
-fn default_register_mapping_command() -> String {
-    "/registermapping".into()
-}
-
 #[derive(Debug, Clone, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
+#[serde(default, deny_unknown_fields)]
 pub struct StorageConfig {
-    #[serde(default = "default_storage_path")]
     pub path: PathBuf,
 }
 
 impl Default for StorageConfig {
     fn default() -> Self {
         Self {
-            path: default_storage_path(),
+            path: PathBuf::from("data/qbridge.sqlite"),
         }
     }
-}
-
-fn default_storage_path() -> PathBuf {
-    PathBuf::from("data/qbridge.sqlite")
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
@@ -415,22 +367,17 @@ fn default_heartbeat_ms() -> u64 {
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
+#[serde(default, deny_unknown_fields)]
 pub struct HttpConfig {
-    #[serde(default = "default_http_bind")]
     pub bind: SocketAddr,
 }
 
 impl Default for HttpConfig {
     fn default() -> Self {
         Self {
-            bind: default_http_bind(),
+            bind: SocketAddr::from(([127, 0, 0, 1], 5700)),
         }
     }
-}
-
-fn default_http_bind() -> SocketAddr {
-    SocketAddr::from(([127, 0, 0, 1], 5700))
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -479,100 +426,49 @@ fn default_timeout_ms() -> u64 {
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
+#[serde(default, deny_unknown_fields)]
 pub struct Limits {
-    #[serde(default = "default_body_limit")]
     pub max_body_bytes: usize,
-    #[serde(default = "default_body_limit")]
     pub max_ws_bytes: usize,
-    #[serde(default = "default_queue_capacity")]
     pub queue_capacity: usize,
-    #[serde(default = "default_rate_limit_ms")]
     pub rate_limit_ms: u64,
 }
 
 impl Default for Limits {
     fn default() -> Self {
         Self {
-            max_body_bytes: default_body_limit(),
-            max_ws_bytes: default_body_limit(),
-            queue_capacity: default_queue_capacity(),
-            rate_limit_ms: default_rate_limit_ms(),
+            max_body_bytes: 64 * 1024 * 1024,
+            max_ws_bytes: 64 * 1024 * 1024,
+            queue_capacity: 256,
+            rate_limit_ms: 500,
         }
     }
 }
 
-fn default_body_limit() -> usize {
-    64 * 1024 * 1024
-}
-
-fn default_queue_capacity() -> usize {
-    256
-}
-
-fn default_rate_limit_ms() -> u64 {
-    500
-}
-
 #[derive(Debug, Clone, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
+#[serde(default, deny_unknown_fields)]
 pub struct CacheConfig {
-    #[serde(default = "default_inbound_ttl_secs")]
     pub inbound_ttl_secs: i64,
-    #[serde(default = "default_sent_ttl_secs")]
     pub sent_ttl_secs: i64,
-    #[serde(default = "default_profile_ttl_secs")]
     pub profile_ttl_secs: i64,
-    #[serde(default = "default_stream_ttl_secs")]
     pub stream_ttl_secs: i64,
-    #[serde(default = "default_cleanup_interval_secs")]
     pub cleanup_interval_secs: u64,
-    #[serde(default = "default_image_url_ttl_secs")]
     pub image_url_ttl_secs: i64,
-    #[serde(default = "default_media_image_sync_interval_secs")]
     pub media_image_sync_interval_secs: u64,
 }
 
 impl Default for CacheConfig {
     fn default() -> Self {
         Self {
-            inbound_ttl_secs: default_inbound_ttl_secs(),
-            sent_ttl_secs: default_sent_ttl_secs(),
-            profile_ttl_secs: default_profile_ttl_secs(),
-            stream_ttl_secs: default_stream_ttl_secs(),
-            cleanup_interval_secs: default_cleanup_interval_secs(),
-            image_url_ttl_secs: default_image_url_ttl_secs(),
-            media_image_sync_interval_secs: default_media_image_sync_interval_secs(),
+            inbound_ttl_secs: DEFAULT_INBOUND_CACHE_TTL,
+            sent_ttl_secs: SENT_CACHE_TTL,
+            profile_ttl_secs: DEFAULT_PROFILE_CACHE_TTL,
+            stream_ttl_secs: DEFAULT_STREAM_SESSION_TTL,
+            cleanup_interval_secs: 60,
+            image_url_ttl_secs: crate::bridge::DEFAULT_IMAGE_URL_TTL,
+            media_image_sync_interval_secs: 12 * 60 * 60,
         }
     }
-}
-
-fn default_inbound_ttl_secs() -> i64 {
-    DEFAULT_INBOUND_CACHE_TTL
-}
-
-fn default_sent_ttl_secs() -> i64 {
-    SENT_CACHE_TTL
-}
-
-fn default_profile_ttl_secs() -> i64 {
-    DEFAULT_PROFILE_CACHE_TTL
-}
-
-fn default_stream_ttl_secs() -> i64 {
-    DEFAULT_STREAM_SESSION_TTL
-}
-
-fn default_image_url_ttl_secs() -> i64 {
-    crate::bridge::DEFAULT_IMAGE_URL_TTL
-}
-
-fn default_media_image_sync_interval_secs() -> u64 {
-    12 * 60 * 60
-}
-
-fn default_cleanup_interval_secs() -> u64 {
-    60
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -742,7 +638,7 @@ fn forward_ws_bind(
         forward
             .bind
             .or_else(|| http.map(|http| http.bind))
-            .unwrap_or_else(default_http_bind)
+            .unwrap_or_else(|| HttpConfig::default().bind)
     })
 }
 
@@ -824,86 +720,102 @@ impl Config {
         if self.logging.file.enabled && self.logging.file.directory.as_os_str().is_empty() {
             return Err(Error::Invalid("logging.file.directory is empty".into()));
         }
-        let app_id = self.qq.app_id.trim();
+        let qq = self.qq.resolve()?;
+        if self.self_id <= 0 {
+            return Err(Error::Invalid("self_id must be positive".into()));
+        }
+        let (identity, mapping_file, identity_commands) = self.identity.resolve()?;
+        let access_token = resolve_optional_secret(self.access_token.as_ref())?;
+        let limits = self.limits.resolve()?;
+        let cache = self.cache.resolve()?;
+        let reverse_ws = self
+            .reverse_ws
+            .iter()
+            .map(ReverseWsConfig::resolve)
+            .collect::<Result<Vec<_>, _>>()?;
+        let http_post = self
+            .http_post
+            .iter()
+            .map(HttpPostConfig::resolve)
+            .collect::<Result<Vec<_>, _>>()?;
+        let web = resolve_web(self.web.as_ref())?;
+        let default_image_download = ImageDownloadConfig::default();
+        let image_download = self
+            .image_download
+            .as_ref()
+            .unwrap_or(&default_image_download);
+        Ok(ResolvedConfig {
+            logging: self.logging.clone(),
+            qq,
+            image_download_proxy: image_download.resolve_proxy()?,
+            image_force_upload_domains: image_download.resolve_domains()?,
+            image_memory_budget_bytes: image_download.resolve_memory_budget()?,
+            storage_path: self.storage.path.clone(),
+            identity,
+            mapping_file,
+            identity_commands,
+            self_id: self.self_id,
+            access_token,
+            message_format: match self.message_format {
+                MessageFormatConfig::Array => MessageFormat::Array,
+                MessageFormatConfig::String => MessageFormat::String,
+            },
+            heartbeat_ms: self.heartbeat_ms,
+            http_bind: self.http.as_ref().map(|http| http.bind),
+            forward_ws_bind: forward_ws_bind(self.forward_ws.as_ref(), self.http.as_ref()),
+            reverse_ws,
+            http_post,
+            limits,
+            cache,
+            web,
+        })
+    }
+}
+
+fn parse_url(raw: &str, field: &str, schemes: &[&str], scheme_hint: &str) -> Result<Url, Error> {
+    let url =
+        Url::parse(raw).map_err(|error| Error::Invalid(format!("{field} is invalid: {error}")))?;
+    if !schemes.contains(&url.scheme()) || url.host_str().is_none() {
+        return Err(Error::Invalid(format!("{field} must be {scheme_hint}")));
+    }
+    Ok(url)
+}
+
+fn resolve_optional_secret(secret: Option<&Secret>) -> Result<Option<String>, Error> {
+    Ok(secret.map(Secret::resolve_optional).transpose()?.flatten())
+}
+
+impl QqConfig {
+    fn resolve(&self) -> Result<ResolvedQq, Error> {
+        let app_id = self.app_id.trim();
         if app_id.is_empty() {
             return Err(Error::Invalid("qq.app_id is empty".into()));
         }
-        let secret = self.qq.secret.resolve("qq.secret")?;
-        if self.qq.intents.is_empty() {
+        let secret = self.secret.resolve("qq.secret")?;
+        if self.intents.is_empty() {
             return Err(Error::Invalid("qq.intents is empty".into()));
         }
         let mut intents = Intents::empty();
-        for intent in &self.qq.intents {
+        for intent in &self.intents {
             intents = intents.union(match intent {
                 IntentName::GroupAndC2c => Intents::GROUP_AND_C2C,
                 IntentName::GroupMember => Intents::GROUP_MEMBER,
                 IntentName::Interaction => Intents::INTERACTION,
             });
         }
-        if self.qq.source == QqSource::Webhook && self.qq.webhook.is_none() {
+        if self.source == QqSource::Webhook && self.webhook.is_none() {
             return Err(Error::Invalid(
                 "qq.webhook is required when source is webhook".into(),
             ));
         }
-        if let Some(webhook) = &self.qq.webhook
+        if let Some(webhook) = &self.webhook
             && !qbridge_qq::webhook::is_valid_path(&webhook.path)
         {
             return Err(Error::Invalid(
                 "qq.webhook.path must start with '/', be at most 128 bytes, and contain no query, fragment, braces, or whitespace".into(),
             ));
         }
-        if self.self_id <= 0 {
-            return Err(Error::Invalid("self_id must be positive".into()));
-        }
-        if self.identity.bits == 0 || self.identity.bits > 63 {
-            return Err(Error::Invalid(
-                "identity.bits must be between 1 and 63".into(),
-            ));
-        }
-        if self.identity.salt.is_empty() {
-            return Err(Error::Invalid("identity.salt is empty".into()));
-        }
-        if self.identity.mapping_file.as_os_str().is_empty() {
-            return Err(Error::Invalid("identity.mapping_file is empty".into()));
-        }
-        let get_openid_command = validate_command_name(
-            "identity.commands.get_openid_command",
-            &self.identity.commands.get_openid_command,
-        )?;
-        let register_mapping_command = validate_command_name(
-            "identity.commands.register_mapping_command",
-            &self.identity.commands.register_mapping_command,
-        )?;
-        if get_openid_command == register_mapping_command {
-            return Err(Error::Invalid(
-                "identity.commands.get_openid_command and register_mapping_command must differ"
-                    .into(),
-            ));
-        }
-        let mut admin_openids = Vec::with_capacity(self.identity.commands.admin_openids.len());
-        for openid in &self.identity.commands.admin_openids {
-            if qbridge_qq::UserOpenId::new(openid).is_err() {
-                return Err(Error::Invalid(
-                    "identity.commands.admin_openids contains an invalid openid".into(),
-                ));
-            }
-            admin_openids.push(openid.clone());
-        }
-        let access_token = self
-            .access_token
-            .as_ref()
-            .map(Secret::resolve_optional)
-            .transpose()?
-            .flatten();
-        if self.limits.max_body_bytes == 0
-            || self.limits.max_ws_bytes == 0
-            || self.limits.queue_capacity == 0
-        {
-            return Err(Error::Invalid(
-                "limits must have positive sizes and queue capacity".into(),
-            ));
-        }
-        let shards = match self.qq.shards {
+        let shards = match self.shards {
             ShardSetting::Mode(ShardMode::Auto) => ShardConfig::Auto,
             ShardSetting::Count(0) => {
                 return Err(Error::Invalid("qq.shards must be positive".into()));
@@ -919,147 +831,187 @@ impl Config {
                 ShardConfig::Single { id, count }
             }
         };
-        if self.cache.inbound_ttl_secs <= 0
-            || self.cache.sent_ttl_secs <= 0
-            || self.cache.profile_ttl_secs <= 0
-            || self.cache.stream_ttl_secs <= 0
-            || self.cache.cleanup_interval_secs == 0
-            || self.cache.image_url_ttl_secs <= 0
-            || self.cache.media_image_sync_interval_secs == 0
+        Ok(ResolvedQq {
+            app_id: app_id.to_owned(),
+            group_member_mentions: self.group_member_mentions,
+            prepend_self_mention_on_group_at: self.prepend_self_mention_on_group_at,
+            secret,
+            source: self.source,
+            intents,
+            shards,
+            webhook: self.webhook.clone(),
+        })
+    }
+}
+
+impl IdentityConfig {
+    fn resolve(
+        &self,
+    ) -> Result<
+        (
+            crate::store::IdentityOptions,
+            PathBuf,
+            IdentityCommandOptions,
+        ),
+        Error,
+    > {
+        if self.bits == 0 || self.bits > 63 {
+            return Err(Error::Invalid(
+                "identity.bits must be between 1 and 63".into(),
+            ));
+        }
+        if self.salt.is_empty() {
+            return Err(Error::Invalid("identity.salt is empty".into()));
+        }
+        if self.mapping_file.as_os_str().is_empty() {
+            return Err(Error::Invalid("identity.mapping_file is empty".into()));
+        }
+        let get_openid_command = validate_command_name(
+            "identity.commands.get_openid_command",
+            &self.commands.get_openid_command,
+        )?;
+        let register_mapping_command = validate_command_name(
+            "identity.commands.register_mapping_command",
+            &self.commands.register_mapping_command,
+        )?;
+        if get_openid_command == register_mapping_command {
+            return Err(Error::Invalid(
+                "identity.commands.get_openid_command and register_mapping_command must differ"
+                    .into(),
+            ));
+        }
+        let mut admin_openids = Vec::with_capacity(self.commands.admin_openids.len());
+        for openid in &self.commands.admin_openids {
+            if qbridge_qq::UserOpenId::new(openid).is_err() {
+                return Err(Error::Invalid(
+                    "identity.commands.admin_openids contains an invalid openid".into(),
+                ));
+            }
+            admin_openids.push(openid.clone());
+        }
+        Ok((
+            crate::store::IdentityOptions {
+                mode: match self.mode {
+                    IdentityMode::Sequence => crate::store::IdentityIdMode::Sequence,
+                    IdentityMode::Hash => crate::store::IdentityIdMode::Hash,
+                },
+                salt: self.salt.clone(),
+                bits: self.bits,
+            },
+            self.mapping_file.clone(),
+            IdentityCommandOptions {
+                get_openid: self.commands.get_openid,
+                get_openid_command,
+                register_mapping: self.commands.register_mapping,
+                register_mapping_command,
+                allow_self_mapping: self.commands.allow_self_mapping,
+                admin_openids,
+            },
+        ))
+    }
+}
+
+impl Limits {
+    fn resolve(&self) -> Result<ResolvedLimits, Error> {
+        if self.max_body_bytes == 0 || self.max_ws_bytes == 0 || self.queue_capacity == 0 {
+            return Err(Error::Invalid(
+                "limits must have positive sizes and queue capacity".into(),
+            ));
+        }
+        Ok(ResolvedLimits {
+            max_body_bytes: self.max_body_bytes,
+            max_ws_bytes: self.max_ws_bytes,
+            queue_capacity: self.queue_capacity,
+            rate_limit: Duration::from_millis(self.rate_limit_ms),
+        })
+    }
+}
+
+impl CacheConfig {
+    fn resolve(&self) -> Result<ResolvedCache, Error> {
+        if self.inbound_ttl_secs <= 0
+            || self.sent_ttl_secs <= 0
+            || self.profile_ttl_secs <= 0
+            || self.stream_ttl_secs <= 0
+            || self.cleanup_interval_secs == 0
+            || self.image_url_ttl_secs <= 0
+            || self.media_image_sync_interval_secs == 0
         {
             return Err(Error::Invalid(
                 "cache TTLs and intervals must be positive".into(),
             ));
         }
-        let mut reverse_ws = Vec::new();
-        for target in &self.reverse_ws {
-            let url = Url::parse(&target.url)
-                .map_err(|error| Error::Invalid(format!("reverse_ws.url is invalid: {error}")))?;
-            if !matches!(url.scheme(), "ws" | "wss") || url.host_str().is_none() {
-                return Err(Error::Invalid(
-                    "reverse_ws.url must be a ws:// or wss:// URL".into(),
-                ));
-            }
-            if target.reconnect_ms == 0 {
-                return Err(Error::Invalid(
-                    "reverse_ws.reconnect_ms must be positive".into(),
-                ));
-            }
-            reverse_ws.push(ResolvedReverseWs {
-                url,
-                role: match target.role {
-                    ReverseRole::Universal => Role::Universal,
-                    ReverseRole::Api => Role::Api,
-                    ReverseRole::Event => Role::Event,
-                },
-                reconnect: Duration::from_millis(target.reconnect_ms),
-            });
-        }
-        let mut http_post = Vec::new();
-        for target in &self.http_post {
-            let url = Url::parse(&target.url)
-                .map_err(|error| Error::Invalid(format!("http_post.url is invalid: {error}")))?;
-            if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
-                return Err(Error::Invalid(
-                    "http_post.url must be an http:// or https:// URL".into(),
-                ));
-            }
-            if target.timeout_ms == 0 {
-                return Err(Error::Invalid(
-                    "http_post.timeout_ms must be positive".into(),
-                ));
-            }
-            http_post.push(ResolvedHttpPost {
-                url,
-                secret: target
-                    .secret
-                    .as_ref()
-                    .map(Secret::resolve_optional)
-                    .transpose()?
-                    .flatten(),
-                timeout: Duration::from_millis(target.timeout_ms),
-            });
-        }
-        let web = match &self.web {
-            Some(web) => ResolvedWeb {
-                enabled: web.enabled,
-                bind: web.bind.unwrap_or_else(default_web_bind),
-                token: match &web.token {
-                    Some(secret) => secret.resolve_optional()?,
-                    None => None,
-                },
-            },
-            None => ResolvedWeb {
-                enabled: env_web_enabled().unwrap_or(false),
-                bind: default_web_bind(),
-                token: None,
-            },
-        };
-        let image_download = self.image_download.clone().unwrap_or_default();
-        Ok(ResolvedConfig {
-            logging: self.logging.clone(),
-            qq: ResolvedQq {
-                app_id: app_id.to_owned(),
-                group_member_mentions: self.qq.group_member_mentions,
-                prepend_self_mention_on_group_at: self.qq.prepend_self_mention_on_group_at,
-                secret,
-                source: self.qq.source,
-                intents,
-                shards,
-                webhook: self.qq.webhook.clone(),
-            },
-            image_download_proxy: image_download.resolve_proxy()?,
-            image_force_upload_domains: image_download.resolve_domains()?,
-            image_memory_budget_bytes: image_download.resolve_memory_budget()?,
-            storage_path: self.storage.path.clone(),
-            identity: crate::store::IdentityOptions {
-                mode: match self.identity.mode {
-                    IdentityMode::Sequence => crate::store::IdentityIdMode::Sequence,
-                    IdentityMode::Hash => crate::store::IdentityIdMode::Hash,
-                },
-                salt: self.identity.salt.clone(),
-                bits: self.identity.bits,
-            },
-            mapping_file: self.identity.mapping_file.clone(),
-            identity_commands: IdentityCommandOptions {
-                get_openid: self.identity.commands.get_openid,
-                get_openid_command,
-                register_mapping: self.identity.commands.register_mapping,
-                register_mapping_command,
-                allow_self_mapping: self.identity.commands.allow_self_mapping,
-                admin_openids,
-            },
-            self_id: self.self_id,
-            access_token,
-            message_format: match self.message_format {
-                MessageFormatConfig::Array => MessageFormat::Array,
-                MessageFormatConfig::String => MessageFormat::String,
-            },
-            heartbeat_ms: self.heartbeat_ms,
-            http_bind: self.http.as_ref().map(|http| http.bind),
-            forward_ws_bind: forward_ws_bind(self.forward_ws.as_ref(), self.http.as_ref()),
-            reverse_ws,
-            http_post,
-            limits: ResolvedLimits {
-                max_body_bytes: self.limits.max_body_bytes,
-                max_ws_bytes: self.limits.max_ws_bytes,
-                queue_capacity: self.limits.queue_capacity,
-                rate_limit: Duration::from_millis(self.limits.rate_limit_ms),
-            },
-            cache: ResolvedCache {
-                inbound_ttl_secs: self.cache.inbound_ttl_secs,
-                sent_ttl_secs: self.cache.sent_ttl_secs,
-                profile_ttl_secs: self.cache.profile_ttl_secs,
-                stream_ttl_secs: self.cache.stream_ttl_secs,
-                cleanup_interval: Duration::from_secs(self.cache.cleanup_interval_secs),
-                image_url_ttl_secs: self.cache.image_url_ttl_secs,
-                media_image_sync_interval: Duration::from_secs(
-                    self.cache.media_image_sync_interval_secs,
-                ),
-            },
-            web,
+        Ok(ResolvedCache {
+            inbound_ttl_secs: self.inbound_ttl_secs,
+            sent_ttl_secs: self.sent_ttl_secs,
+            profile_ttl_secs: self.profile_ttl_secs,
+            stream_ttl_secs: self.stream_ttl_secs,
+            cleanup_interval: Duration::from_secs(self.cleanup_interval_secs),
+            image_url_ttl_secs: self.image_url_ttl_secs,
+            media_image_sync_interval: Duration::from_secs(self.media_image_sync_interval_secs),
         })
     }
+}
+
+impl ReverseWsConfig {
+    fn resolve(&self) -> Result<ResolvedReverseWs, Error> {
+        let url = parse_url(
+            &self.url,
+            "reverse_ws.url",
+            &["ws", "wss"],
+            "a ws:// or wss:// URL",
+        )?;
+        if self.reconnect_ms == 0 {
+            return Err(Error::Invalid(
+                "reverse_ws.reconnect_ms must be positive".into(),
+            ));
+        }
+        Ok(ResolvedReverseWs {
+            url,
+            role: match self.role {
+                ReverseRole::Universal => Role::Universal,
+                ReverseRole::Api => Role::Api,
+                ReverseRole::Event => Role::Event,
+            },
+            reconnect: Duration::from_millis(self.reconnect_ms),
+        })
+    }
+}
+
+impl HttpPostConfig {
+    fn resolve(&self) -> Result<ResolvedHttpPost, Error> {
+        let url = parse_url(
+            &self.url,
+            "http_post.url",
+            &["http", "https"],
+            "an http:// or https:// URL",
+        )?;
+        if self.timeout_ms == 0 {
+            return Err(Error::Invalid(
+                "http_post.timeout_ms must be positive".into(),
+            ));
+        }
+        Ok(ResolvedHttpPost {
+            url,
+            secret: resolve_optional_secret(self.secret.as_ref())?,
+            timeout: Duration::from_millis(self.timeout_ms),
+        })
+    }
+}
+
+fn resolve_web(web: Option<&WebConfig>) -> Result<ResolvedWeb, Error> {
+    Ok(match web {
+        Some(web) => ResolvedWeb {
+            enabled: web.enabled,
+            bind: web.bind.unwrap_or_else(default_web_bind),
+            token: resolve_optional_secret(web.token.as_ref())?,
+        },
+        None => ResolvedWeb {
+            enabled: env_web_enabled().unwrap_or(false),
+            bind: default_web_bind(),
+            token: None,
+        },
+    })
 }
 
 #[cfg(test)]
@@ -1104,6 +1056,59 @@ mod tests {
             Secret::Env(EnvRef { env: "MISSING".into() })
                 .resolve_optional_with(|_| Err(std::env::VarError::NotPresent)),
             Err(Error::MissingEnv(name)) if name == "MISSING"
+        ));
+    }
+
+    #[test]
+    fn partial_sections_inherit_struct_defaults_and_parse_url_checks_scheme_and_host() {
+        let cfg = Config::parse(
+            r#"
+self_id = 1
+[qq]
+app_id = "1"
+secret = "s"
+[http]
+[storage]
+[identity]
+bits = 48
+[identity.commands]
+get_openid = true
+[limits]
+queue_capacity = 64
+[cache]
+cleanup_interval_secs = 30
+[image_download]
+force_upload_domains = ["example.com"]
+"#,
+        )
+        .unwrap();
+        assert_eq!(cfg.http.as_ref().unwrap().bind, HttpConfig::default().bind);
+        assert_eq!(cfg.storage.path, StorageConfig::default().path);
+        assert_eq!(cfg.identity.bits, 48);
+        assert_eq!(cfg.identity.salt, "qbridge");
+        assert!(cfg.identity.commands.get_openid);
+        assert_eq!(cfg.identity.commands.get_openid_command, "/getopenid");
+        assert_eq!(cfg.limits.queue_capacity, 64);
+        assert_eq!(cfg.limits.max_body_bytes, 64 * 1024 * 1024);
+        assert_eq!(cfg.cache.cleanup_interval_secs, 30);
+        assert_eq!(cfg.cache.inbound_ttl_secs, DEFAULT_INBOUND_CACHE_TTL);
+        assert_eq!(
+            cfg.image_download.as_ref().unwrap().memory_budget_mib,
+            crate::bridge::DEFAULT_IMAGE_MEMORY_BUDGET_MIB
+        );
+
+        assert!(parse_url("https://example.com/a", "f", &["http", "https"], "hint").is_ok());
+        assert!(matches!(
+            parse_url("ftp://example.com", "f", &["http", "https"], "hint"),
+            Err(Error::Invalid(msg)) if msg == "f must be hint"
+        ));
+        assert!(matches!(
+            parse_url("socks5:no-host", "f", &["socks5"], "hint"),
+            Err(Error::Invalid(msg)) if msg == "f must be hint"
+        ));
+        assert!(matches!(
+            parse_url("not a url", "f", &["http"], "hint"),
+            Err(Error::Invalid(msg)) if msg.starts_with("f is invalid:")
         ));
     }
 }
