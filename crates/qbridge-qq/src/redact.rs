@@ -5,6 +5,7 @@ use serde_json::Value;
 use std::{borrow::Cow, fmt};
 
 const BASE64_PREVIEW: usize = 128;
+const BASE64_FIELDS: &[&str] = &["file_data", "fileData", "base64"];
 
 pub fn value(value: &Value) -> LogBody<'_> {
     LogBody(value, false)
@@ -12,6 +13,14 @@ pub fn value(value: &Value) -> LogBody<'_> {
 
 pub fn map(map: &serde_json::Map<String, Value>) -> LogMap<'_> {
     LogMap(map)
+}
+
+pub(crate) fn base64_field(value: &str) -> Cow<'_, str> {
+    if let Some(b64_len) = base64_field_len(value) {
+        Cow::Owned(preview(value, b64_len))
+    } else {
+        shorten_text(value)
+    }
 }
 
 pub struct LogBody<'a>(&'a Value, bool);
@@ -36,7 +45,7 @@ impl Serialize for LogMap<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let mut map = serializer.serialize_map(Some(self.0.len()))?;
         for (key, value) in self.0 {
-            let base64 = ["file_data", "fileData", "base64"]
+            let base64 = BASE64_FIELDS
                 .iter()
                 .any(|field| key.eq_ignore_ascii_case(field));
             map.serialize_entry(key, &LogBody(value, base64))?;
@@ -52,13 +61,7 @@ impl Serialize for LogBody<'_> {
             Value::Array(array) => {
                 serializer.collect_seq(array.iter().map(|value| LogBody(value, self.1)))
             }
-            Value::String(value) if self.1 => {
-                if let Some(b64_len) = base64_field_len(value) {
-                    serializer.serialize_str(&preview(value, b64_len))
-                } else {
-                    serializer.serialize_str(&shorten_text(value))
-                }
-            }
+            Value::String(value) if self.1 => serializer.serialize_str(&base64_field(value)),
             Value::String(value) => serializer.serialize_str(&shorten_text(value)),
             value => value.serialize(serializer),
         }
@@ -81,19 +84,23 @@ enum QuoteKind {
     Single,
 }
 
+fn is_unquoted_delimiter(rest: &str) -> bool {
+    rest.starts_with("\\\"")
+        || rest.as_bytes().first().is_some_and(|&byte| {
+            matches!(
+                byte,
+                b']' | b',' | b'"' | b'\'' | b')' | b'>' | b'`' | b'}' | b'\x1b'
+            )
+        })
+}
+
 impl QuoteKind {
     fn is_closed(self, rest: &str) -> bool {
         match self {
             Self::None => {
                 rest.is_empty()
-                    || rest.starts_with("\\\"")
-                    || rest.as_bytes().first().is_some_and(|&byte| {
-                        byte.is_ascii_whitespace()
-                            || matches!(
-                                byte,
-                                b']' | b',' | b'"' | b'\'' | b')' | b'>' | b'`' | b'}' | b'\x1b'
-                            )
-                    })
+                    || is_unquoted_delimiter(rest)
+                    || rest.as_bytes().first().is_some_and(u8::is_ascii_whitespace)
             }
             Self::Double => rest.starts_with('"'),
             Self::EscapedDouble => rest.starts_with("\\\""),
@@ -222,16 +229,6 @@ fn skip_spaces(value: &str) -> usize {
         .count()
 }
 
-fn skip_optional_quote(value: &str) -> usize {
-    if value.starts_with("\\\"") {
-        2
-    } else if matches!(value.as_bytes().first(), Some(b'"' | b'\'')) {
-        1
-    } else {
-        0
-    }
-}
-
 fn match_open_quote(value: &str) -> (usize, QuoteKind) {
     if value.starts_with("\\\"") {
         (2, QuoteKind::EscapedDouble)
@@ -245,16 +242,14 @@ fn match_open_quote(value: &str) -> (usize, QuoteKind) {
 }
 
 fn field_base64_prefix_len(token: &str) -> Option<(usize, QuoteKind)> {
-    let key_len = ["file_data", "fileData", "base64"]
-        .iter()
-        .find_map(|field| {
-            token
-                .get(..field.len())?
-                .eq_ignore_ascii_case(field)
-                .then_some(field.len())
-        })?;
+    let key_len = BASE64_FIELDS.iter().find_map(|field| {
+        token
+            .get(..field.len())?
+            .eq_ignore_ascii_case(field)
+            .then_some(field.len())
+    })?;
     let mut pos = key_len;
-    pos += skip_optional_quote(&token[pos..]);
+    pos += match_open_quote(&token[pos..]).0;
     pos += skip_spaces(&token[pos..]);
     pos += skip_ansi(&token[pos..]);
     let sep = *token.as_bytes().get(pos)?;
@@ -342,14 +337,7 @@ fn is_payload_end(chunk: &str, after: &str, quote: QuoteKind) -> bool {
     if !matches!(quote, QuoteKind::None) {
         return quote.is_closed(after);
     }
-    if after.starts_with("\\\"")
-        || after.as_bytes().first().is_some_and(|&byte| {
-            matches!(
-                byte,
-                b']' | b',' | b'"' | b'\'' | b')' | b'>' | b'`' | b'}' | b'\x1b'
-            )
-        })
-    {
+    if is_unquoted_delimiter(after) {
         return true;
     }
     after

@@ -31,3 +31,12 @@ pub use message::{
 };
 pub use openid::{GroupOpenId, MemberOpenId, OpenIdError, Peer, UserOpenId};
 pub use webhook::{Webhook, WebhookConfig, WebhookStream};
+
+pub(crate) fn hex_encode(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+    let mut output = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        write!(output, "{byte:02x}").expect("writing to a String cannot fail");
+    }
+    output
+}

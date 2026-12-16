@@ -1,8 +1,10 @@
 use super::{
     Client, GROUP_FILES, USER_FILES,
-    http::{log_media_put, network_error, upload_put_error},
+    http::{log_media_put, network_error, peer_route, upload_put_error},
 };
-use crate::{error::Error, limits::MD5_10M_BYTES, message::UploadedMedia, openid::Peer};
+use crate::{
+    error::Error, hex_encode, limits::MD5_10M_BYTES, message::UploadedMedia, openid::Peer,
+};
 use bytes::Bytes;
 use futures_util::StreamExt;
 use md5::{Digest, Md5};
@@ -11,7 +13,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use sha1::Sha1;
 use std::{
-    fmt::Write as _,
+    future::Future,
     io::SeekFrom,
     path::Path,
     time::{Duration, Instant},
@@ -70,7 +72,7 @@ struct UploadConfig {
     retry_delay: Option<Value>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Deserialize)]
 struct UploadPart {
     index: u64,
     presigned_url: String,
@@ -96,8 +98,22 @@ fn seconds_value(value: &Value) -> Option<f64> {
     }
 }
 
-fn retryable(error: &Error) -> bool {
-    error.is_chunk_retryable()
+async fn retry_chunk<F, Fut>(delay: Duration, mut op: F) -> Result<(), Error>
+where
+    F: FnMut(u32) -> Fut,
+    Fut: Future<Output = Result<(), Error>>,
+{
+    let mut attempt = 0u32;
+    loop {
+        match op(attempt + 1).await {
+            Ok(()) => return Ok(()),
+            Err(error) if attempt < 2 && error.is_chunk_retryable() => {
+                tokio::time::sleep(delay * (1 << attempt)).await;
+                attempt += 1;
+            }
+            Err(error) => return Err(error),
+        }
+    }
 }
 
 struct StreamHashers {
@@ -130,9 +146,9 @@ impl StreamHashers {
     fn finalize(self) -> MediaHashes {
         MediaHashes {
             size: self.total as u64,
-            md5: hex(self.md5.finalize().as_slice()),
-            sha1: hex(self.sha1.finalize().as_slice()),
-            md5_10m: hex(self.md5_10m.finalize().as_slice()),
+            md5: hex_encode(self.md5.finalize().as_slice()),
+            sha1: hex_encode(self.sha1.finalize().as_slice()),
+            md5_10m: hex_encode(self.md5_10m.finalize().as_slice()),
         }
     }
 }
@@ -181,23 +197,27 @@ impl MediaHashes {
         Ok(hashers.finalize())
     }
 
-    async fn of_bytes(data: Bytes, md5: String) -> Result<Self, Error> {
-        if data.len() < HASH_OFFLOAD_BYTES {
-            return Ok(Self {
-                size: data.len() as u64,
-                md5,
-                sha1: sha1_hex(&data),
-                md5_10m: md5_hex(&data[..data.len().min(MD5_10M_BYTES)]),
-            });
-        }
-        tokio::task::spawn_blocking(move || Self {
+    fn from_slice(data: &[u8], md5: String) -> Self {
+        let md5_10m = if data.len() <= MD5_10M_BYTES {
+            md5.clone()
+        } else {
+            md5_hex(&data[..MD5_10M_BYTES])
+        };
+        Self {
             size: data.len() as u64,
             md5,
-            sha1: sha1_hex(&data),
-            md5_10m: md5_hex(&data[..data.len().min(MD5_10M_BYTES)]),
-        })
-        .await
-        .map_err(|error| Error::io(format!("media hashing task failed: {error}")))
+            sha1: sha1_hex(data),
+            md5_10m,
+        }
+    }
+
+    async fn of_bytes(data: Bytes, md5: String) -> Result<Self, Error> {
+        if data.len() < HASH_OFFLOAD_BYTES {
+            return Ok(Self::from_slice(&data, md5));
+        }
+        tokio::task::spawn_blocking(move || Self::from_slice(&data, md5))
+            .await
+            .map_err(|error| Error::io(format!("media hashing task failed: {error}")))
     }
 }
 
@@ -248,19 +268,11 @@ pub(super) async fn sha1_hex_async(data: Bytes) -> Result<String, Error> {
 }
 
 fn md5_hex(data: &[u8]) -> String {
-    hex(Md5::digest(data).as_slice())
+    hex_encode(Md5::digest(data).as_slice())
 }
 
 fn sha1_hex(data: &[u8]) -> String {
-    hex(Sha1::digest(data).as_slice())
-}
-
-fn hex(bytes: &[u8]) -> String {
-    let mut output = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        write!(output, "{byte:02x}").expect("writing to a String cannot fail");
-    }
-    output
+    hex_encode(Sha1::digest(data).as_slice())
 }
 
 impl Client {
@@ -348,9 +360,10 @@ impl Client {
         let default_size = prepare.block_size.as_ref().and_then(size_value);
         let delay = prepare.retry_delay();
         let concurrency = prepare.concurrency();
+        let upload_id = prepare.upload_id;
         let mut parts = Vec::with_capacity(prepare.parts.len());
         let mut offset = 0u64;
-        for part in &prepare.parts {
+        for part in prepare.parts {
             if part.presigned_url.is_empty() {
                 return Err(Error::decode("upload part omitted presigned_url"));
             }
@@ -365,13 +378,13 @@ impl Client {
                 .checked_add(part_size as u64)
                 .filter(|end| *end <= size)
                 .ok_or_else(|| Error::decode("upload part size exceeds file"))?;
-            parts.push((part.clone(), offset, part_size));
+            parts.push((part, offset, part_size));
             offset = end;
         }
         if offset != size {
             return Err(Error::decode("upload parts do not cover the file"));
         }
-        let upload_id = &prepare.upload_id;
+        let upload_id = upload_id.as_str();
         let mut stream =
             futures_util::stream::iter(parts.into_iter().map(|(part, offset, size)| async move {
                 let chunk = source.read_part(offset, size).await?;
@@ -394,10 +407,7 @@ impl Client {
         file_name: &str,
         hashes: &MediaHashes,
     ) -> Result<UploadPrepare, Error> {
-        let route = match to {
-            Peer::User(_) => USER_UPLOAD_PREPARE,
-            Peer::Group(_) => GROUP_UPLOAD_PREPARE,
-        };
+        let route = peer_route(to, USER_UPLOAD_PREPARE, GROUP_UPLOAD_PREPARE);
         let body = json!({
             "file_type": file_type,
             "file_size": hashes.size.to_string(),
@@ -418,10 +428,7 @@ impl Client {
         chunk: &Bytes,
         delay: Duration,
     ) -> Result<(), Error> {
-        let route = match to {
-            Peer::User(_) => USER_UPLOAD_PART_FINISH,
-            Peer::Group(_) => GROUP_UPLOAD_PART_FINISH,
-        };
+        let route = peer_route(to, USER_UPLOAD_PART_FINISH, GROUP_UPLOAD_PART_FINISH);
         let md5 = md5_hex_async(chunk.clone()).await?;
         let body = json!({
             "upload_id": upload_id,
@@ -429,26 +436,11 @@ impl Client {
             "block_size": chunk.len().to_string(),
             "md5": md5,
         });
-        let mut attempt = 0u32;
-        loop {
-            match self
-                .request::<serde::de::IgnoredAny>(
-                    Method::POST,
-                    route,
-                    &[to.openid()],
-                    &[],
-                    Some(&body),
-                )
-                .await
-            {
-                Ok(_) => return Ok(()),
-                Err(error) if attempt < 2 && retryable(&error) => {
-                    tokio::time::sleep(delay * (1 << attempt)).await;
-                    attempt += 1;
-                }
-                Err(error) => return Err(error),
-            }
-        }
+        let path_args = [to.openid()];
+        retry_chunk(delay, |_| {
+            self.request_empty(Method::POST, route, &path_args, &[], Some(&body))
+        })
+        .await
     }
 
     async fn complete_chunked(
@@ -459,10 +451,7 @@ impl Client {
         size: u64,
         upload_id: &str,
     ) -> Result<UploadedMedia, Error> {
-        let route = match to {
-            Peer::User(_) => USER_FILES,
-            Peer::Group(_) => GROUP_FILES,
-        };
+        let route = peer_route(to, USER_FILES, GROUP_FILES);
         let body = json!({
             "file_type": file_type,
             "file_name": file_name,
@@ -480,17 +469,7 @@ impl Client {
         chunk: &Bytes,
         delay: Duration,
     ) -> Result<(), Error> {
-        let mut attempt = 0u32;
-        loop {
-            match self.put_chunk(url, chunk, attempt + 1).await {
-                Ok(()) => return Ok(()),
-                Err(error) if attempt < 2 && retryable(&error) => {
-                    tokio::time::sleep(delay * (1 << attempt)).await;
-                    attempt += 1;
-                }
-                Err(error) => return Err(error),
-            }
-        }
+        retry_chunk(delay, |attempt| self.put_chunk(url, chunk, attempt)).await
     }
 
     async fn put_chunk(&self, url: &str, chunk: &Bytes, attempt: u32) -> Result<(), Error> {
@@ -509,5 +488,20 @@ impl Client {
         } else {
             Err(upload_put_error(response, "chunk upload failed").await)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn media_hashes_reuses_md5_for_md5_10m_within_10m() {
+        let data = Bytes::from_static(b"hello chunked media");
+        let md5 = md5_hex(&data);
+        let hashes = MediaHashes::of_bytes(data, md5.clone()).await.unwrap();
+        assert_eq!(hashes.size, 19);
+        assert_eq!(hashes.md5, md5);
+        assert_eq!(hashes.md5_10m, md5);
     }
 }

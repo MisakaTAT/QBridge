@@ -1,4 +1,4 @@
-use super::{Client, http::pagination_query};
+use super::Client;
 use crate::{
     error::Error,
     message::{BlacklistOp, GroupInfo, Member, MemberPage, MuteOp},
@@ -40,7 +40,7 @@ impl Client {
             "member_openids": openids,
             "add_to_member_blacklist": add_to_blacklist,
         });
-        self.request::<serde::de::IgnoredAny>(
+        self.request_empty(
             Method::POST,
             GROUP_REMOVE_MEMBERS,
             &[group.as_str()],
@@ -48,7 +48,6 @@ impl Client {
             Some(&body),
         )
         .await
-        .map(|_| ())
     }
 
     pub async fn bot_group_state(&self, group: &GroupOpenId) -> Result<Value, Error> {
@@ -62,19 +61,8 @@ impl Client {
         cursor: Option<&str>,
         limit: Option<u32>,
     ) -> Result<Value, Error> {
-        let owned = pagination_query(cursor, limit);
-        let query = owned
-            .iter()
-            .map(|(key, value)| (*key, value.as_str()))
-            .collect::<Vec<_>>();
-        self.request(
-            Method::GET,
-            GROUP_JOIN_REQUESTS,
-            &[group.as_str()],
-            &query,
-            None,
-        )
-        .await
+        self.get_paginated(GROUP_JOIN_REQUESTS, &[group.as_str()], &[], cursor, limit)
+            .await
     }
 
     pub async fn group_blacklist(
@@ -83,19 +71,8 @@ impl Client {
         cursor: Option<&str>,
         limit: Option<u32>,
     ) -> Result<Value, Error> {
-        let owned = pagination_query(cursor, limit);
-        let query = owned
-            .iter()
-            .map(|(key, value)| (*key, value.as_str()))
-            .collect::<Vec<_>>();
-        self.request(
-            Method::GET,
-            GROUP_BLACKLIST,
-            &[group.as_str()],
-            &query,
-            None,
-        )
-        .await
+        self.get_paginated(GROUP_BLACKLIST, &[group.as_str()], &[], cursor, limit)
+            .await
     }
 
     pub async fn update_group_blacklist(
@@ -131,12 +108,7 @@ impl Client {
         cursor: Option<&str>,
         limit: Option<u32>,
     ) -> Result<Value, Error> {
-        let owned = pagination_query(cursor, limit);
-        let query = owned
-            .iter()
-            .map(|(key, value)| (*key, value.as_str()))
-            .collect::<Vec<_>>();
-        self.request(Method::GET, JOIN_STRATEGY, &[], &query, None)
+        self.get_paginated(JOIN_STRATEGY, &[], &[], cursor, limit)
             .await
     }
 
@@ -146,7 +118,7 @@ impl Client {
     }
 
     pub async fn join_strategy_execute(&self, id: &str) -> Result<(), Error> {
-        self.request::<serde::de::IgnoredAny>(
+        self.request_empty(
             Method::POST,
             JOIN_STRATEGY_EXECUTE,
             &[id],
@@ -154,7 +126,6 @@ impl Client {
             Some(&json!({})),
         )
         .await
-        .map(|_| ())
     }
 
     pub async fn join_strategy_whitelist(&self, id: &str, body: &Value) -> Result<Value, Error> {
@@ -169,9 +140,8 @@ impl Client {
     }
 
     pub async fn join_strategy_delete(&self, id: &str) -> Result<(), Error> {
-        self.request::<serde::de::IgnoredAny>(Method::DELETE, JOIN_STRATEGY_ITEM, &[id], &[], None)
+        self.request_empty(Method::DELETE, JOIN_STRATEGY_ITEM, &[id], &[], None)
             .await
-            .map(|_| ())
     }
 
     /// 审批入群申请。
@@ -193,7 +163,7 @@ impl Client {
         if !approve && let Some(reason) = reason.filter(|reason| !reason.is_empty()) {
             body["reject_reason"] = Value::String(reason.to_owned());
         }
-        self.request::<serde::de::IgnoredAny>(
+        self.request_empty(
             Method::POST,
             GROUP_APPROVE_JOIN,
             &[group.as_str(), member.as_str()],
@@ -201,7 +171,6 @@ impl Client {
             Some(&body),
         )
         .await
-        .map(|_| ())
     }
 
     pub async fn group_info(&self, group: &GroupOpenId) -> Result<GroupInfo, Error> {
@@ -235,11 +204,7 @@ impl Client {
         group: &GroupOpenId,
         cursor: Option<&str>,
     ) -> Result<MemberPage, Error> {
-        let mut query = Vec::new();
-        if let Some(cursor) = cursor.filter(|cursor| !cursor.is_empty()) {
-            query.push(("cursor", cursor));
-        }
-        self.request(Method::GET, GROUP_MEMBERS, &[group.as_str()], &query, None)
+        self.get_paginated(GROUP_MEMBERS, &[group.as_str()], &[], cursor, None)
             .await
     }
 
@@ -260,7 +225,7 @@ impl Client {
             Error::invalid_input(format!("cannot encode mute operations: {error}"))
         })?;
         let body = json!({ "members": members });
-        self.request::<serde::de::IgnoredAny>(
+        self.request_empty(
             Method::POST,
             GROUP_MUTE,
             &[group.as_str()],
@@ -268,6 +233,5 @@ impl Client {
             Some(&body),
         )
         .await
-        .map(|_| ())
     }
 }

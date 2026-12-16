@@ -1,6 +1,6 @@
 use super::{
     Client,
-    http::{log_media_put, network_error, path_segment, upload_put_error},
+    http::{log_media_put, network_error, upload_put_error},
     upload::{md5_hex_async, sha1_hex_async},
 };
 use crate::{error::Error, message::UploadedMediaImage};
@@ -150,25 +150,13 @@ impl Client {
 
     /// 分页查询有效 Markdown 图片素材列表。
     pub async fn media_images(&self, cursor: Option<&str>) -> Result<Value, Error> {
-        let mut query = Vec::new();
-        if let Some(cursor) = cursor.filter(|cursor| !cursor.is_empty()) {
-            query.push(("cursor", cursor));
-        }
-        self.request(Method::GET, MEDIA_IMAGES, &[], &query, None)
+        self.get_paginated(MEDIA_IMAGES, &[], &[], cursor, None)
             .await
     }
 
     /// 删除已上传的 Markdown 图片素材，释放配额。
     pub async fn delete_media_image(&self, image_id: &str) -> Result<(), Error> {
-        let image_id = path_segment(image_id, "image_id")?;
-        self.request::<serde::de::IgnoredAny>(
-            Method::DELETE,
-            MEDIA_IMAGE_DELETE,
-            &[image_id],
-            &[],
-            None,
-        )
-        .await
-        .map(|_| ())
+        self.request_empty(Method::DELETE, MEDIA_IMAGE_DELETE, &[image_id], &[], None)
+            .await
     }
 }

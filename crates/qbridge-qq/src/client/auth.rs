@@ -15,7 +15,13 @@ const TOKEN_MARGIN: Duration = Duration::from_secs(60);
 
 pub(super) struct CachedToken {
     pub(super) value: String,
+    pub(super) header: HeaderValue,
     pub(super) deadline: Instant,
+}
+
+pub(super) struct AuthToken {
+    pub(super) value: String,
+    pub(super) header: HeaderValue,
 }
 
 #[derive(Deserialize)]
@@ -41,34 +47,46 @@ fn deserialize_seconds<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Res
 impl Client {
     /// 获取 access token，临近过期时自动刷新。
     pub async fn access_token(&self) -> Result<String, Error> {
-        Ok(self.access_token_with_cache_status().await?.0)
+        Ok(self.auth_token().await?.value)
+    }
+
+    pub(super) async fn auth_token(&self) -> Result<AuthToken, Error> {
+        Ok(self.auth_token_with_cache_status().await?.0)
     }
 
     /// 返回 `(token, from_cache)`，便于调用方在缓存令牌失效时精确重试一次。
-    pub(super) async fn access_token_with_cache_status(&self) -> Result<(String, bool), Error> {
+    pub(super) async fn auth_token_with_cache_status(&self) -> Result<(AuthToken, bool), Error> {
         let mut cached = self.token.lock().await;
         if let Some(token) = cached.as_ref()
             && token.deadline > Instant::now()
         {
-            return Ok((token.value.clone(), true));
+            return Ok((
+                AuthToken {
+                    value: token.value.clone(),
+                    header: token.header.clone(),
+                },
+                true,
+            ));
         }
-        let (value, expires_in) = self.fetch_token().await.map_err(|error| match error {
-            Error::Auth(detail) => Error::auth(format!("getAppAccessToken {detail}")),
-            Error::Network(detail) => Error::network(format!("getAppAccessToken: {detail}")),
-            Error::Decode(detail) => Error::decode(format!("getAppAccessToken: {detail}")),
-            other => other,
-        })?;
+        let (value, header, expires_in) =
+            self.fetch_token().await.map_err(|error| match error {
+                Error::Auth(detail) => Error::auth(format!("getAppAccessToken {detail}")),
+                Error::Network(detail) => Error::network(format!("getAppAccessToken: {detail}")),
+                Error::Decode(detail) => Error::decode(format!("getAppAccessToken: {detail}")),
+                other => other,
+            })?;
         let lifetime = Duration::from_secs(expires_in);
         let margin = (lifetime / 10).min(TOKEN_MARGIN);
         let deadline = Instant::now() + lifetime.saturating_sub(margin);
         *cached = Some(CachedToken {
             value: value.clone(),
+            header: header.clone(),
             deadline,
         });
-        Ok((value, false))
+        Ok((AuthToken { value, header }, false))
     }
 
-    async fn fetch_token(&self) -> Result<(String, u64), Error> {
+    async fn fetch_token(&self) -> Result<(String, HeaderValue, u64), Error> {
         let started = Instant::now();
         let response = self
             .http
@@ -132,13 +150,13 @@ impl Client {
         if response.expires_in == 0 {
             return Err(Error::decode("token response omitted expires_in"));
         }
-        HeaderValue::from_str(&format!("QQBot {}", response.access_token))?;
+        let header = HeaderValue::from_str(&format!("QQBot {}", response.access_token))?;
         tracing::debug!(
             http_status = status.as_u16(),
             elapsed_ms = started.elapsed().as_millis() as u64,
             "QQ access token refreshed"
         );
-        Ok((response.access_token, response.expires_in))
+        Ok((response.access_token, header, response.expires_in))
     }
 
     pub(super) async fn invalidate_token(&self, failed_token: &str) {

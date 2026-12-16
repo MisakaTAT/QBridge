@@ -93,11 +93,10 @@ pub struct InputNotify {
 }
 
 impl OutgoingMessage {
-    /// `msg_type=0`：纯文本。
-    pub fn text(content: impl Into<String>) -> Self {
+    fn empty(msg_type: u8) -> Self {
         Self {
-            msg_type: 0,
-            content: Some(content.into()),
+            msg_type,
+            content: None,
             markdown: None,
             keyboard: None,
             media: None,
@@ -108,101 +107,61 @@ impl OutgoingMessage {
             ark: None,
             input_notify: None,
             is_wakeup: false,
+        }
+    }
+
+    /// `msg_type=0`：纯文本。
+    pub fn text(content: impl Into<String>) -> Self {
+        Self {
+            content: Some(content.into()),
+            ..Self::empty(0)
         }
     }
 
     /// `msg_type=2`：Markdown，可附带键盘。
     pub fn markdown(markdown: Markdown, keyboard: Option<Keyboard>) -> Self {
         Self {
-            msg_type: 2,
-            content: None,
             markdown: Some(markdown),
             keyboard,
-            media: None,
-            msg_id: None,
-            msg_seq: None,
-            message_reference: None,
-            card: None,
-            ark: None,
-            input_notify: None,
-            is_wakeup: false,
+            ..Self::empty(2)
         }
     }
 
     /// `msg_type=3`：Ark 模板卡片。
     pub fn ark(ark: Ark) -> Self {
         Self {
-            msg_type: 3,
-            content: None,
-            markdown: None,
-            keyboard: None,
-            media: None,
-            msg_id: None,
-            msg_seq: None,
-            message_reference: None,
-            card: None,
             ark: Some(ark),
-            input_notify: None,
-            is_wakeup: false,
+            ..Self::empty(3)
         }
     }
 
     /// `msg_type=7`：已上传的富媒体，可附带文本。
     pub fn media(file_info: impl Into<String>, content: Option<String>) -> Self {
         Self {
-            msg_type: 7,
             content,
-            markdown: None,
-            keyboard: None,
             media: Some(MediaReference {
                 file_info: file_info.into(),
             }),
-            msg_id: None,
-            msg_seq: None,
-            message_reference: None,
-            card: None,
-            ark: None,
-            input_notify: None,
-            is_wakeup: false,
+            ..Self::empty(7)
         }
     }
 
     /// `msg_type=8`：图文卡片（群聊与单聊）。
     pub fn card(card: Card) -> Self {
         Self {
-            msg_type: 8,
-            content: None,
-            markdown: None,
-            keyboard: None,
-            media: None,
-            msg_id: None,
-            msg_seq: None,
-            message_reference: None,
             card: Some(card),
-            ark: None,
-            input_notify: None,
-            is_wakeup: false,
+            ..Self::empty(8)
         }
     }
 
     /// `msg_type=6`：单聊输入状态通知。
     pub fn input_notify(input_type: u8, input_second: u16) -> Self {
         Self {
-            msg_type: 6,
-            content: None,
-            markdown: None,
-            keyboard: None,
-            media: None,
-            msg_id: None,
-            msg_seq: None,
-            message_reference: None,
-            card: None,
-            ark: None,
             input_notify: Some(InputNotify {
                 input_type,
                 input_second,
             }),
-            is_wakeup: false,
+            ..Self::empty(6)
         }
     }
 
@@ -322,12 +281,10 @@ pub struct MediaUpload {
     pub source: MediaSource,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
-#[serde(untagged)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum MediaSource {
     Url {
         url: String,
-        #[serde(skip_serializing_if = "Option::is_none")]
         file_name: Option<String>,
     },
     Data {

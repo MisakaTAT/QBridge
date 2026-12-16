@@ -1,10 +1,46 @@
-use super::{Client, Failure, discover_gateway};
+use super::{Client, Failure, Shard, ShardConfig, discover_gateway, resolve_shards};
 use axum::{
     Json, Router,
     http::StatusCode,
     routing::{get, post},
 };
 use serde_json::{Value, json};
+
+#[test]
+fn shard_config_validate_and_resolve_shards() {
+    assert!(ShardConfig::Auto.validate().is_ok());
+    assert!(ShardConfig::Count(2).validate().is_ok());
+    assert!(ShardConfig::Single { id: 1, count: 3 }.validate().is_ok());
+    assert!(matches!(
+        ShardConfig::Count(0).validate(),
+        Err(crate::Error::InvalidInput(_))
+    ));
+    assert!(matches!(
+        ShardConfig::Single { id: 0, count: 0 }.validate(),
+        Err(crate::Error::InvalidInput(_))
+    ));
+    assert!(matches!(
+        ShardConfig::Single { id: 2, count: 2 }.validate(),
+        Err(crate::Error::InvalidInput(_))
+    ));
+
+    assert_eq!(
+        resolve_shards(ShardConfig::Auto, 2),
+        vec![Shard { id: 0, count: 2 }, Shard { id: 1, count: 2 }]
+    );
+    assert_eq!(
+        resolve_shards(ShardConfig::Count(3), 1),
+        vec![
+            Shard { id: 0, count: 3 },
+            Shard { id: 1, count: 3 },
+            Shard { id: 2, count: 3 },
+        ]
+    );
+    assert_eq!(
+        resolve_shards(ShardConfig::Single { id: 1, count: 4 }, 2),
+        vec![Shard { id: 1, count: 4 }]
+    );
+}
 
 #[test]
 fn parser_cause_gateway_and_endpoint_urls() {

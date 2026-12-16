@@ -18,7 +18,7 @@ use crate::{
     openid::{GroupOpenId, Peer, UserOpenId},
 };
 use auth::CachedToken;
-use http::{endpoint, network_error, pagination_query, path_segment};
+use http::{endpoint, network_error, peer_route};
 use reqwest::{Client as HttpClient, Method, header::HeaderValue};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -208,10 +208,7 @@ impl Client {
         to: &Peer,
         body: &OutgoingMessage,
     ) -> Result<SentMessage, Error> {
-        let route = match to {
-            Peer::User(_) => USER_MESSAGES,
-            Peer::Group(_) => GROUP_MESSAGES,
-        };
+        let route = peer_route(to, USER_MESSAGES, GROUP_MESSAGES);
         self.request_json(Method::POST, route, &[to.openid()], &[], Some(body))
             .await
     }
@@ -238,30 +235,16 @@ impl Client {
         to: &Peer,
         body: &MediaUpload,
     ) -> Result<UploadedMedia, Error> {
-        let route = match to {
-            Peer::User(_) => USER_FILES,
-            Peer::Group(_) => GROUP_FILES,
-        };
+        let route = peer_route(to, USER_FILES, GROUP_FILES);
         self.request_json(Method::POST, route, &[to.openid()], &[], Some(body))
             .await
     }
 
     /// 撤回机器人自己发送的消息。
     pub async fn recall(&self, to: &Peer, message_id: &str) -> Result<(), Error> {
-        let message_id = path_segment(message_id, "message_id")?;
-        let route = match to {
-            Peer::User(_) => USER_RECALL,
-            Peer::Group(_) => GROUP_RECALL,
-        };
-        self.request::<serde::de::IgnoredAny>(
-            Method::DELETE,
-            route,
-            &[to.openid(), message_id],
-            &[],
-            None,
-        )
-        .await
-        .map(|_| ())
+        let route = peer_route(to, USER_RECALL, GROUP_RECALL);
+        self.request_empty(Method::DELETE, route, &[to.openid(), message_id], &[], None)
+            .await
     }
 
     /// 撤回群消息，可选择隐藏撤回提示。
@@ -271,21 +254,19 @@ impl Client {
         message_id: &str,
         hide_tip: bool,
     ) -> Result<(), Error> {
-        let message_id = path_segment(message_id, "message_id")?;
-        let query = if hide_tip {
-            vec![("hidetip", "true")]
+        let query: &[(&str, &str)] = if hide_tip {
+            &[("hidetip", "true")]
         } else {
-            Vec::new()
+            &[]
         };
-        self.request::<serde::de::IgnoredAny>(
+        self.request_empty(
             Method::DELETE,
             GROUP_RECALL,
             &[group.as_str(), message_id],
-            &query,
+            query,
             None,
         )
         .await
-        .map(|_| ())
     }
 
     pub async fn generate_share_link(&self, callback_data: Option<&str>) -> Result<String, Error> {
@@ -314,13 +295,8 @@ impl Client {
         if scope.is_empty() {
             return Err(Error::invalid_input("panel scope is required"));
         }
-        let mut owned = vec![("scope", scope.to_owned())];
-        owned.extend(pagination_query(cursor, limit));
-        let query = owned
-            .iter()
-            .map(|(key, value)| (*key, value.as_str()))
-            .collect::<Vec<_>>();
-        self.request(Method::GET, PANELS, &[], &query, None).await
+        self.get_paginated(PANELS, &[], &[("scope", scope)], cursor, limit)
+            .await
     }
 
     pub async fn create_panel(&self, body: &Value) -> Result<Value, Error> {
@@ -338,15 +314,13 @@ impl Client {
     }
 
     pub async fn delete_panel(&self, id: &str) -> Result<(), Error> {
-        self.request::<serde::de::IgnoredAny>(Method::DELETE, PANEL, &[id], &[], None)
+        self.request_empty(Method::DELETE, PANEL, &[id], &[], None)
             .await
-            .map(|_| ())
     }
 
     pub async fn set_panel_target(&self, id: &str, body: &Value) -> Result<(), Error> {
-        self.request::<serde::de::IgnoredAny>(Method::PUT, PANEL_TARGET, &[id], &[], Some(body))
+        self.request_empty(Method::PUT, PANEL_TARGET, &[id], &[], Some(body))
             .await
-            .map(|_| ())
     }
 
     /// QQ 官方头像直链（openid 不是 QQ 号，必须使用 qqapp 形式）。
@@ -367,11 +341,9 @@ impl Client {
 
     /// 回应互动事件。
     pub async fn ack_interaction(&self, id: &str, code: u8) -> Result<(), Error> {
-        let id = path_segment(id, "interaction_id")?;
         let body = json!({ "code": code });
-        self.request::<serde::de::IgnoredAny>(Method::PUT, INTERACTION_ACK, &[id], &[], Some(&body))
+        self.request_empty(Method::PUT, INTERACTION_ACK, &[id], &[], Some(&body))
             .await
-            .map(|_| ())
     }
 
     /// 获取 Gateway WebSocket 地址。

@@ -61,6 +61,21 @@ pub enum ShardConfig {
     Single { id: u32, count: u32 },
 }
 
+impl ShardConfig {
+    /// 校验分片策略是否合法（零分配）。
+    pub fn validate(&self) -> Result<(), Error> {
+        match *self {
+            Self::Auto => Ok(()),
+            Self::Count(0) => Err(Error::invalid_input("gateway shard count must be positive")),
+            Self::Count(_) => Ok(()),
+            Self::Single { id, count } if count == 0 || id >= count => Err(Error::invalid_input(
+                "invalid gateway shard specification: shard id must be smaller than shard count",
+            )),
+            Self::Single { .. } => Ok(()),
+        }
+    }
+}
+
 /// 可持久化的 Gateway 会话。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Session {
@@ -252,7 +267,7 @@ async fn discover_gateway(client: &Client) -> Result<DiscoveredGateway, Failure>
                 .max(1);
             Ok(DiscoveredGateway {
                 url,
-                shards: bot.shards.max(1),
+                shards: bot.shards,
                 max_concurrency,
             })
         }
@@ -274,22 +289,18 @@ async fn discover_gateway(client: &Client) -> Result<DiscoveredGateway, Failure>
     }
 }
 
-fn resolve_shards(setting: ShardConfig, recommended: u32) -> Result<Vec<Shard>, Error> {
+fn resolve_shards(setting: ShardConfig, recommended: u32) -> Vec<Shard> {
+    debug_assert!(setting.validate().is_ok());
+    debug_assert!(recommended >= 1);
     match setting {
-        ShardConfig::Auto => {
-            let count = recommended.max(1);
-            Ok((0..count).map(|id| Shard { id, count }).collect())
-        }
-        ShardConfig::Count(0) => Err(Error::invalid_input("gateway shard count must be positive")),
-        ShardConfig::Count(count) => Ok((0..count).map(|id| Shard { id, count }).collect()),
-        ShardConfig::Single { id, count } => {
-            if count == 0 || id >= count {
-                return Err(Error::invalid_input(
-                    "invalid gateway shard specification: shard id must be smaller than shard count",
-                ));
-            }
-            Ok(vec![Shard { id, count }])
-        }
+        ShardConfig::Auto => (0..recommended)
+            .map(|id| Shard {
+                id,
+                count: recommended,
+            })
+            .collect(),
+        ShardConfig::Count(count) => (0..count).map(|id| Shard { id, count }).collect(),
+        ShardConfig::Single { id, count } => vec![Shard { id, count }],
     }
 }
 
@@ -398,7 +409,7 @@ async fn run(
     out: mpsc::Sender<DispatchItem>,
     online: Arc<AtomicBool>,
 ) {
-    if let Err(error) = resolve_shards(config.shard, 1) {
+    if let Err(error) = config.shard.validate() {
         tracing::warn!(
             reason = %error.log_detail(),
             "QQ Gateway terminated by invalid shard configuration"
@@ -426,16 +437,7 @@ async fn run(
             }
         }
     };
-    let shards = match resolve_shards(config.shard, discovered.shards) {
-        Ok(shards) => shards,
-        Err(error) => {
-            tracing::warn!(
-                reason = %error.log_detail(),
-                "QQ Gateway terminated by invalid shard configuration"
-            );
-            return;
-        }
-    };
+    let shards = resolve_shards(config.shard, discovered.shards);
     let tracker = Arc::new(OnlineTracker::new(online));
     let limiter = Arc::new(IdentifyLimiter::new(
         discovered.max_concurrency,

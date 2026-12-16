@@ -1,13 +1,77 @@
-use super::Client;
-use crate::{error::Error, redact};
+use super::{Client, StreamRequest, auth::AuthToken};
+use crate::{
+    error::Error,
+    message::{MediaSource, MediaUpload, OutgoingMessage},
+    openid::Peer,
+    redact,
+};
 use reqwest::{Method, Response, header::InvalidHeaderValue};
 use serde::{Serialize, de::DeserializeOwned};
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::time::Instant;
 use tracing::Instrument;
 use url::Url;
 
 const BODY_LIMIT: usize = 1024 * 1024;
+
+pub(super) trait LoggableBody: Serialize {
+    fn redact_for_log(&self) -> Option<String>;
+}
+
+impl LoggableBody for Value {
+    fn redact_for_log(&self) -> Option<String> {
+        Some(redact::value(self).to_string())
+    }
+}
+
+impl LoggableBody for OutgoingMessage {
+    fn redact_for_log(&self) -> Option<String> {
+        serde_json::to_string(self)
+            .ok()
+            .map(|text| redact::text(&text))
+    }
+}
+
+impl LoggableBody for StreamRequest {
+    fn redact_for_log(&self) -> Option<String> {
+        serde_json::to_string(self)
+            .ok()
+            .map(|text| redact::text(&text))
+    }
+}
+
+impl LoggableBody for MediaUpload {
+    fn redact_for_log(&self) -> Option<String> {
+        let summary = match &self.source {
+            MediaSource::Url { url, file_name } => {
+                let mut map = serde_json::Map::with_capacity(4);
+                map.insert("file_type".into(), json!(self.file_type));
+                map.insert("srv_send_msg".into(), json!(false));
+                map.insert("url".into(), Value::String(redact::text(url)));
+                if let Some(file_name) = file_name {
+                    map.insert("file_name".into(), Value::String(redact::text(file_name)));
+                }
+                Value::Object(map)
+            }
+            MediaSource::Data {
+                file_data,
+                file_name,
+            } => json!({
+                "file_type": self.file_type,
+                "srv_send_msg": false,
+                "file_data": redact::base64_field(file_data),
+                "file_name": redact::text_cow(file_name),
+            }),
+        };
+        serde_json::to_string(&summary).ok()
+    }
+}
+
+impl LoggableBody for () {
+    fn redact_for_log(&self) -> Option<String> {
+        None
+    }
+}
 
 impl Client {
     /// 所有 HTTP 接口的唯一入口（`Value` 请求体）。
@@ -23,8 +87,45 @@ impl Client {
             .await
     }
 
+    /// 忽略响应体的 HTTP 请求入口。
+    pub(super) async fn request_empty(
+        &self,
+        method: Method,
+        route: &'static str,
+        path_args: &[&str],
+        query: &[(&str, &str)],
+        body: Option<&Value>,
+    ) -> Result<(), Error> {
+        let _: serde::de::IgnoredAny = self
+            .request_json(method, route, path_args, query, body)
+            .await?;
+        Ok(())
+    }
+
+    /// 发起带可选分页参数（`cursor` / `limit`）的 GET 请求。
+    pub(super) async fn get_paginated<T: DeserializeOwned>(
+        &self,
+        route: &'static str,
+        path_args: &[&str],
+        extra_query: &[(&str, &str)],
+        cursor: Option<&str>,
+        limit: Option<u32>,
+    ) -> Result<T, Error> {
+        let limit_text = limit.map(|value| value.to_string());
+        let mut query = Vec::with_capacity(extra_query.len() + 2);
+        query.extend_from_slice(extra_query);
+        if let Some(cursor) = cursor.filter(|cursor| !cursor.is_empty()) {
+            query.push(("cursor", cursor));
+        }
+        if let Some(limit) = limit_text.as_deref() {
+            query.push(("limit", limit));
+        }
+        self.request(Method::GET, route, path_args, &query, None)
+            .await
+    }
+
     /// 泛型 `Serialize` 请求入口，避免大载荷额外构造中间 `serde_json::Value`。
-    pub(super) async fn request_json<T: DeserializeOwned, B: Serialize + ?Sized>(
+    pub(super) async fn request_json<T: DeserializeOwned, B: LoggableBody + ?Sized>(
         &self,
         method: Method,
         route: &'static str,
@@ -42,9 +143,9 @@ impl Client {
         async {
             if tracing::enabled!(tracing::Level::DEBUG)
                 && let Some(body) = body
-                && let Ok(value) = serde_json::to_value(body)
+                && let Some(redacted) = body.redact_for_log()
             {
-                tracing::debug!(body = %redact::value(&value), "QQ API request body");
+                tracing::debug!(body = %redacted, "QQ API request body");
             }
             let result = self
                 .execute_request::<T, B>(method, route, path_args, query, body)
@@ -80,14 +181,15 @@ impl Client {
             http_status = tracing::field::Empty
         );
         async move {
-            let (token, from_cache) = self.access_token_with_cache_status().await?;
+            let path = fill_route(route, &[])?;
+            let (token, from_cache) = self.auth_token_with_cache_status().await?;
             let result = match self
-                .execute_with_token::<T, ()>(method.clone(), route, &[], &[], None, &token)
+                .execute_with_token::<T, ()>(method.clone(), &path, &[], None, &token)
                 .await
             {
                 Err(Error::Auth(_)) if from_cache => {
-                    let fresh = self.access_token().await?;
-                    self.execute_with_token::<T, ()>(method, route, &[], &[], None, &fresh)
+                    let fresh = self.auth_token().await?;
+                    self.execute_with_token::<T, ()>(method, &path, &[], None, &fresh)
                         .await
                 }
                 other => other,
@@ -117,29 +219,28 @@ impl Client {
         query: &[(&str, &str)],
         body: Option<&B>,
     ) -> Result<T, Error> {
-        let token = self.access_token().await?;
-        self.execute_with_token(method, route, path_args, query, body, &token)
+        let path = fill_route(route, path_args)?;
+        let token = self.auth_token().await?;
+        self.execute_with_token(method, &path, query, body, &token)
             .await
     }
 
     async fn execute_with_token<T: DeserializeOwned, B: Serialize + ?Sized>(
         &self,
         method: Method,
-        route: &str,
-        path_args: &[&str],
+        path: &str,
         query: &[(&str, &str)],
         body: Option<&B>,
-        token: &str,
+        token: &AuthToken,
     ) -> Result<T, Error> {
-        let path = fill_route(route, path_args)?;
         let url = self
             .base
-            .join(&path)
+            .join(path)
             .map_err(|error| Error::invalid_input(format!("cannot build API URL: {error}")))?;
         let mut request = self
             .http
             .request(method, url)
-            .header("Authorization", format!("QQBot {token}"))
+            .header("Authorization", token.header.clone())
             .header("X-Union-Appid", &self.app_id);
         if let Some(body) = body {
             request = request.json(body);
@@ -158,7 +259,7 @@ impl Client {
             parse_response_body(&bytes, status)
         };
         if status == reqwest::StatusCode::UNAUTHORIZED {
-            self.invalidate_token(token).await;
+            self.invalidate_token(&token.value).await;
             let (code, message, trace_id) = error_body(parsed, header_trace_id);
             return Err(Error::auth(format_auth_detail(
                 status.as_u16(),
@@ -170,7 +271,7 @@ impl Client {
         if status == reqwest::StatusCode::FORBIDDEN {
             let (code, message, trace_id) = error_body(parsed, header_trace_id);
             if let Some(code) = code
-                && !token_invalid(code)
+                && !Error::is_token_invalid_code(code)
             {
                 return Err(Error::Api {
                     http_status: status.as_u16(),
@@ -179,7 +280,7 @@ impl Client {
                     trace_id,
                 });
             }
-            self.invalidate_token(token).await;
+            self.invalidate_token(&token.value).await;
             return Err(Error::auth(format_auth_detail(
                 status.as_u16(),
                 code,
@@ -204,8 +305,8 @@ impl Client {
         if let Some(code) = body_code
             && code != 0
         {
-            if token_invalid(code) {
-                self.invalidate_token(token).await;
+            if Error::is_token_invalid_code(code) {
+                self.invalidate_token(&token.value).await;
             }
             return Err(Error::Api {
                 http_status: status.as_u16(),
@@ -229,18 +330,11 @@ impl Client {
     }
 }
 
-pub(super) fn pagination_query(
-    cursor: Option<&str>,
-    limit: Option<u32>,
-) -> Vec<(&'static str, String)> {
-    let mut query = Vec::new();
-    if let Some(cursor) = cursor.filter(|cursor| !cursor.is_empty()) {
-        query.push(("cursor", cursor.to_owned()));
+pub(super) fn peer_route(to: &Peer, user: &'static str, group: &'static str) -> &'static str {
+    match to {
+        Peer::User(_) => user,
+        Peer::Group(_) => group,
     }
-    if let Some(limit) = limit {
-        query.push(("limit", limit.to_string()));
-    }
-    query
 }
 
 pub(super) fn endpoint(raw: &str) -> Result<Url, Error> {
@@ -274,31 +368,33 @@ fn fill_route(route: &str, path_args: &[&str]) -> Result<String, Error> {
         path.push_str(&rest[..start]);
         let after = &rest[start + 1..];
         let Some(end) = after.find('}') else {
-            return Err(Error::invalid_input("malformed route template"));
+            debug_assert!(false, "malformed route template: {route}");
+            break;
         };
         let name = &after[..end];
-        if name.is_empty() {
-            return Err(Error::invalid_input("malformed route template"));
+        debug_assert!(
+            !name.is_empty(),
+            "empty placeholder in route template: {route}"
+        );
+        debug_assert!(
+            index < path_args.len(),
+            "missing route argument `{name}` for template `{route}`"
+        );
+        let argument = path_args[index];
+        if argument.is_empty() {
+            return Err(Error::invalid_input(format!("invalid {name}")));
         }
-        let Some(argument) = path_args.get(index) else {
-            return Err(Error::invalid_input("route argument missing"));
-        };
         path.push_str(&encode_path_segment(argument));
         index += 1;
         rest = &after[end + 1..];
     }
     path.push_str(rest);
-    if index != path_args.len() {
-        return Err(Error::invalid_input("unused route argument"));
-    }
+    debug_assert_eq!(
+        index,
+        path_args.len(),
+        "unused route argument for template `{route}`"
+    );
     Ok(path)
-}
-
-pub(super) fn path_segment<'a>(value: &'a str, label: &str) -> Result<&'a str, Error> {
-    if value.is_empty() {
-        return Err(Error::invalid_input(format!("invalid {label}")));
-    }
-    Ok(value)
 }
 
 fn encode_path_segment(value: &str) -> String {
@@ -482,12 +578,39 @@ pub(super) fn platform_message(value: &Value) -> String {
     String::new()
 }
 
-fn token_invalid(code: i64) -> bool {
-    Error::is_token_invalid_code(code)
-}
-
 impl From<InvalidHeaderValue> for Error {
     fn from(error: InvalidHeaderValue) -> Self {
         Self::auth(format!("invalid access token header: {error}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fill_route_rejects_empty_path_segment_with_placeholder_name() {
+        let error = fill_route("/v2/panels/{panel_id}/target", &[""]).unwrap_err();
+        assert!(matches!(error, Error::InvalidInput(_)));
+        assert!(error.to_string().contains("invalid panel_id"), "{error}");
+
+        let path = fill_route("/v2/panels/{panel_id}/target", &["a/b"]).unwrap();
+        assert_eq!(path, "/v2/panels/a%2Fb/target");
+    }
+
+    #[test]
+    fn loggable_media_upload_redacts_base64_without_echoing_payload() {
+        let payload = "A".repeat(4096);
+        let upload = MediaUpload {
+            file_type: 1,
+            source: MediaSource::Data {
+                file_data: payload,
+                file_name: "demo.png".into(),
+            },
+        };
+        let logged = upload.redact_for_log().unwrap();
+        assert!(logged.contains("demo.png"), "{logged}");
+        assert!(logged.contains("4096 characters"), "{logged}");
+        assert!(logged.len() < 400, "{logged}");
     }
 }

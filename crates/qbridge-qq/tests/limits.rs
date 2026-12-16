@@ -145,7 +145,6 @@ fn gateway_close_codes_match_official_rules() {
     for code in [4001, 4002, 4004, 4010, 4011, 4012, 4013, 4014, 4914, 4915] {
         assert!(ws_codes::is_fatal(code), "expected {code} to be fatal");
         assert!(!ws_codes::should_reset_session(code));
-        assert!(!ws_codes::is_resumable(code));
         assert!(ws_codes::reason(code).is_some());
     }
     for code in [4006, 4007, 4900, 4905, 4913] {
@@ -154,13 +153,11 @@ fn gateway_close_codes_match_official_rules() {
             ws_codes::should_reset_session(code),
             "expected {code} to reset session"
         );
-        assert!(!ws_codes::is_resumable(code));
         assert!(ws_codes::reason(code).is_some());
     }
     for code in [4008, 4009] {
         assert!(!ws_codes::is_fatal(code));
         assert!(!ws_codes::should_reset_session(code));
-        assert!(ws_codes::is_resumable(code));
         assert!(ws_codes::reason(code).is_some());
     }
 }

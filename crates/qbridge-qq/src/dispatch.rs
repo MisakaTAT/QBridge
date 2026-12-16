@@ -225,48 +225,21 @@ fn deserialize_opt_timestamp<'de, D>(deserializer: D) -> Result<Option<String>, 
 where
     D: serde::Deserializer<'de>,
 {
-    struct TimestampVisitor;
-
-    impl<'de> serde::de::Visitor<'de> for TimestampVisitor {
-        type Value = Option<String>;
-
-        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            formatter.write_str("a timestamp string or integer")
-        }
-
-        fn visit_none<E>(self) -> Result<Self::Value, E> {
-            Ok(None)
-        }
-
-        fn visit_unit<E>(self) -> Result<Self::Value, E> {
-            Ok(None)
-        }
-
-        fn visit_some<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
-        where
-            D: serde::Deserializer<'de>,
-        {
-            deserializer.deserialize_any(self)
-        }
-
-        fn visit_str<E>(self, value: &str) -> Result<Self::Value, E> {
-            Ok(Some(value.to_owned()))
-        }
-
-        fn visit_string<E>(self, value: String) -> Result<Self::Value, E> {
-            Ok(Some(value))
-        }
-
-        fn visit_i64<E>(self, value: i64) -> Result<Self::Value, E> {
-            Ok(Some(value.to_string()))
-        }
-
-        fn visit_u64<E>(self, value: u64) -> Result<Self::Value, E> {
-            Ok(Some(value.to_string()))
-        }
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum RawTimestamp {
+        String(String),
+        Signed(i64),
+        Unsigned(u64),
     }
 
-    deserializer.deserialize_option(TimestampVisitor)
+    Ok(
+        Option::<RawTimestamp>::deserialize(deserializer)?.map(|value| match value {
+            RawTimestamp::String(text) => text,
+            RawTimestamp::Signed(number) => number.to_string(),
+            RawTimestamp::Unsigned(number) => number.to_string(),
+        }),
+    )
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -396,4 +369,27 @@ pub struct GroupJoinRequest {
     pub verify_info: Option<Value>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deserialize_opt_timestamp_accepts_string_int_and_null() {
+        let from_str: UserEvent =
+            serde_json::from_str(r#"{"openid":"u1","timestamp":"2026-01-01T00:00:00Z"}"#).unwrap();
+        assert_eq!(from_str.timestamp.as_deref(), Some("2026-01-01T00:00:00Z"));
+
+        let from_int: UserEvent =
+            serde_json::from_str(r#"{"openid":"u1","timestamp":1700000000}"#).unwrap();
+        assert_eq!(from_int.timestamp.as_deref(), Some("1700000000"));
+
+        let from_null: UserEvent =
+            serde_json::from_str(r#"{"openid":"u1","timestamp":null}"#).unwrap();
+        assert_eq!(from_null.timestamp, None);
+
+        let omitted: UserEvent = serde_json::from_str(r#"{"openid":"u1"}"#).unwrap();
+        assert_eq!(omitted.timestamp, None);
+    }
 }

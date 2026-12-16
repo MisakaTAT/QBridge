@@ -376,11 +376,6 @@ pub mod ws_codes {
         )
     }
 
-    /// 可保留会话尝试 RESUME 重连的关闭码（如 `4008`、`4009`）。
-    pub fn is_resumable(code: u16) -> bool {
-        matches!(code, RATE_LIMITED | SESSION_EXPIRED)
-    }
-
     /// 返回官方 WebSocket 关闭码对应的原因说明。
     pub fn reason(code: u16) -> Option<&'static str> {
         match code {

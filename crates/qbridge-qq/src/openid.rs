@@ -9,10 +9,16 @@ use std::{fmt, str::FromStr};
 pub struct OpenIdError;
 
 macro_rules! define_openid {
-    ($name:ident, $label:literal) => {
-        #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-        #[serde(try_from = "String", into = "String")]
+    ($name:ident) => {
+        #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Deserialize)]
+        #[serde(try_from = "String")]
         pub struct $name(String);
+
+        impl Serialize for $name {
+            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                serializer.serialize_str(&self.0)
+            }
+        }
 
         impl $name {
             /// 校验并构造 OpenID。
@@ -77,9 +83,9 @@ macro_rules! define_openid {
     };
 }
 
-define_openid!(UserOpenId, "user");
-define_openid!(GroupOpenId, "group");
-define_openid!(MemberOpenId, "member");
+define_openid!(UserOpenId);
+define_openid!(GroupOpenId);
+define_openid!(MemberOpenId);
 
 /// QQ 消息的接收方：单聊用户或群聊。
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]

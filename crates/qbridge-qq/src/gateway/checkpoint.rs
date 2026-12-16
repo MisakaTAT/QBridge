@@ -1,5 +1,4 @@
 use super::{Session, SessionStore, Shard};
-use crate::redact;
 use std::sync::Arc;
 use tokio::sync::Mutex;
 
@@ -38,7 +37,7 @@ impl GatewayAcknowledgement {
             Err(error) => tracing::warn!(
                 shard_id = self.writer.shard.id,
                 shard_count = self.writer.shard.count,
-                reason = %redact::text(&error.to_string()),
+                reason = %error.log_detail(),
                 "cannot persist Gateway checkpoint"
             ),
         }
@@ -79,7 +78,7 @@ impl CheckpointWriter {
             tracing::warn!(
                 shard_id = self.shard.id,
                 shard_count = self.shard.count,
-                reason = %redact::text(&error.to_string()),
+                reason = %error.log_detail(),
                 "cannot clear Gateway checkpoint"
             );
         }

@@ -8,7 +8,7 @@ use crate::{dispatch::Envelope, error::Error, redact};
 use axum::{
     Json, Router,
     body::{Bytes, to_bytes},
-    extract::{DefaultBodyLimit, Request, State},
+    extract::{Request, State},
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     routing::post,
@@ -71,7 +71,7 @@ pub struct WebhookConfig {
 /// 验签与回调验证所需的密钥。
 #[derive(Clone)]
 pub struct Webhook {
-    signing: Arc<SigningKey>,
+    signing: SigningKey,
     verifying: VerifyingKey,
 }
 
@@ -84,10 +84,7 @@ impl Webhook {
         let seed = webhook_seed(secret);
         let signing = SigningKey::from_bytes(&seed);
         let verifying = signing.verifying_key();
-        Ok(Self {
-            signing: Arc::new(signing),
-            verifying,
-        })
+        Ok(Self { signing, verifying })
     }
 
     /// 绑定端口并启动 Webhook 服务。端口绑定失败时返回错误。
@@ -131,15 +128,14 @@ impl Webhook {
                 "webhook path must start with '/', be at most 128 bytes, and contain no query, fragment, braces, or whitespace",
             ));
         }
-        let state = WebhookState {
+        let state = Arc::new(WebhookState {
             signing: self.signing.clone(),
             verifying: self.verifying,
             delivery,
-            inflight: Arc::new(Semaphore::new(MAX_CONCURRENT_REQUESTS)),
-        };
+            inflight: Semaphore::new(MAX_CONCURRENT_REQUESTS),
+        });
         let app = Router::new()
             .route(&config.path, post(handle))
-            .layer(DefaultBodyLimit::max(BODY_LIMIT))
             .with_state(state);
         let listener = tokio::net::TcpListener::bind(config.bind)
             .await
@@ -282,19 +278,17 @@ impl Drop for WebhookServer {
     }
 }
 
-#[derive(Clone)]
 struct WebhookState {
-    signing: Arc<SigningKey>,
+    signing: SigningKey,
     verifying: VerifyingKey,
     delivery: Delivery,
-    inflight: Arc<Semaphore>,
+    inflight: Semaphore,
 }
 
-#[derive(Clone)]
 enum Delivery {
     Memory {
         events: mpsc::Sender<Envelope>,
-        seen: Arc<Mutex<RecentEvents>>,
+        seen: Mutex<RecentEvents>,
     },
     Durable(Arc<dyn WebhookInbox>),
 }
@@ -344,8 +338,39 @@ struct ValidationFields {
     event_ts: Option<String>,
 }
 
-async fn handle(State(state): State<WebhookState>, request: Request) -> Response {
-    let Ok(_permit) = state.inflight.clone().try_acquire_owned() else {
+fn is_length_limit_error(error: &(dyn std::error::Error + 'static)) -> bool {
+    let mut current: Option<&(dyn std::error::Error + 'static)> = Some(error);
+    while let Some(err) = current {
+        if err.is::<http_body_util::LengthLimitError>() {
+            return true;
+        }
+        current = err.source();
+    }
+    false
+}
+
+fn handle_validation(
+    signing: &SigningKey,
+    body_len: usize,
+    plain_token: Option<&str>,
+    event_ts: Option<&str>,
+) -> Response {
+    if body_len > VALIDATION_BODY_LIMIT {
+        tracing::warn!(
+            bytes = body_len,
+            "QQ webhook rejected oversized callback validation payload"
+        );
+        return (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            Json(json!({"error": "validation payload too large"})),
+        )
+            .into_response();
+    }
+    validation_response(signing, plain_token, event_ts)
+}
+
+async fn handle(State(state): State<Arc<WebhookState>>, request: Request) -> Response {
+    let Ok(_permit) = state.inflight.try_acquire() else {
         tracing::warn!("QQ webhook rejected request due to concurrency limit");
         return (
             StatusCode::SERVICE_UNAVAILABLE,
@@ -358,14 +383,13 @@ async fn handle(State(state): State<WebhookState>, request: Request) -> Response
     let body = match tokio::time::timeout(BODY_READ_TIMEOUT, to_bytes(body, BODY_LIMIT)).await {
         Ok(Ok(bytes)) => bytes,
         Ok(Err(error)) => {
-            let reason = error.to_string();
-            let status = if reason.contains("length limit exceeded") {
+            let status = if is_length_limit_error(&error) {
                 StatusCode::PAYLOAD_TOO_LARGE
             } else {
                 StatusCode::BAD_REQUEST
             };
             tracing::warn!(
-                reason = %redact::text(&reason),
+                reason = %redact::text(&error.to_string()),
                 "QQ webhook could not read request body"
             );
             return (status, Json(json!({"error": "invalid request body"}))).into_response();
@@ -385,8 +409,9 @@ async fn handle(State(state): State<WebhookState>, request: Request) -> Response
             && validation.op == 13
         {
             let data = validation.d.as_ref();
-            return validation_response(
+            return handle_validation(
                 &state.signing,
+                body.len(),
                 data.and_then(|data| data.plain_token.as_deref()),
                 data.and_then(|data| data.event_ts.as_deref()),
             );
@@ -411,19 +436,9 @@ async fn handle(State(state): State<WebhookState>, request: Request) -> Response
         }
     };
     if payload.get("op").and_then(Value::as_u64) == Some(13) {
-        if body.len() > VALIDATION_BODY_LIMIT {
-            tracing::warn!(
-                bytes = body.len(),
-                "QQ webhook rejected oversized callback validation payload"
-            );
-            return (
-                StatusCode::PAYLOAD_TOO_LARGE,
-                Json(json!({"error": "validation payload too large"})),
-            )
-                .into_response();
-        }
-        return validation_response(
+        return handle_validation(
             &state.signing,
+            body.len(),
             payload["d"]["plain_token"].as_str(),
             payload["d"]["event_ts"].as_str(),
         );
@@ -566,7 +581,7 @@ fn validation_response(
     let signature = signing.sign(message.as_bytes());
     Json(json!({
         "plain_token": plain_token,
-        "signature": hex_encode(&signature.to_bytes()),
+        "signature": crate::hex_encode(&signature.to_bytes()),
     }))
     .into_response()
 }
@@ -615,21 +630,14 @@ fn verify_signature(
 }
 
 fn webhook_seed(secret: &str) -> [u8; 32] {
-    let mut seed = secret.as_bytes().to_vec();
-    while seed.len() < 32 {
-        seed.extend_from_slice(secret.as_bytes());
+    let mut seed = [0u8; 32];
+    for (slot, byte) in seed
+        .iter_mut()
+        .zip(secret.as_bytes().iter().copied().cycle())
+    {
+        *slot = byte;
     }
-    seed.truncate(32);
-    seed.try_into().expect("seed length is exactly 32 bytes")
-}
-
-fn hex_encode(bytes: &[u8]) -> String {
-    use std::fmt::Write;
-    let mut output = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        write!(output, "{byte:02x}").expect("writing to a String cannot fail");
-    }
-    output
+    seed
 }
 
 fn hex_decode(value: &str) -> Option<Vec<u8>> {
