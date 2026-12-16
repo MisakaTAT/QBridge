@@ -99,7 +99,7 @@ async fn translates_c2c_messages_and_caches_content() {
     let store = memory_store();
     service.fake.respond(200, json!({}));
     let bridge = service.bridge(store.clone());
-    let envelope = Envelope::from_json(&json!({
+    let envelope = Envelope::from_json(json!({
         "id": "EVENT",
         "t": "C2C_MESSAGE_CREATE",
         "d": {
@@ -555,7 +555,7 @@ async fn translates_group_messages_with_member_identity_and_reference() {
     let service = service().await;
     let store = memory_store();
     let bridge = service.bridge(store.clone());
-    let envelope = Envelope::from_json(&json!({
+    let envelope = Envelope::from_json(json!({
         "t": "GROUP_AT_MESSAGE_CREATE",
         "d": {
             "id": "OFFICIAL",
@@ -612,13 +612,13 @@ async fn duplicate_official_messages_are_dropped() {
     });
     assert!(
         bridge
-            .translate(Envelope::from_json(&json).unwrap())
+            .translate(Envelope::from_json(json.clone()).unwrap())
             .await
             .is_some()
     );
     assert!(
         bridge
-            .translate(Envelope::from_json(&json).unwrap())
+            .translate(Envelope::from_json(json).unwrap())
             .await
             .is_none()
     );
@@ -629,7 +629,7 @@ async fn translates_group_and_friend_notices() {
     let service = service().await;
     let store = memory_store();
     let bridge = service.bridge(store.clone());
-    let group_event = Envelope::from_json(&json!({
+    let group_event = Envelope::from_json(json!({
         "id": "E1",
         "t": "GROUP_ADD_ROBOT",
         "d": {"group_openid": "GROUP", "op_member_openid": "MEMBER", "timestamp": "2099-01-01T00:00:00Z"}
@@ -656,7 +656,7 @@ async fn translates_group_and_friend_notices() {
     assert_eq!(value["user_id"], value["self_id"]);
     assert_eq!(value["operator_id"], member);
 
-    let friend_event = Envelope::from_json(&json!({
+    let friend_event = Envelope::from_json(json!({
         "t": "FRIEND_ADD",
         "d": {"openid": "USER", "timestamp": "2099-01-01T00:00:00Z"}
     }))
@@ -672,7 +672,7 @@ async fn translates_interaction_notices() {
     let service = service().await;
     let store = memory_store();
     let bridge = service.bridge(store);
-    let envelope = Envelope::from_json(&json!({
+    let envelope = Envelope::from_json(json!({
         "t": "INTERACTION_CREATE",
         "d": {
             "id": "I1",
@@ -730,7 +730,7 @@ async fn translates_remaining_group_and_c2c_notices() {
         ),
     ];
     for (event_type, data, expected) in cases {
-        let envelope = Envelope::from_json(&json!({"t": event_type, "d": data})).unwrap();
+        let envelope = Envelope::from_json(json!({"t": event_type, "d": data})).unwrap();
         let event = bridge.translate(envelope).await.unwrap();
         let value = event_value(&event);
         assert_eq!(value["notice_type"], expected, "{event_type}");
@@ -744,7 +744,7 @@ async fn translates_group_member_and_join_request_events() {
     let store = memory_store();
     let bridge = service.bridge(store.clone());
     let joined = now() - 30;
-    let add = Envelope::from_json(&json!({
+    let add = Envelope::from_json(json!({
         "t": "GROUP_MEMBER_ADD",
         "d": {
             "group_openid": "GROUP",
@@ -774,7 +774,7 @@ async fn translates_group_member_and_join_request_events() {
         joined
     );
 
-    let remove = Envelope::from_json(&json!({
+    let remove = Envelope::from_json(json!({
         "t": "GROUP_MEMBER_REMOVE",
         "d": {
             "group_openid": "GROUP",
@@ -798,7 +798,7 @@ async fn translates_group_member_and_join_request_events() {
         json!([])
     );
 
-    let join = Envelope::from_json(&json!({
+    let join = Envelope::from_json(json!({
         "t": "GROUP_JOIN_REQUEST",
         "d": {
             "group_openid": "GROUP",
@@ -829,7 +829,7 @@ async fn maps_optional_group_operator_when_qq_includes_it() {
     let service = service().await;
     let store = memory_store();
     let bridge = service.bridge(store);
-    let remove = Envelope::from_json(&json!({
+    let remove = Envelope::from_json(json!({
         "t": "GROUP_MEMBER_REMOVE",
         "d": {
             "group_openid": "GROUP",
@@ -850,7 +850,7 @@ async fn maps_audio_and_video_attachments() {
     let service = service().await;
     let store = memory_store();
     let bridge = service.bridge(store);
-    let envelope = Envelope::from_json(&json!({
+    let envelope = Envelope::from_json(json!({
         "t": "C2C_MESSAGE_CREATE",
         "d": {
             "id": "OFFICIAL",
@@ -875,7 +875,7 @@ async fn maps_unknown_attachments_to_a_custom_segment() {
     let service = service().await;
     let store = memory_store();
     let bridge = service.bridge(store);
-    let envelope = Envelope::from_json(&json!({
+    let envelope = Envelope::from_json(json!({
         "t": "C2C_MESSAGE_CREATE",
         "d": {
             "id": "OFFICIAL",
@@ -904,7 +904,7 @@ async fn ready_updates_the_bot_nickname_and_unknown_events_are_ignored() {
     let service = service().await;
     let store = memory_store();
     let bridge = service.bridge(store);
-    let ready = Envelope::from_json(&json!({
+    let ready = Envelope::from_json(json!({
         "t": "READY",
         "d": {"session_id": "S", "user": {"username": "Bot Name"}}
     }))
@@ -912,7 +912,7 @@ async fn ready_updates_the_bot_nickname_and_unknown_events_are_ignored() {
     assert!(bridge.translate(ready).await.is_none());
     assert_eq!(bridge.state().nickname().await, "Bot Name");
 
-    let unknown = Envelope::from_json(&json!({"t": "SOMETHING_NEW", "d": {}})).unwrap();
+    let unknown = Envelope::from_json(json!({"t": "SOMETHING_NEW", "d": {}})).unwrap();
     assert!(bridge.translate(unknown).await.is_none());
 }
 
@@ -921,7 +921,7 @@ async fn malformed_events_are_skipped() {
     let service = service().await;
     let store = memory_store();
     let bridge = service.bridge(store.clone());
-    let malformed = Envelope::from_json(&json!({
+    let malformed = Envelope::from_json(json!({
         "t": "C2C_MESSAGE_CREATE",
         "d": {
             "id": "OFFICIAL",
@@ -940,7 +940,7 @@ async fn group_message_scene_reference_is_stored_for_quotes() {
     let service = service().await;
     let store = memory_store();
     let bridge = service.bridge(store.clone());
-    let envelope = Envelope::from_json(&json!({
+    let envelope = Envelope::from_json(json!({
         "t": "GROUP_MESSAGE_CREATE",
         "d": {
             "id": "OFFICIAL",
@@ -970,14 +970,14 @@ async fn group_messages_preserve_explicit_mentions_and_whitespace() {
     let store = memory_store();
     let bridge = service.bridge(store.clone());
 
-    let ready = Envelope::from_json(&json!({
+    let ready = Envelope::from_json(json!({
         "t": "READY",
         "d": {"user": {"id": "BOT_OPENID_1", "username": "QBot"}}
     }))
     .unwrap();
     assert!(bridge.translate(ready).await.is_none());
 
-    let at_msg = Envelope::from_json(&json!({
+    let at_msg = Envelope::from_json(json!({
         "t": "GROUP_AT_MESSAGE_CREATE",
         "d": {
             "id": "G-AT-1",
@@ -1007,7 +1007,7 @@ async fn group_messages_preserve_explicit_mentions_and_whitespace() {
         ])
     );
 
-    let plain_msg = Envelope::from_json(&json!({
+    let plain_msg = Envelope::from_json(json!({
         "t": "GROUP_MESSAGE_CREATE",
         "d": {
             "id": "G-PLAIN-1",
@@ -1029,7 +1029,7 @@ async fn group_messages_preserve_explicit_mentions_and_whitespace() {
         ])
     );
 
-    let group_msg_mentioning_bot = Envelope::from_json(&json!({
+    let group_msg_mentioning_bot = Envelope::from_json(json!({
         "t": "GROUP_MESSAGE_CREATE",
         "d": {
             "id": "G-PLAIN-2",
@@ -1198,7 +1198,7 @@ async fn inbound_messages_capture_member_nickname_avatar_and_union_group_openid(
     let store = memory_store();
     let bridge = service.bridge(store.clone());
 
-    let group_msg = Envelope::from_json(&json!({
+    let group_msg = Envelope::from_json(json!({
         "t": "GROUP_AT_MESSAGE_CREATE",
         "d": {
             "id": "G-PROF-1",
@@ -1246,7 +1246,7 @@ async fn inbound_messages_capture_member_nickname_avatar_and_union_group_openid(
     assert_eq!(other_profile["card"], "新人");
     assert_eq!(other_profile["role"], "admin");
 
-    let c2c_msg = Envelope::from_json(&json!({
+    let c2c_msg = Envelope::from_json(json!({
         "t": "C2C_MESSAGE_CREATE",
         "d": {
             "id": "C-PROF-1",
@@ -1295,7 +1295,7 @@ async fn group_messages_map_angle_bracket_and_qqbot_at_user_mentions() {
     let service = service().await;
     let store = memory_store();
     let bridge = service.bridge(store.clone());
-    let envelope = Envelope::from_json(&json!({
+    let envelope = Envelope::from_json(json!({
         "t": "GROUP_AT_MESSAGE_CREATE",
         "d": {
             "id": "G-AT-FMT-1",
@@ -1335,7 +1335,7 @@ async fn translates_group_add_robot_with_integer_unix_timestamp() {
     let service = service().await;
     let store = memory_store();
     let bridge = service.bridge(store.clone());
-    let envelope = Envelope::from_json(&json!({
+    let envelope = Envelope::from_json(json!({
         "t": "GROUP_ADD_ROBOT",
         "d": {
             "group_openid": "GROUP_REAL",
@@ -1371,7 +1371,7 @@ async fn group_message_caches_all_group_user_fields_for_author_and_mentions() {
     let bridge = service.bridge(store.clone());
     let time = now();
 
-    let envelope = Envelope::from_json(&json!({
+    let envelope = Envelope::from_json(json!({
         "t": "GROUP_MESSAGE_CREATE",
         "d": {
             "id": "G-FULL-1",

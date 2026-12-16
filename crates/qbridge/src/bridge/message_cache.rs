@@ -6,7 +6,7 @@ use crate::{
     store::{CachedContent, CachedMessage, Error as StoreError, IdentityKind, MessageTransaction},
 };
 use qbridge_ob11::{
-    Event, EventKind, Message, Target,
+    AtTarget, Event, EventKind, Message, Node, Segment, Target,
     event::{GroupSubType, MessageEvent, MessageScene, PrivateSubType, Sender},
 };
 use qbridge_qq::{Dispatch, Peer};
@@ -32,18 +32,12 @@ pub(super) async fn outbound_openids(
     bridge: &Bridge,
     target: Target,
     peer: &Peer,
-    segments: &mut Value,
+    message: &Message,
+    forward: bool,
     binding: Option<&QuickMessage>,
 ) -> Result<SendOpenIds, ActionError> {
     let mut keys = HashSet::new();
-    visit_number_fields(segments, false, &mut |field, value| {
-        if let Some(id) = field.input_number(value)?
-            && !(field.is_node_at() && id == bridge.self_id)
-        {
-            keys.insert((field.kind(), id));
-        }
-        Ok::<(), ActionError>(())
-    })?;
+    collect_outbound_keys(message, false, bridge.self_id, &mut keys)?;
     let target = match target {
         Target::Private(id) => (IdentityKind::User, id),
         Target::Group(id) => (IdentityKind::Group, id),
@@ -60,13 +54,89 @@ pub(super) async fn outbound_openids(
     let mut openids = if keys.is_empty() {
         SendOpenIds::new()
     } else {
-        bridge.store.identities().message_openids(keys).await?
+        let expected = keys.len();
+        let openids = bridge.store.identities().message_openids(keys).await?;
+        if !forward && openids.len() < expected {
+            return Err(ActionError::NotFound(NotFoundKind::UnknownTarget));
+        }
+        openids
     };
     openids.insert(target, peer.openid().to_owned());
     if let Some((key, member)) = sender {
         openids.insert(key, member.as_str().to_owned());
     }
     Ok(openids)
+}
+
+fn collect_outbound_keys(
+    message: &Message,
+    in_node: bool,
+    self_id: i64,
+    keys: &mut HashSet<(IdentityKind, i64)>,
+) -> Result<(), ActionError> {
+    for segment in &message.0 {
+        match segment {
+            Segment::At(AtTarget::User(id)) => {
+                if !(in_node && *id == self_id) {
+                    keys.insert((IdentityKind::User, *id));
+                }
+            }
+            Segment::Node(Node::Custom { content, .. }) => {
+                collect_outbound_keys(content, true, self_id, keys)?;
+            }
+            Segment::Other { kind, data } => match kind.as_str() {
+                "avatar" => {
+                    if let Some(value) = data.get("user_id")
+                        && let Some(id) = NumberField::User.input_number(value)?
+                    {
+                        keys.insert((IdentityKind::User, id));
+                    }
+                }
+                "group_info" => {
+                    if let Some(value) = data.get("group_id")
+                        && let Some(id) = NumberField::Group.input_number(value)?
+                    {
+                        keys.insert((IdentityKind::Group, id));
+                    }
+                }
+                "wakeup" => {
+                    if let Some(value) = data.get("userid")
+                        && let Some(id) = NumberField::User.input_number(value)?
+                    {
+                        keys.insert((IdentityKind::User, id));
+                    }
+                }
+                "keyboard" => {
+                    if let Some(rows) = data
+                        .get("content")
+                        .and_then(|content| content.get("rows"))
+                        .and_then(Value::as_array)
+                    {
+                        for row in rows {
+                            let Some(buttons) = row.get("buttons").and_then(Value::as_array) else {
+                                continue;
+                            };
+                            for button in buttons {
+                                if let Some(ids) = button
+                                    .pointer("/action/permission/specify_user_ids")
+                                    .and_then(Value::as_array)
+                                {
+                                    for id in ids {
+                                        if let Some(id) = keyboard_user_number(id)? {
+                                            keys.insert((IdentityKind::User, id));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn encode_outbound(
@@ -249,10 +319,13 @@ fn render_cached(
             bot_mention_id,
         } => {
             let dispatch = Dispatch::parse(&event_type, data);
+            let validated = events::ValidatedInbound::parse(&dispatch)
+                .map_err(|_| StoreError::InvalidContent)?;
             let rendered = events::render_inbound(
                 options,
                 id,
                 &dispatch,
+                validated,
                 event_id.as_deref(),
                 bot_mention_id.as_deref(),
                 messages,

@@ -36,11 +36,41 @@ pub enum EventKind {
 impl Event {
     /// 序列化为 OB11 JSON。`format` 为 `String` 时，`message` 输出 CQ 字符串。
     pub fn to_value(&self, format: MessageFormat) -> Value {
-        let mut value = serde_json::to_value(self).expect("events serialize to JSON");
-        if let (MessageFormat::String, EventKind::Message(event)) = (format, &self.kind) {
-            value["message"] = Value::String(event.message.to_cq());
+        match (format, &self.kind) {
+            (MessageFormat::String, EventKind::Message(event)) => {
+                #[derive(Serialize)]
+                struct StringMessageEvent<'a> {
+                    time: i64,
+                    self_id: i64,
+                    post_type: &'static str,
+                    #[serde(flatten)]
+                    scene: &'a MessageScene,
+                    message_id: i32,
+                    user_id: i64,
+                    message: String,
+                    raw_message: &'a str,
+                    font: i32,
+                    sender: &'a Sender,
+                    #[serde(flatten)]
+                    extra: &'a Map<String, Value>,
+                }
+                serde_json::to_value(StringMessageEvent {
+                    time: self.time,
+                    self_id: self.self_id,
+                    post_type: "message",
+                    scene: &event.scene,
+                    message_id: event.message_id,
+                    user_id: event.user_id,
+                    message: event.message.to_cq(),
+                    raw_message: &event.raw_message,
+                    font: event.font,
+                    sender: &event.sender,
+                    extra: &event.extra,
+                })
+                .expect("events serialize to JSON")
+            }
+            _ => serde_json::to_value(self).expect("events serialize to JSON"),
         }
-        value
     }
 }
 

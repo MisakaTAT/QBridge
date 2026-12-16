@@ -5,7 +5,7 @@
 
 use serde_json::{Map, Value};
 
-fn escape_into(text: &str, escape_comma: bool, output: &mut String) {
+pub(crate) fn escape_into(text: &str, escape_comma: bool, output: &mut String) {
     let bytes = text.as_bytes();
     let mut last = 0;
     for (index, &byte) in bytes.iter().enumerate() {
@@ -97,10 +97,18 @@ pub(crate) fn valid_key(key: &str) -> bool {
             .any(|c| matches!(c, '[' | ']' | ',' | '=' | '&'))
 }
 
-/// 把 CQ 字符串拆成 `(类型, 参数)` 列表。文本段的类型为 `text`。
+pub(crate) enum RawSegment {
+    Text(String),
+    Code {
+        kind: String,
+        data: Map<String, Value>,
+    },
+}
+
+/// 把 CQ 字符串拆成文本与 CQ 码片段列表。
 ///
 /// 格式不合法的 `[CQ:...]` 按字面文本保留。
-pub(crate) fn parse(input: &str) -> Vec<(String, Map<String, Value>)> {
+pub(crate) fn parse(input: &str) -> Vec<RawSegment> {
     let mut parts = Vec::new();
     let mut rest = input;
     while let Some(start) = rest.find("[CQ:") {
@@ -127,7 +135,10 @@ pub(crate) fn parse(input: &str) -> Vec<(String, Map<String, Value>)> {
             });
         if valid {
             push_text(&mut parts, &rest[..start]);
-            parts.push((kind.to_owned(), data));
+            parts.push(RawSegment::Code {
+                kind: kind.to_owned(),
+                data,
+            });
             rest = &candidate[end + 1..];
         } else {
             push_text(&mut parts, &rest[..start + 4 + end + 1]);
@@ -138,38 +149,77 @@ pub(crate) fn parse(input: &str) -> Vec<(String, Map<String, Value>)> {
     parts
 }
 
-fn push_text(parts: &mut Vec<(String, Map<String, Value>)>, raw: &str) {
+fn push_text(parts: &mut Vec<RawSegment>, raw: &str) {
     if raw.is_empty() {
         return;
     }
     let text = unescape_text(raw);
-    if let Some((kind, data)) = parts.last_mut()
-        && kind == "text"
-        && let Some(Value::String(previous)) = data.get_mut("text")
-    {
+    if let Some(RawSegment::Text(previous)) = parts.last_mut() {
         previous.push_str(&text);
         return;
     }
-    let mut data = Map::new();
-    data.insert("text".into(), Value::String(text));
-    parts.push(("text".into(), data));
+    parts.push(RawSegment::Text(text));
 }
 
-/// 编码一个非文本段。非字符串的参数值按 JSON 文本编码。
-pub(crate) fn encode(kind: &str, data: &Map<String, Value>) -> String {
-    let mut output = format!("[CQ:{kind}");
-    for (key, value) in data {
-        output.push(',');
-        output.push_str(key);
-        output.push('=');
-        match value {
-            Value::String(text) => escape_into(text, true, &mut output),
-            other => {
-                let text = other.to_string();
-                escape_into(&text, true, &mut output);
+pub(crate) fn write_param_str(output: &mut String, key: &str, value: &str) {
+    output.push(',');
+    output.push_str(key);
+    output.push('=');
+    escape_into(value, true, output);
+}
+
+pub(crate) fn write_param_value(output: &mut String, key: &str, value: &Value) {
+    output.push(',');
+    output.push_str(key);
+    output.push('=');
+    match value {
+        Value::String(text) => escape_into(text, true, output),
+        other => {
+            let text = other.to_string();
+            escape_into(&text, true, output);
+        }
+    }
+}
+
+/// 编码一个非文本段到 `output`。`fixed` 需按 key 字典序排列，与 `extra` 合并输出（同名以 `extra` 覆盖）。
+pub(crate) fn encode_into(
+    output: &mut String,
+    kind: &str,
+    fixed: &[(&str, &str)],
+    extra: Option<&Map<String, Value>>,
+) {
+    output.push_str("[CQ:");
+    output.push_str(kind);
+    let mut fixed_iter = fixed.iter().peekable();
+    if let Some(extra) = extra {
+        let mut extra_iter = extra.iter().peekable();
+        while let (Some(&&(fk, fv)), Some(&(ek, ev))) = (fixed_iter.peek(), extra_iter.peek()) {
+            match fk.cmp(ek.as_str()) {
+                std::cmp::Ordering::Less => {
+                    write_param_str(output, fk, fv);
+                    fixed_iter.next();
+                }
+                std::cmp::Ordering::Equal => {
+                    write_param_value(output, ek, ev);
+                    fixed_iter.next();
+                    extra_iter.next();
+                }
+                std::cmp::Ordering::Greater => {
+                    write_param_value(output, ek, ev);
+                    extra_iter.next();
+                }
             }
+        }
+        for &(fk, fv) in fixed_iter {
+            write_param_str(output, fk, fv);
+        }
+        for (ek, ev) in extra_iter {
+            write_param_value(output, ek, ev);
+        }
+    } else {
+        for &(fk, fv) in fixed_iter {
+            write_param_str(output, fk, fv);
         }
     }
     output.push(']');
-    output
 }

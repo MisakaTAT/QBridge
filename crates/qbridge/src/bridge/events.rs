@@ -78,14 +78,34 @@ pub(crate) async fn prepare(
     envelope: Arc<Envelope>,
     outbox: Option<&crate::store::Outbox>,
 ) -> Result<Prepared, EventError> {
+    let mut validated_message = None;
     let command = match &envelope.dispatch {
         Dispatch::C2cMessage(message) => {
-            observe_private_message(bridge, message).await?;
-            super::commands::prepare_c2c(bridge, message).await?
+            let validated = ValidatedInbound::parse(&envelope.dispatch)?;
+            let Peer::User(user) = &validated.peer else {
+                unreachable!()
+            };
+            observe_private_message(bridge, message, user.clone(), validated.time).await?;
+            let outcome = super::commands::prepare_c2c(bridge, message, user).await?;
+            validated_message = Some(validated);
+            outcome
         }
         Dispatch::GroupAtMessage(message) | Dispatch::GroupMessage(message) => {
-            observe_group_message(bridge, message).await?;
-            super::commands::prepare_group(bridge, message).await?
+            let validated = ValidatedInbound::parse(&envelope.dispatch)?;
+            let (Peer::Group(group), Some(member)) = (&validated.peer, &validated.member) else {
+                unreachable!()
+            };
+            observe_group_message(
+                bridge,
+                message,
+                group.clone(),
+                member.clone(),
+                validated.time,
+            )
+            .await?;
+            let outcome = super::commands::prepare_group(bridge, message, group, member).await?;
+            validated_message = Some(validated);
+            outcome
         }
         _ => super::commands::CommandOutcome::NotMatched,
     };
@@ -96,7 +116,11 @@ pub(crate) async fn prepare(
             ControlFlow::Continue(None)
         }
         super::commands::CommandOutcome::NotMatched => {
-            ControlFlow::Continue(translate_event(bridge, envelope, outbox).await?)
+            let event = match validated_message {
+                Some(validated) => translate_message(bridge, envelope, validated, outbox).await?,
+                None => translate_event(bridge, envelope, outbox).await?,
+            };
+            ControlFlow::Continue(event)
         }
     })
 }
@@ -109,7 +133,8 @@ async fn translate_event(
     let event_id = &envelope.id;
     match &envelope.dispatch {
         Dispatch::C2cMessage(_) | Dispatch::GroupAtMessage(_) | Dispatch::GroupMessage(_) => {
-            translate_message(bridge, envelope, outbox).await
+            let validated = ValidatedInbound::parse(&envelope.dispatch)?;
+            translate_message(bridge, envelope, validated, outbox).await
         }
         Dispatch::FriendAdd(event) => {
             translate_friend(
@@ -237,15 +262,61 @@ async fn translate_event(
     }
 }
 
+pub(super) struct ValidatedInbound {
+    pub peer: Peer,
+    pub member: Option<MemberOpenId>,
+    pub time: i64,
+}
+
+impl ValidatedInbound {
+    pub(super) fn parse(dispatch: &Dispatch) -> Result<Self, EventError> {
+        match dispatch {
+            Dispatch::C2cMessage(message) => {
+                let time = message_time(&message.id, &message.timestamp)?;
+                let openid = message
+                    .author
+                    .user_openid()
+                    .ok_or("C2C message author has no user_openid")?;
+                let user = UserOpenId::new(openid).map_err(|_| "invalid C2C sender OpenID")?;
+                Ok(Self {
+                    peer: Peer::User(user),
+                    member: None,
+                    time,
+                })
+            }
+            Dispatch::GroupAtMessage(message) | Dispatch::GroupMessage(message) => {
+                let time = message_time(&message.id, &message.timestamp)?;
+                let group = GroupOpenId::new(message.group_openid.as_str())
+                    .map_err(|_| "invalid group OpenID")?;
+                let openid = message
+                    .author
+                    .member_openid()
+                    .ok_or("group message author has no member_openid")?;
+                let member =
+                    MemberOpenId::new(openid).map_err(|_| "invalid group sender OpenID")?;
+                Ok(Self {
+                    peer: Peer::Group(group),
+                    member: Some(member),
+                    time,
+                })
+            }
+            _ => Err(EventError::Invalid(
+                "unsupported QQ message dispatch".into(),
+            )),
+        }
+    }
+}
+
 async fn translate_message(
     bridge: &Bridge,
     envelope: Arc<Envelope>,
+    validated: ValidatedInbound,
     outbox: Option<&crate::store::Outbox>,
 ) -> Result<Option<Event>, EventError> {
     if envelope.raw_message.is_none() {
         return Err(EventError::Invalid("QQ message omitted raw payload".into()));
     }
-    validate_inbound_dispatch(&envelope.dispatch)?;
+    validate_attachments(&envelope.dispatch)?;
     let bot_mention_id = match &envelope.dispatch {
         Dispatch::GroupAtMessage(_) | Dispatch::GroupMessage(_) => bridge.state.bot_id().await,
         _ => None,
@@ -272,6 +343,7 @@ async fn translate_message(
                 &options,
                 0,
                 &envelope.dispatch,
+                validated,
                 event_id,
                 bot_mention_id.as_deref(),
                 messages,
@@ -314,35 +386,22 @@ async fn translate_message(
     Ok(event)
 }
 
-fn validate_inbound_dispatch(dispatch: &Dispatch) -> Result<(), EventError> {
-    match dispatch {
-        Dispatch::C2cMessage(message) => {
-            let openid = message
-                .author
-                .user_openid()
-                .ok_or("C2C message author has no user_openid")?;
-            UserOpenId::new(openid).map_err(|_| "invalid C2C sender OpenID")?;
-            message_time(&message.id, &message.timestamp)?;
-            let mut segments = Vec::new();
-            append_attachments(&mut segments, &message.attachments)?;
-            Ok(())
+fn validate_attachments(dispatch: &Dispatch) -> Result<(), EventError> {
+    let attachments = match dispatch {
+        Dispatch::C2cMessage(message) => &message.attachments,
+        Dispatch::GroupAtMessage(message) | Dispatch::GroupMessage(message) => &message.attachments,
+        _ => {
+            return Err(EventError::Invalid(
+                "unsupported QQ message dispatch".into(),
+            ));
         }
-        Dispatch::GroupAtMessage(message) | Dispatch::GroupMessage(message) => {
-            GroupOpenId::new(message.group_openid.as_str()).map_err(|_| "invalid group OpenID")?;
-            let member = message
-                .author
-                .member_openid()
-                .ok_or("group message author has no member_openid")?;
-            MemberOpenId::new(member).map_err(|_| "invalid group member OpenID")?;
-            message_time(&message.id, &message.timestamp)?;
-            let mut segments = Vec::new();
-            append_attachments(&mut segments, &message.attachments)?;
-            Ok(())
+    };
+    for attachment in attachments {
+        if attachment.url.as_deref().is_none_or(str::is_empty) {
+            return Err(EventError::Invalid("QQ attachment omitted its URL".into()));
         }
-        _ => Err(EventError::Invalid(
-            "unsupported QQ message dispatch".into(),
-        )),
     }
+    Ok(())
 }
 
 pub(super) struct InboundRenderOptions {
@@ -376,43 +435,24 @@ pub(super) fn render_inbound(
     options: &InboundRenderOptions,
     message_id: i32,
     dispatch: &Dispatch,
+    validated: ValidatedInbound,
     event_id: Option<&str>,
     bot_mention_id: Option<&str>,
     messages: &MessageTransaction<'_>,
 ) -> Result<RenderedInbound, StoreError> {
     let self_id = options.self_id;
     let at_event = matches!(dispatch, Dispatch::GroupAtMessage(_));
-    let (peer, member, event_type, author, scene, official_id, time, body, data) = match dispatch {
-        Dispatch::C2cMessage(message) => {
-            let user = message
-                .author
-                .user_openid()
-                .ok_or(StoreError::InvalidContent)
-                .and_then(|openid| {
-                    UserOpenId::new(openid).map_err(|_| StoreError::InvalidContent)
-                })?;
-            (
-                Peer::User(user),
-                None,
-                "C2C_MESSAGE_CREATE",
-                &message.author,
-                &message.message_scene,
-                &message.id,
-                &message.timestamp,
-                (&message.content, &message.attachments, None),
-                serde_json::to_value(message)?,
-            )
-        }
+    let ValidatedInbound { peer, member, time } = validated;
+    let (event_type, author, scene, official_id, body, data) = match dispatch {
+        Dispatch::C2cMessage(message) => (
+            "C2C_MESSAGE_CREATE",
+            &message.author,
+            &message.message_scene,
+            &message.id,
+            (&message.content, &message.attachments, None),
+            serde_json::to_value(message)?,
+        ),
         Dispatch::GroupAtMessage(message) | Dispatch::GroupMessage(message) => {
-            let group = GroupOpenId::new(message.group_openid.as_str())
-                .map_err(|_| StoreError::InvalidContent)?;
-            let member = message
-                .author
-                .member_openid()
-                .ok_or(StoreError::InvalidContent)
-                .and_then(|openid| {
-                    MemberOpenId::new(openid).map_err(|_| StoreError::InvalidContent)
-                })?;
             let event_type = if at_event {
                 "GROUP_AT_MESSAGE_CREATE"
             } else {
@@ -425,13 +465,10 @@ pub(super) fn render_inbound(
                 }
             }
             (
-                Peer::Group(group),
-                Some(member),
                 event_type,
                 &message.author,
                 &message.message_scene,
                 &message.id,
-                &message.timestamp,
                 (
                     &message.content,
                     &message.attachments,
@@ -442,7 +479,6 @@ pub(super) fn render_inbound(
         }
         _ => return Err(StoreError::InvalidContent),
     };
-    let time = message_time(official_id, time).map_err(|_| StoreError::InvalidContent)?;
     let mut segments = Vec::new();
     let mut mention_openids = Vec::new();
     let (content, attachments, mentions) = body;
@@ -693,32 +729,35 @@ fn append_attachments(
             .unwrap_or_default()
             .to_ascii_lowercase();
         let raw = serde_json::to_value(attachment).unwrap_or(Value::Null);
-        let mut extra = Map::new();
-        extra.insert("qq_attachment".into(), raw);
-        let media = Media {
-            file: url.clone(),
-            url: Some(url.clone()),
-            extra,
-        };
-        if mime.starts_with("image/") {
-            segments.push(Segment::Image(media));
-        } else if mime.starts_with("audio/") {
-            segments.push(Segment::Record(media));
-        } else if mime.starts_with("video/") {
-            segments.push(Segment::Video(media));
+        let segment = if mime.starts_with("image/")
+            || mime.starts_with("audio/")
+            || mime.starts_with("video/")
+        {
+            let mut extra = Map::new();
+            extra.insert("qq_attachment".into(), raw);
+            let media = Media {
+                file: url.clone(),
+                url: Some(url),
+                extra,
+            };
+            if mime.starts_with("image/") {
+                Segment::Image(media)
+            } else if mime.starts_with("audio/") {
+                Segment::Record(media)
+            } else {
+                Segment::Video(media)
+            }
         } else {
             let mut data = Map::new();
             data.insert("file".into(), Value::String(url.clone()));
             data.insert("url".into(), Value::String(url));
-            data.insert(
-                "qq_attachment".into(),
-                serde_json::to_value(attachment).unwrap_or(Value::Null),
-            );
-            segments.push(Segment::Other {
+            data.insert("qq_attachment".into(), raw);
+            Segment::Other {
                 kind: "qq_attachment".into(),
                 data,
-            });
-        }
+            }
+        };
+        segments.push(segment);
     }
     Ok(())
 }
@@ -815,15 +854,13 @@ fn normalize_unix_timestamp(value: i64) -> i64 {
     }
 }
 
-async fn observe_private_message(bridge: &Bridge, message: &C2cMessage) -> Result<(), EventError> {
-    let time = message_time(&message.id, &message.timestamp)?;
+async fn observe_private_message(
+    bridge: &Bridge,
+    message: &C2cMessage,
+    user: UserOpenId,
+    time: i64,
+) -> Result<(), EventError> {
     let author = &message.author;
-    let user = UserOpenId::new(
-        author
-            .user_openid()
-            .ok_or("C2C message author has no user_openid")?,
-    )
-    .map_err(|_| "invalid C2C sender OpenID")?;
     let update = PrivateProfileUpdate {
         nickname: author.display_nickname().map(str::to_owned),
         avatar_url: author.avatar.clone(),
@@ -839,17 +876,14 @@ async fn observe_private_message(bridge: &Bridge, message: &C2cMessage) -> Resul
         .map_err(EventError::from)
 }
 
-async fn observe_group_message(bridge: &Bridge, message: &GroupMessage) -> Result<(), EventError> {
-    let time = message_time(&message.id, &message.timestamp)?;
-    let group =
-        GroupOpenId::new(message.group_openid.as_str()).map_err(|_| "invalid group OpenID")?;
+async fn observe_group_message(
+    bridge: &Bridge,
+    message: &GroupMessage,
+    group: GroupOpenId,
+    member: MemberOpenId,
+    time: i64,
+) -> Result<(), EventError> {
     let author = &message.author;
-    let member = MemberOpenId::new(
-        author
-            .member_openid()
-            .ok_or("group message author has no member_openid")?,
-    )
-    .map_err(|_| "invalid group sender OpenID")?;
     let mut updates = Vec::new();
     if !message.mentions.is_empty() {
         let bot_id = bridge.state.bot_id().await;

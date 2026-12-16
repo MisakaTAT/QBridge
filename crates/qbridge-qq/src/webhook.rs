@@ -469,7 +469,7 @@ async fn handle(State(state): State<WebhookState>, request: Request) -> Response
                 }
             }
         };
-        let envelope = Envelope::from_json(&payload).expect("event type checked");
+        let envelope = Envelope::from_json(payload).expect("event type checked");
         let sent = if let Some(event_id) = event_id {
             let mut seen = lock(seen);
             let now = Instant::now();

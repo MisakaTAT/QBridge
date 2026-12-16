@@ -5,8 +5,9 @@ mod cq;
 pub use cq::{escape_param, escape_text, unescape_param, unescape_text};
 
 use crate::lenient::{parse_int, scalar_text};
-use serde::{Serialize, Serializer};
+use serde::{Serialize, Serializer, ser::SerializeMap};
 use serde_json::{Map, Value};
+use std::fmt::Write as _;
 
 /// 消息格式错误，例如段参数类型不对。
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -96,22 +97,25 @@ impl Message {
     pub fn from_cq(input: &str) -> Result<Self, MessageError> {
         cq::parse(input)
             .into_iter()
-            .map(|(kind, mut data)| {
-                if kind == "face"
-                    && let Some(Value::String(raw)) = data.remove("raw")
-                {
-                    match serde_json::from_str::<Map<String, Value>>(&raw) {
-                        Ok(raw) => {
-                            data.insert("raw".into(), Value::Object(raw));
+            .map(|raw| match raw {
+                cq::RawSegment::Text(text) => Ok(Segment::Text(text)),
+                cq::RawSegment::Code { kind, mut data } => {
+                    if kind == "face"
+                        && let Some(Value::String(raw)) = data.remove("raw")
+                    {
+                        match serde_json::from_str::<Map<String, Value>>(&raw) {
+                            Ok(raw) => {
+                                data.insert("raw".into(), Value::Object(raw));
+                            }
+                            Err(error) => tracing::warn!(
+                                line = error.line(),
+                                column = error.column(),
+                                "invalid CQ face raw JSON object"
+                            ),
                         }
-                        Err(error) => tracing::warn!(
-                            line = error.line(),
-                            column = error.column(),
-                            "invalid CQ face raw JSON object"
-                        ),
                     }
+                    Segment::from_parts(&kind, data)
                 }
-                Segment::from_parts(&kind, data)
             })
             .collect::<Result<_, _>>()
             .map(Self)
@@ -119,27 +123,80 @@ impl Message {
 
     /// 段数组格式。
     pub fn to_value(&self) -> Value {
-        Value::Array(self.0.iter().map(Segment::to_json).collect())
+        serde_json::to_value(self).expect("messages serialize to JSON")
     }
 
     /// CQ 字符串格式。
     pub fn to_cq(&self) -> String {
-        self.0
-            .iter()
-            .map(|segment| match segment {
-                Segment::Text(text) => escape_text(text),
-                other => {
-                    let (kind, data) = other.to_parts(true);
-                    cq::encode(&kind, &data)
-                }
-            })
-            .collect()
+        let mut output = String::new();
+        for segment in &self.0 {
+            segment.write_cq(&mut output);
+        }
+        output
     }
 }
 
 impl Serialize for Message {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        self.to_value().serialize(serializer)
+        self.0.serialize(serializer)
+    }
+}
+
+impl Serialize for Segment {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(Some(2))?;
+        map.serialize_entry("type", self.kind())?;
+        map.serialize_entry("data", &SegmentData(self))?;
+        map.end()
+    }
+}
+
+struct SegmentData<'a>(&'a Segment);
+
+struct DisplayStr<T>(T);
+
+impl<T: std::fmt::Display> Serialize for DisplayStr<T> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(&self.0)
+    }
+}
+
+impl Serialize for SegmentData<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self.0 {
+            Segment::Text(text) => {
+                let mut map = serializer.serialize_map(Some(1))?;
+                map.serialize_entry("text", text)?;
+                map.end()
+            }
+            Segment::Face { id, raw } => {
+                let mut map = serializer.serialize_map(Some(if raw.is_some() { 2 } else { 1 }))?;
+                map.serialize_entry("id", id)?;
+                if let Some(raw) = raw {
+                    map.serialize_entry("raw", raw)?;
+                }
+                map.end()
+            }
+            Segment::Image(media)
+            | Segment::Record(media)
+            | Segment::Video(media)
+            | Segment::File(media) => media.serialize_data(serializer),
+            Segment::At(target) => {
+                let mut map = serializer.serialize_map(Some(1))?;
+                match target {
+                    AtTarget::User(id) => map.serialize_entry("qq", &DisplayStr(id))?,
+                    AtTarget::All => map.serialize_entry("qq", "all")?,
+                }
+                map.end()
+            }
+            Segment::Reply(id) => {
+                let mut map = serializer.serialize_map(Some(1))?;
+                map.serialize_entry("id", &DisplayStr(id))?;
+                map.end()
+            }
+            Segment::Node(node) => node.serialize_data(serializer),
+            Segment::Other { data, .. } => data.serialize(serializer),
+        }
     }
 }
 
@@ -203,64 +260,47 @@ impl Segment {
         Ok(segment)
     }
 
-    fn to_json(&self) -> Value {
-        let (kind, data) = self.to_parts(false);
-        let mut object = Map::new();
-        object.insert("type".into(), Value::String(kind));
-        object.insert("data".into(), Value::Object(data));
-        Value::Object(object)
+    fn kind(&self) -> &str {
+        match self {
+            Self::Text(_) => "text",
+            Self::Face { .. } => "face",
+            Self::Image(_) => "image",
+            Self::Record(_) => "record",
+            Self::Video(_) => "video",
+            Self::File(_) => "file",
+            Self::At(_) => "at",
+            Self::Reply(_) => "reply",
+            Self::Node(_) => "node",
+            Self::Other { kind, .. } => kind,
+        }
     }
 
-    /// 转成通用的 `(类型, 参数)`。`for_cq` 为真时，嵌套消息编码为 CQ 字符串。
-    fn to_parts(&self, for_cq: bool) -> (String, Map<String, Value>) {
-        let mut data = Map::new();
-        let kind = match self {
-            Self::Text(text) => {
-                data.insert("text".into(), Value::String(text.clone()));
-                "text"
-            }
+    fn write_cq(&self, output: &mut String) {
+        match self {
+            Self::Text(text) => cq::escape_into(text, false, output),
             Self::Face { id, raw } => {
-                data.insert("id".into(), Value::String(id.clone()));
+                output.push_str("[CQ:face");
+                cq::write_param_str(output, "id", id);
                 if let Some(raw) = raw {
-                    data.insert("raw".into(), Value::Object(raw.clone()));
+                    let text = serde_json::to_string(raw).expect("face raw serializes to JSON");
+                    cq::write_param_str(output, "raw", &text);
                 }
-                "face"
+                output.push(']');
             }
-            Self::Image(media) => {
-                media.write(&mut data);
-                "image"
+            Self::Image(media) => media.write_cq("image", output),
+            Self::Record(media) => media.write_cq("record", output),
+            Self::Video(media) => media.write_cq("video", output),
+            Self::File(media) => media.write_cq("file", output),
+            Self::At(AtTarget::User(id)) => {
+                let _ = write!(output, "[CQ:at,qq={id}]");
             }
-            Self::Record(media) => {
-                media.write(&mut data);
-                "record"
-            }
-            Self::Video(media) => {
-                media.write(&mut data);
-                "video"
-            }
-            Self::File(media) => {
-                media.write(&mut data);
-                "file"
-            }
-            Self::At(target) => {
-                let qq = match target {
-                    AtTarget::User(id) => id.to_string(),
-                    AtTarget::All => "all".into(),
-                };
-                data.insert("qq".into(), Value::String(qq));
-                "at"
-            }
+            Self::At(AtTarget::All) => output.push_str("[CQ:at,qq=all]"),
             Self::Reply(id) => {
-                data.insert("id".into(), Value::String(id.to_string()));
-                "reply"
+                let _ = write!(output, "[CQ:reply,id={id}]");
             }
-            Self::Node(node) => {
-                node.write(&mut data, for_cq);
-                "node"
-            }
-            Self::Other { kind, data: other } => return (kind.clone(), other.clone()),
-        };
-        (kind.to_owned(), data)
+            Self::Node(node) => node.write_cq(output),
+            Self::Other { kind, data } => cq::encode_into(output, kind, &[], Some(data)),
+        }
     }
 }
 
@@ -282,12 +322,31 @@ impl Media {
         })
     }
 
-    fn write(&self, data: &mut Map<String, Value>) {
-        data.insert("file".into(), Value::String(self.file.clone()));
-        if let Some(url) = &self.url {
-            data.insert("url".into(), Value::String(url.clone()));
+    fn serialize_data<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(None)?;
+        if !self.extra.contains_key("file") {
+            map.serialize_entry("file", &self.file)?;
         }
-        data.extend(self.extra.clone());
+        if let Some(url) = &self.url
+            && !self.extra.contains_key("url")
+        {
+            map.serialize_entry("url", url)?;
+        }
+        for (key, value) in &self.extra {
+            map.serialize_entry(key, value)?;
+        }
+        map.end()
+    }
+
+    fn write_cq(&self, kind: &str, output: &mut String) {
+        let mut fixed = [("file", self.file.as_str()), ("", "")];
+        let count = if let Some(url) = &self.url {
+            fixed[1] = ("url", url.as_str());
+            2
+        } else {
+            1
+        };
+        cq::encode_into(output, kind, &fixed[..count], Some(&self.extra));
     }
 }
 
@@ -314,10 +373,12 @@ impl Node {
         }
     }
 
-    fn write(&self, data: &mut Map<String, Value>, for_cq: bool) {
+    fn serialize_data<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         match self {
             Self::Reference(id) => {
-                data.insert("id".into(), Value::String(id.to_string()));
+                let mut map = serializer.serialize_map(Some(1))?;
+                map.serialize_entry("id", &DisplayStr(id))?;
+                map.end()
             }
             Self::Custom {
                 user_id,
@@ -325,19 +386,51 @@ impl Node {
                 content,
                 extra,
             } => {
-                if let Some(user_id) = user_id {
-                    data.insert("user_id".into(), Value::String(user_id.clone()));
+                let mut map = serializer.serialize_map(None)?;
+                if let Some(user_id) = user_id
+                    && !extra.contains_key("user_id")
+                {
+                    map.serialize_entry("user_id", user_id)?;
                 }
+                if let Some(nickname) = nickname
+                    && !extra.contains_key("nickname")
+                {
+                    map.serialize_entry("nickname", nickname)?;
+                }
+                if !extra.contains_key("content") {
+                    map.serialize_entry("content", content)?;
+                }
+                for (key, value) in extra {
+                    map.serialize_entry(key, value)?;
+                }
+                map.end()
+            }
+        }
+    }
+
+    fn write_cq(&self, output: &mut String) {
+        match self {
+            Self::Reference(id) => {
+                let _ = write!(output, "[CQ:node,id={id}]");
+            }
+            Self::Custom {
+                user_id,
+                nickname,
+                content,
+                extra,
+            } => {
+                let content_cq = content.to_cq();
+                let mut fixed = [("content", content_cq.as_str()), ("", ""), ("", "")];
+                let mut count = 1;
                 if let Some(nickname) = nickname {
-                    data.insert("nickname".into(), Value::String(nickname.clone()));
+                    fixed[count] = ("nickname", nickname.as_str());
+                    count += 1;
                 }
-                let content = if for_cq {
-                    Value::String(content.to_cq())
-                } else {
-                    content.to_value()
-                };
-                data.insert("content".into(), content);
-                data.extend(extra.clone());
+                if let Some(user_id) = user_id {
+                    fixed[count] = ("user_id", user_id.as_str());
+                    count += 1;
+                }
+                cq::encode_into(output, "node", &fixed[..count], Some(extra));
             }
         }
     }

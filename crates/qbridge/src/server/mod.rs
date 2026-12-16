@@ -12,7 +12,7 @@ use crate::{
 };
 use async_trait::async_trait;
 use qbridge_ob11::{
-    Action, Call, Event, EventKind, MessageFormat, Mode, Response, Status, Target,
+    Action, Call, Event, EventKind, MessageFormat, Mode, Response, Target,
     event::{BotStatus, LifecycleType, MetaEvent},
     quick_operation,
 };
@@ -661,24 +661,33 @@ impl Hub {
                     context,
                 )
                 .await;
-            let response = match &result {
-                Ok(ActionOutcome::Ok(data)) => Response::ok(data.clone()),
-                Ok(ActionOutcome::Accepted) => Response::accepted(),
-                Err(error) => error.clone().into(),
+            let (status, retcode) = match &result {
+                Ok(ActionOutcome::Ok(_)) => ("ok", 0),
+                Ok(ActionOutcome::Accepted) => ("async", 1),
+                Err(error) => ("failed", error.retcode()),
             };
-            span.record("status", status_name(&response));
-            span.record("retcode", response.retcode);
+            span.record("status", status);
+            span.record("retcode", retcode);
             span.record("elapsed_ms", started.elapsed().as_millis() as u64);
             match result {
-                Ok(_) => tracing::info!(retcode = response.retcode, "OB11 action completed"),
-                Err(error) => tracing::warn!(
-                    retcode = error.retcode(),
-                    reason = error.reason(),
-                    detail = %error.log_detail(),
-                    "OB11 action failed"
-                ),
+                Ok(ActionOutcome::Ok(data)) => {
+                    tracing::info!(retcode, "OB11 action completed");
+                    Response::ok(data)
+                }
+                Ok(ActionOutcome::Accepted) => {
+                    tracing::info!(retcode, "OB11 action completed");
+                    Response::accepted()
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        retcode = error.retcode(),
+                        reason = error.reason(),
+                        detail = %error.log_detail(),
+                        "OB11 action failed"
+                    );
+                    error.into()
+                }
             }
-            response
         }
         .instrument(span_for_log)
         .await
@@ -752,14 +761,6 @@ impl Hub {
     pub async fn wait_stopped(&self) {
         self.shutdown();
         self.tasks.wait().await;
-    }
-}
-
-fn status_name(response: &Response) -> &'static str {
-    match response.status {
-        Status::Ok => "ok",
-        Status::Async => "async",
-        Status::Failed => "failed",
     }
 }
 
@@ -1030,7 +1031,7 @@ mod tests {
         let path = dir.path().join("messages.sqlite");
         let now = unix_now();
         let envelope = || {
-            qbridge_qq::Envelope::from_json(&serde_json::json!({
+            qbridge_qq::Envelope::from_json(serde_json::json!({
                 "t": "C2C_MESSAGE_CREATE",
                 "d": {
                     "id": "QQ-MESSAGE", "content": "before restart", "timestamp": now,
@@ -1130,7 +1131,7 @@ mod tests {
         );
         let call = Call::parse("get_status_async", serde_json::Map::new()).unwrap();
         let response = hub.dispatch(call).await;
-        assert_eq!(response.status, Status::Async);
+        assert_eq!(response.status, qbridge_ob11::Status::Async);
 
         tokio::time::timeout(Duration::from_secs(2), started.notified())
             .await

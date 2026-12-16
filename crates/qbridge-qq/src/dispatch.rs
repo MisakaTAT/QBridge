@@ -17,22 +17,39 @@ pub struct Envelope {
 
 impl Envelope {
     /// 从 Webhook/`op=0` 的完整 JSON 构造。缺少 `t` 时返回 `None`。
-    pub fn from_json(value: &Value) -> Option<Self> {
-        let event_type = value.get("t")?.as_str()?;
-        let id = value.get("id").and_then(Value::as_str).map(str::to_owned);
-        let data = value.get("d").cloned().unwrap_or(Value::Null);
-        Some(Self::parse(id, event_type, data))
+    pub fn from_json(mut value: Value) -> Option<Self> {
+        let map = value.as_object_mut()?;
+        let event_type = match map.remove("t")? {
+            Value::String(event_type) => event_type,
+            _ => return None,
+        };
+        let id = match map.remove("id") {
+            Some(Value::String(id)) => Some(id),
+            _ => None,
+        };
+        let data = map.remove("d").unwrap_or(Value::Null);
+        Some(Self::parse(id, &event_type, data))
     }
 
     pub fn parse(id: Option<String>, event_type: &str, data: Value) -> Self {
-        let raw_message = matches!(
+        let is_message = matches!(
             event_type,
             "C2C_MESSAGE_CREATE" | "GROUP_AT_MESSAGE_CREATE" | "GROUP_MESSAGE_CREATE"
-        )
-        .then(|| data.clone());
+        );
+        if let Some(dispatch) = Dispatch::try_parse_typed(event_type, &data) {
+            return Self {
+                id,
+                dispatch,
+                raw_message: is_message.then_some(data),
+            };
+        }
+        let raw_message = is_message.then(|| data.clone());
         Self {
             id,
-            dispatch: Dispatch::parse(event_type, data),
+            dispatch: Dispatch::Unknown {
+                t: event_type.to_owned(),
+                d: data,
+            },
             raw_message,
         }
     }
@@ -65,10 +82,17 @@ pub enum Dispatch {
 
 impl Dispatch {
     pub fn parse(event_type: &str, data: Value) -> Self {
+        Self::try_parse_typed(event_type, &data).unwrap_or_else(|| Self::Unknown {
+            t: event_type.to_owned(),
+            d: data,
+        })
+    }
+
+    fn try_parse_typed(event_type: &str, data: &Value) -> Option<Self> {
         macro_rules! typed {
             ($variant:ident, $ty:ty) => {
-                match <$ty as Deserialize>::deserialize(&data) {
-                    Ok(event) => return Self::$variant(event),
+                match <$ty as Deserialize>::deserialize(data) {
+                    Ok(event) => return Some(Self::$variant(event)),
                     Err(error) => {
                         tracing::warn!(
                             event_type,
@@ -98,10 +122,7 @@ impl Dispatch {
             _ => {}
         }
         tracing::debug!(event_type, "QQ event has no typed mapping");
-        Self::Unknown {
-            t: event_type.to_owned(),
-            d: data,
-        }
+        None
     }
 }
 

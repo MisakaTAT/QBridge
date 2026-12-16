@@ -41,7 +41,7 @@ fn enabled_options() -> IdentityCommandOptions {
 }
 
 fn group_envelope(id: &str, group_openid: &str, member_openid: &str, content: &str) -> Envelope {
-    Envelope::from_json(&json!({
+    Envelope::from_json(json!({
         "t": "GROUP_AT_MESSAGE_CREATE",
         "d": {
             "id": id,
@@ -61,7 +61,7 @@ fn group_envelope_with_mentions(
     content: &str,
     mentions: Value,
 ) -> Envelope {
-    Envelope::from_json(&json!({
+    Envelope::from_json(json!({
         "t": "GROUP_AT_MESSAGE_CREATE",
         "d": {
             "id": id,
@@ -76,7 +76,7 @@ fn group_envelope_with_mentions(
 }
 
 fn c2c_envelope(id: &str, user_openid: &str, content: &str) -> Envelope {
-    Envelope::from_json(&json!({
+    Envelope::from_json(json!({
         "t": "C2C_MESSAGE_CREATE",
         "d": {
             "id": id,

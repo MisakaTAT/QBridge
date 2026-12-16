@@ -151,7 +151,7 @@ fn downgrades_unknown_events_and_bad_payloads() {
 
 #[test]
 fn envelope_from_json_requires_a_type() {
-    let event = Envelope::from_json(&json!({
+    let event = Envelope::from_json(json!({
         "id": "E1",
         "t": "FRIEND_ADD",
         "d": {"openid": "U1"}
@@ -159,7 +159,7 @@ fn envelope_from_json_requires_a_type() {
     .unwrap();
     assert_eq!(event.id.as_deref(), Some("E1"));
     assert!(matches!(event.dispatch, Dispatch::FriendAdd(_)));
-    assert!(Envelope::from_json(&json!({"id": "E1", "d": {}})).is_none());
+    assert!(Envelope::from_json(json!({"id": "E1", "d": {}})).is_none());
 }
 
 #[test]

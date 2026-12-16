@@ -93,19 +93,19 @@ pub(super) async fn send_bound(
     } else {
         let plan = plan::plan(request.target, &message, &request.extra)?;
         let forward = matches!(plan.body, Body::Forward { .. });
-        let mut segments = message.to_value();
-        let openids =
-            message_cache::outbound_openids(bridge, request.target, &peer, &mut segments, binding)
-                .await?;
-        if !forward {
-            message_cache::encode_outbound(&mut segments, bridge.self_id, &openids)?;
-        }
+        let openids = message_cache::outbound_openids(
+            bridge,
+            request.target,
+            &peer,
+            &message,
+            forward,
+            binding,
+        )
+        .await?;
         let (resolved, dropped_in_forward) =
             resolve(bridge, peer, plan, &openids, now, &mut message).await?;
-        if forward {
-            segments = message.to_value();
-            message_cache::encode_outbound(&mut segments, bridge.self_id, &openids)?;
-        }
+        let mut segments = message.to_value();
+        message_cache::encode_outbound(&mut segments, bridge.self_id, &openids)?;
         let message_id = deliver(bridge, resolved, segments, group_actions, now, started).await?;
         (message_id, dropped_faces + dropped_in_forward)
     };

@@ -589,18 +589,14 @@ pub(super) enum CommandOutcome {
 pub(super) async fn prepare_c2c(
     bridge: &Bridge,
     message: &C2cMessage,
+    user: &UserOpenId,
 ) -> Result<CommandOutcome, String> {
-    let Some(user_openid) = message.author.user_openid() else {
-        return Ok(CommandOutcome::NotMatched);
-    };
     let Some((matched, args, _)) = match_message_command(bridge, &message.content, &[]).await
     else {
         return Ok(CommandOutcome::NotMatched);
     };
-    let Ok(user) = UserOpenId::new(user_openid) else {
-        return Err("identity command has invalid C2C reply peer".into());
-    };
-    let peer = Peer::User(user);
+    let user_openid = user.as_str();
+    let peer = Peer::User(user.clone());
     if !bridge.handled_commands.record(&peer, &message.id) {
         return Ok(CommandOutcome::Duplicate);
     }
@@ -642,19 +638,16 @@ pub(super) async fn prepare_c2c(
 pub(super) async fn prepare_group(
     bridge: &Bridge,
     message: &GroupMessage,
+    group: &GroupOpenId,
+    sender: &qbridge_qq::MemberOpenId,
 ) -> Result<CommandOutcome, String> {
-    let Some(sender_openid) = message.author.member_openid() else {
-        return Ok(CommandOutcome::NotMatched);
-    };
     let Some((matched, args, bot_id)) =
         match_message_command(bridge, &message.content, &message.mentions).await
     else {
         return Ok(CommandOutcome::NotMatched);
     };
-    let Ok(group) = GroupOpenId::new(&message.group_openid) else {
-        return Err("identity command has invalid group reply peer".into());
-    };
-    let peer = Peer::Group(group);
+    let sender_openid = sender.as_str();
+    let peer = Peer::Group(group.clone());
     if !bridge.handled_commands.record(&peer, &message.id) {
         return Ok(CommandOutcome::Duplicate);
     }

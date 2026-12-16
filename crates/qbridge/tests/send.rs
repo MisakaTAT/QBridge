@@ -1428,7 +1428,7 @@ async fn applies_custom_cache_ttls_and_uses_fresh_group_member_observation() {
             .is_none()
     );
 
-    let envelope = qbridge_qq::Envelope::from_json(&json!({
+    let envelope = qbridge_qq::Envelope::from_json(json!({
         "t": "GROUP_AT_MESSAGE_CREATE",
         "d": {
             "id": "IN-1",

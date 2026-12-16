@@ -114,7 +114,7 @@ impl InboxReader {
             if let Some((id, payload)) = next {
                 match serde_json::from_slice(&payload)
                     .ok()
-                    .and_then(|value| Envelope::from_json(&value))
+                    .and_then(Envelope::from_json)
                 {
                     Some(event) => {
                         self.cursor = id;

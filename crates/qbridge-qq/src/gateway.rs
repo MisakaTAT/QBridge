@@ -690,7 +690,7 @@ async fn run_once(
                 };
                 match message {
                     Message::Text(text) => {
-                        let payload: Value = match serde_json::from_str(&text) {
+                        let mut payload: Value = match serde_json::from_str(&text) {
                             Ok(payload) => payload,
                             Err(error) => break Err(reconnect(format!("gateway sent invalid JSON: {error}"), ready)),
                         };
@@ -807,7 +807,21 @@ async fn run_once(
                                     payload = %crate::redact::value(&payload),
                                     "QQ raw event received"
                                 );
-                                let data = payload.get("d").cloned().unwrap_or(Value::Null);
+                                let (event_type, event_id, data) = match payload.as_object_mut() {
+                                    Some(map) => {
+                                        let event_type = match map.remove("t") {
+                                            Some(Value::String(event_type)) => event_type,
+                                            _ => String::new(),
+                                        };
+                                        let event_id = match map.remove("id") {
+                                            Some(Value::String(id)) => Some(id),
+                                            _ => None,
+                                        };
+                                        let data = map.remove("d").unwrap_or(Value::Null);
+                                        (event_type, event_id, data)
+                                    }
+                                    None => (String::new(), None, Value::Null),
+                                };
                                 if event_type == "READY" {
                                     let session_id = data
                                         .get("session_id")
@@ -842,8 +856,8 @@ async fn run_once(
                                     }
                                 }
                                 let envelope = Envelope::parse(
-                                    payload.get("id").and_then(Value::as_str).map(str::to_owned),
-                                    if event_type.is_empty() { "UNKNOWN" } else { event_type },
+                                    event_id,
+                                    if event_type.is_empty() { "UNKNOWN" } else { &event_type },
                                     data,
                                 );
                                 backpressured.store(true, Ordering::Release);
