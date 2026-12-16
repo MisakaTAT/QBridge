@@ -821,7 +821,7 @@ impl QqConfig {
             && !qbridge_qq::webhook::is_valid_path(&webhook.path)
         {
             return Err(Error::Invalid(
-                "qq.webhook.path must start with '/', be at most 128 bytes, and contain no query, fragment, braces, or whitespace".into(),
+                "qq.webhook.path must start with '/' and contain no query, fragment, braces, or whitespace".into(),
             ));
         }
         let shards = match self.shards {

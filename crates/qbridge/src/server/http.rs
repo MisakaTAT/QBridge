@@ -7,7 +7,7 @@ use super::{
 };
 use crate::error::ActionError;
 use axum::{
-    Extension, Json, Router,
+    Json, Router,
     body::Bytes,
     extract::{
         DefaultBodyLimit, FromRequest, Path, Query, Request, State,
@@ -20,10 +20,9 @@ use axum::{
 use qbridge_ob11::Response;
 use serde_json::{Map, Value};
 use std::{collections::HashMap, net::SocketAddr, sync::Arc, time::Duration};
-use tokio::{sync::Semaphore, time::timeout};
+use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 
-const MAX_CONCURRENT_HTTP: usize = 256;
 const BODY_READ_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -103,7 +102,6 @@ pub fn router(hub: Arc<Hub>, routes: Routes) -> Router {
             .route("/{action}/", any(http_action));
     }
     router
-        .layer(Extension(Arc::new(Semaphore::new(MAX_CONCURRENT_HTTP))))
         .layer(DefaultBodyLimit::max(body_limit))
         .with_state(hub)
 }
@@ -112,7 +110,6 @@ async fn http_action(
     State(hub): State<Arc<Hub>>,
     Path(action): Path<String>,
     Query(query): Query<HashMap<String, String>>,
-    Extension(slots): Extension<Arc<Semaphore>>,
     request: Request,
 ) -> HttpResponse {
     let method = request.method().clone();
@@ -125,9 +122,6 @@ async fn http_action(
         );
         return status.into_response();
     }
-    let Ok(_permit) = slots.try_acquire_owned() else {
-        return StatusCode::SERVICE_UNAVAILABLE.into_response();
-    };
     let mut params = Map::new();
     for (key, value) in &query {
         if key != "access_token" {

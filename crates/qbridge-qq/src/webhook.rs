@@ -36,20 +36,18 @@ use tokio_util::sync::CancellationToken;
 
 const BODY_LIMIT: usize = 1024 * 1024;
 const VALIDATION_BODY_LIMIT: usize = 4 * 1024;
-const VALIDATION_EVENT_TS_MAX_LEN: usize = 20;
-const VALIDATION_PLAIN_TOKEN_MAX_LEN: usize = 256;
 const MAX_CONCURRENT_REQUESTS: usize = 256;
 const BODY_READ_TIMEOUT: Duration = Duration::from_secs(15);
 const INBOX_ENQUEUE_TIMEOUT: Duration = Duration::from_secs(5);
 const SIGNATURE_MAX_AGE: u64 = 5 * 60;
 const SIGNATURE_MAX_FUTURE: u64 = 30;
-const DEDUP_TTL: Duration = Duration::from_secs(SIGNATURE_MAX_AGE + SIGNATURE_MAX_FUTURE);
+/// 事件去重窗口（覆盖签名有效期的最大回放跨度）。
+pub const DEDUP_TTL: Duration = Duration::from_secs(SIGNATURE_MAX_AGE + SIGNATURE_MAX_FUTURE);
 const DEDUP_CAPACITY: usize = 65_536;
 
 /// 校验 Webhook 路径是否合法且可安全注册到路由器。
 pub fn is_valid_path(path: &str) -> bool {
     path.starts_with('/')
-        && path.len() <= 128
         && !path.bytes().any(|byte| {
             byte <= 0x20 || byte == 0x7f || matches!(byte, b'?' | b'#' | b'{' | b'}' | b'\\')
         })
@@ -125,7 +123,7 @@ impl Webhook {
     ) -> Result<WebhookListener, Error> {
         if !is_valid_path(&config.path) {
             return Err(Error::invalid_input(
-                "webhook path must start with '/', be at most 128 bytes, and contain no query, fragment, braces, or whitespace",
+                "webhook path must start with '/' and contain no query, fragment, braces, or whitespace",
             ));
         }
         let state = Arc::new(WebhookState {
@@ -537,14 +535,11 @@ fn invalid_signature(reason: &str) -> Response {
 }
 
 fn is_valid_event_ts(event_ts: &str) -> bool {
-    !event_ts.is_empty()
-        && event_ts.len() <= VALIDATION_EVENT_TS_MAX_LEN
-        && event_ts.bytes().all(|byte| byte.is_ascii_digit())
+    !event_ts.is_empty() && event_ts.bytes().all(|byte| byte.is_ascii_digit())
 }
 
 fn is_valid_plain_token(plain_token: &str) -> bool {
     !plain_token.is_empty()
-        && plain_token.len() <= VALIDATION_PLAIN_TOKEN_MAX_LEN
         && plain_token.bytes().all(|byte| {
             byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'+' | b'/' | b'=')
         })

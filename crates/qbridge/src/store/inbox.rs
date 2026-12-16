@@ -4,12 +4,17 @@
 
 use super::{Error, Store, database};
 use bytes::Bytes;
-use qbridge_qq::{Envelope, webhook::WebhookInbox};
+use qbridge_qq::{
+    Envelope,
+    webhook::{DEDUP_TTL, WebhookInbox},
+};
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use std::sync::Arc;
 use tokio::sync::watch;
 
-const DEDUP_SECONDS: i64 = 330;
+fn dedup_seconds() -> i64 {
+    i64::try_from(DEDUP_TTL.as_secs()).unwrap_or(i64::MAX)
+}
 
 pub(crate) struct Inbox {
     store: Store,
@@ -139,7 +144,7 @@ impl InboxReader {
     }
 
     pub(crate) async fn complete(&self, id: i64) -> Result<(), Error> {
-        let until = self.inbox.store.now().saturating_add(DEDUP_SECONDS);
+        let until = self.inbox.store.now().saturating_add(dedup_seconds());
         self.inbox
             .store
             .call(move |connection| {
@@ -195,7 +200,7 @@ mod tests {
         assert!(next > id);
         reader.complete(next).await.unwrap();
         store
-            .clean_expired(store.now() + DEDUP_SECONDS + 1)
+            .clean_expired(store.now() + dedup_seconds() + 1)
             .await
             .unwrap();
         inbox.enqueue(first, body).await.unwrap();
