@@ -79,6 +79,7 @@ pub fn spawn(
             let Some((outbox, destination)) = outbox.as_ref().zip(destination.as_ref()) else { break };
             let mut completed = Vec::with_capacity(pending.len());
             let mut since_flush = Instant::now();
+            let mut since_memory = Instant::now();
             let mut sent_since_memory = 0usize;
             for item in pending {
                 if cancel.is_cancelled() {
@@ -123,12 +124,13 @@ pub fn spawn(
                 }
                 if !cancel.is_cancelled()
                     && (sent_since_memory >= INTERLEAVE_EVERY
-                        || since_flush.elapsed() >= INTERLEAVE_INTERVAL)
+                        || since_memory.elapsed() >= INTERLEAVE_INTERVAL)
                 {
                     sent_since_memory = 0;
                     if let Ok(delivery) = receiver.try_recv() {
                         send_memory(&hub, &config, &delivery, index).await;
                     }
+                    since_memory = Instant::now();
                 }
             }
             if !complete(outbox.as_ref(), destination, &mut completed, &cancel).await {
