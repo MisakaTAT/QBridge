@@ -734,6 +734,15 @@ impl Config {
         if self.logging.file.enabled && self.logging.file.directory.as_os_str().is_empty() {
             return Err(Error::Invalid("logging.file.directory is empty".into()));
         }
+        if self.storage.path.as_os_str().is_empty()
+            || self
+                .storage
+                .path
+                .to_str()
+                .is_some_and(|path| path.trim().is_empty())
+        {
+            return Err(Error::Invalid("storage.path is empty".into()));
+        }
         let qq = self.qq.resolve()?;
         if self.self_id <= 0 {
             return Err(Error::Invalid("self_id must be positive".into()));
@@ -821,7 +830,7 @@ impl QqConfig {
             && !qbridge_qq::webhook::is_valid_path(&webhook.path)
         {
             return Err(Error::Invalid(
-                "qq.webhook.path must start with '/' and contain no query, fragment, braces, or whitespace".into(),
+                "qq.webhook.path must start with '/' and contain no query, fragment, braces, ':'/'*' segments, or whitespace".into(),
             ));
         }
         let shards = match self.shards {

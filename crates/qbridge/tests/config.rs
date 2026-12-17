@@ -878,3 +878,49 @@ fn web_bind_stays_omitted_on_round_trip_and_resolves_default() {
     assert_eq!(resolved.web.bind, qbridge::config::default_web_bind());
     assert!(resolved.web.token.is_none());
 }
+
+#[test]
+fn rejects_empty_storage_path_and_invalid_webhook_segments() {
+    for empty in ["", "   "] {
+        assert!(matches!(
+            Config::parse(&format!(
+                r#"
+self_id = 1
+[storage]
+path = "{empty}"
+[qq]
+app_id = "1"
+secret = "s"
+"#
+            ))
+            .unwrap()
+            .resolve(),
+            Err(Error::Invalid(msg)) if msg.contains("storage.path")
+        ));
+    }
+
+    for path in ["/qq/:hook", "/*"] {
+        assert!(matches!(
+            Config::parse(&format!(
+                r#"
+self_id = 1
+[qq]
+app_id = "1"
+secret = "s"
+source = "webhook"
+[qq.webhook]
+bind = "127.0.0.1:8080"
+path = "{path}"
+"#
+            ))
+            .unwrap()
+            .resolve(),
+            Err(Error::Invalid(msg)) if msg.contains("qq.webhook.path")
+        ));
+    }
+
+    assert!(matches!(
+        qbridge::store::Store::open(std::path::Path::new(""), "1"),
+        Err(qbridge::store::Error::InvalidConfig)
+    ));
+}

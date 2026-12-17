@@ -115,8 +115,8 @@ impl Mappings<'_> {
                     Vec::new()
                 },
             }),
-            Self::Setup { path, self_id } => Ok(spawn_blocking(move || {
-                let mappings = CustomMappings::load(&path, self_id)?;
+            Self::Setup { path, .. } => Ok(spawn_blocking(move || {
+                let mappings = CustomMappings::load_raw(&path)?;
                 Ok::<_, MappingError>(MappingSummary {
                     path,
                     mappings,
@@ -141,9 +141,15 @@ impl Mappings<'_> {
                     return Err(IdentityError::InvalidTarget { self_id }.into());
                 }
                 spawn_blocking(move || {
-                    let mut mappings = CustomMappings::load(&path, self_id)?;
+                    let mut mappings = CustomMappings::load_raw(&path)?;
+                    if mappings
+                        .entries_mut(kind)
+                        .iter()
+                        .any(|(existing, &existing_id)| existing != &openid && existing_id == id)
+                    {
+                        return Err(MappingError::Duplicate(kind.name(), id));
+                    }
                     mappings.entries_mut(kind).insert(openid, id);
-                    mappings.validate(self_id)?;
                     mappings.save(&path)
                 })
                 .await??;
@@ -168,18 +174,16 @@ impl Mappings<'_> {
                     new_id,
                 },
             }),
-            Self::Setup { path, self_id } => {
-                kind.validate_openid(&openid)?;
-                Ok(spawn_blocking(move || {
-                    let mut mappings = CustomMappings::load(&path, self_id)?;
-                    let Some(previous_id) = mappings.entries_mut(kind).remove(&openid) else {
-                        return Ok::<_, MappingError>(Removal::NotMapped);
-                    };
-                    mappings.save(&path)?;
-                    Ok(Removal::Staged { previous_id })
-                })
-                .await??)
-            }
+            Self::Setup { path, .. } => Ok(spawn_blocking(move || {
+                let mut mappings = CustomMappings::load_raw(&path)?;
+                let Some(previous_id) = mappings.entries_mut(kind).remove(&openid) else {
+                    kind.validate_openid(&openid)?;
+                    return Ok::<_, MappingError>(Removal::NotMapped);
+                };
+                mappings.save(&path)?;
+                Ok(Removal::Staged { previous_id })
+            })
+            .await??),
         }
     }
 }

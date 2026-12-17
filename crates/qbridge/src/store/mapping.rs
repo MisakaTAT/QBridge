@@ -75,8 +75,8 @@ pub struct CustomMappings {
 }
 
 impl CustomMappings {
-    /// 读取并校验独立映射文件；文件不存在时视为空映射。
-    pub fn load(path: &Path, self_id: i64) -> Result<Self, MappingError> {
+    /// 读取独立映射文件但不执行语义校验（用于恢复模式查看或修复冲突）；文件不存在时视为空映射。
+    pub fn load_raw(path: &Path) -> Result<Self, MappingError> {
         let text = match std::fs::read_to_string(path) {
             Ok(text) => text,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -84,7 +84,12 @@ impl CustomMappings {
             }
             Err(error) => return Err(MappingError::Io(error)),
         };
-        let mappings: Self = crate::infra::parse_toml(&text)?;
+        Ok(crate::infra::parse_toml(&text)?)
+    }
+
+    /// 读取并校验独立映射文件；文件不存在时视为空映射。
+    pub fn load(path: &Path, self_id: i64) -> Result<Self, MappingError> {
+        let mappings = Self::load_raw(path)?;
         mappings.validate(self_id)?;
         Ok(mappings)
     }
@@ -155,7 +160,7 @@ pub enum IdentityKind {
 impl IdentityKind {
     const ALL: [Self; 2] = [Self::Group, Self::User];
 
-    fn name(self) -> &'static str {
+    pub(crate) fn name(self) -> &'static str {
         match self {
             Self::User => "user",
             Self::Group => "group",

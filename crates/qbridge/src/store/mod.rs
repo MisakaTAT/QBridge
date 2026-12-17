@@ -661,7 +661,9 @@ impl Store {
         identity_options: IdentityOptions,
         clock: fn() -> i64,
     ) -> Result<Self, Error> {
-        if app_id.trim().is_empty()
+        if path.as_os_str().is_empty()
+            || path.to_str().is_some_and(|raw| raw.trim().is_empty())
+            || app_id.trim().is_empty()
             || identity_options.salt.is_empty()
             || identity_options.bits == 0
             || identity_options.bits > 63
