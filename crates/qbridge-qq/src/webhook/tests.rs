@@ -51,6 +51,25 @@ fn webhook_seed_repeats_short_and_truncates_long_secrets() {
     assert_eq!(webhook_seed(long), *b"0123456789abcdef0123456789abcdef");
 }
 
+#[test]
+fn is_valid_path_rejects_axum_v07_wildcard_and_param_segments() {
+    assert!(is_valid_path("/qq/webhook"));
+    assert!(is_valid_path("/a:b/c*d"));
+    for invalid in [
+        "qq/webhook",
+        "/qq/:hook",
+        "/:id",
+        "/*",
+        "/qq/*rest",
+        "/qq/{id}",
+        "/qq/webhook?a=1",
+        "/qq/webhook#frag",
+        "/qq/web hook",
+    ] {
+        assert!(!is_valid_path(invalid), "should reject {invalid}");
+    }
+}
+
 #[tokio::test]
 async fn body_length_limit_and_oversized_validation_return_413() {
     let webhook = Webhook::new("dummy").unwrap();

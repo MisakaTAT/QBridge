@@ -707,7 +707,15 @@ impl<'a> ShardConnection<'a> {
         }
         self.writer.abort();
     }
+}
 
+impl Drop for ShardConnection<'_> {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+impl<'a> ShardConnection<'a> {
     async fn send_control(&mut self, frame: Control) -> Result<(), Failure> {
         if self.control_tx.send(frame).await.is_err() {
             return Err(reconnect(

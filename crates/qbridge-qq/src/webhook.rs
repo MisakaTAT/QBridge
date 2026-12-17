@@ -51,6 +51,9 @@ pub fn is_valid_path(path: &str) -> bool {
         && !path.bytes().any(|byte| {
             byte <= 0x20 || byte == 0x7f || matches!(byte, b'?' | b'#' | b'{' | b'}' | b'\\')
         })
+        && !path
+            .split('/')
+            .any(|segment| segment.starts_with([':', '*']))
 }
 
 /// 保存已通过签名验证的事件。新事件保存成功或已按事件 ID 去重时返回 `Ok(())`。
@@ -123,7 +126,7 @@ impl Webhook {
     ) -> Result<WebhookListener, Error> {
         if !is_valid_path(&config.path) {
             return Err(Error::invalid_input(
-                "webhook path must start with '/' and contain no query, fragment, braces, or whitespace",
+                "webhook path must start with '/' and contain no query, fragment, braces, ':'/'*' segments, or whitespace",
             ));
         }
         let state = Arc::new(WebhookState {
