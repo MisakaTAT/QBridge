@@ -18,9 +18,11 @@ use std::{
     time::Duration,
 };
 use tokio::task::{Id, JoinSet};
+use tokio_util::sync::CancellationToken;
 
 const DB_RETRY_MAX_ATTEMPTS: u32 = 4;
 const DB_RETRY_BASE_MS: u64 = 100;
+const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 
 struct DbRetry {
     attempt: u32,
@@ -144,7 +146,7 @@ impl EventSource {
 struct Entry {
     peer: Option<Peer>,
     barrier: bool,
-    envelope: Option<Envelope>,
+    envelope: Option<Arc<Envelope>>,
     reply: Option<Id>,
     acknowledgement: Acknowledgement,
 }
@@ -180,22 +182,31 @@ fn next_ready(window: &VecDeque<Entry>) -> Option<usize> {
 }
 
 /// 仅在数据库访问失败时重试事件处理。内置指令的回复由调用方发送，避免重试时重复发送。
+/// 若在重试退避期间收到取消信号，返回 `Ok(None)`，由调用方保留原事件不予确认。
 async fn prepare_with_retry(
     bridge: &Bridge,
-    envelope: Envelope,
+    envelope: Arc<Envelope>,
     outbox: Option<&Outbox>,
-) -> io::Result<events::Prepared> {
-    let envelope = Arc::new(envelope);
+    cancel: &CancellationToken,
+) -> io::Result<Option<events::Prepared>> {
     let mut retry = DbRetry::new("retrying QQ event before acknowledgement");
     loop {
         match events::prepare(bridge, envelope.clone(), outbox).await {
-            Ok(prepared) => return Ok(prepared),
+            Ok(prepared) => return Ok(Some(prepared)),
             Err(reason) if reason.is_skippable() => {
                 tracing::warn!(%reason, "invalid QQ event skipped");
-                return Ok(ControlFlow::Continue(None));
+                return Ok(Some(ControlFlow::Continue(None)));
             }
-            Err(error) if retry.should_retry(&error, error.is_transient()).await => {}
-            Err(error) => return Err(io::Error::other(error)),
+            Err(error) => {
+                let retrying = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return Ok(None),
+                    retrying = retry.should_retry(&error, error.is_transient()) => retrying,
+                };
+                if !retrying {
+                    return Err(io::Error::other(error));
+                }
+            }
         }
     }
 }
@@ -206,6 +217,7 @@ pub(super) async fn pump(
     hub: &Hub,
     outbox: Option<&Outbox>,
     capacity: usize,
+    cancel: CancellationToken,
 ) -> io::Result<()> {
     // 已处理的事件在确认前仍占用窗口容量。仅内置指令的 QQ 回复在独立任务中执行。
     let capacity = capacity.clamp(1, 32);
@@ -214,13 +226,22 @@ pub(super) async fn pump(
     let mut open = true;
     loop {
         source.drain_completed(&mut window).await?;
+        if cancel.is_cancelled() {
+            break;
+        }
         if let Some(index) = next_ready(&window) {
-            let entry = &mut window[index];
-            let envelope = entry
+            let envelope = window[index]
                 .envelope
-                .take()
-                .expect("next_ready returns a waiting event");
-            match prepare_with_retry(&bridge, envelope, outbox).await? {
+                .as_ref()
+                .expect("next_ready returns a waiting event")
+                .clone();
+            let Some(prepared) = prepare_with_retry(&bridge, envelope, outbox, &cancel).await?
+            else {
+                break;
+            };
+            let entry = &mut window[index];
+            entry.envelope = None;
+            match prepared {
                 ControlFlow::Continue(Some(event)) => hub.publish_inbound(event),
                 ControlFlow::Continue(None) => {}
                 ControlFlow::Break(reply) => {
@@ -234,17 +255,9 @@ pub(super) async fn pump(
         }
         tokio::select! {
             biased;
+            _ = cancel.cancelled() => break,
             Some(result) = replies.join_next_with_id(), if !replies.is_empty() => {
-                let id = match result {
-                    Ok((id, ())) => id,
-                    Err(error) => {
-                        tracing::warn!(reason = %error, "identity command reply task stopped");
-                        error.id()
-                    }
-                };
-                if let Some(entry) = window.iter_mut().find(|entry| entry.reply == Some(id)) {
-                    entry.reply = None;
-                }
+                finish_reply(&mut window, result);
             }
             item = source.next_dispatch(), if open && window.len() < capacity => {
                 let Some((envelope, acknowledgement)) = item? else {
@@ -261,13 +274,45 @@ pub(super) async fn pump(
                 window.push_back(Entry {
                     peer,
                     barrier,
-                    envelope: Some(envelope),
+                    envelope: Some(Arc::new(envelope)),
                     reply: None,
                     acknowledgement,
                 });
             }
             else => return Err(io::Error::other("QQ event source terminated unexpectedly")),
         }
+    }
+
+    // 停机/重载时在有限时间内收尾进行中的命令回复并刷出已完成事件的本地确认，减少重复投递。
+    let deadline = tokio::time::Instant::now() + SHUTDOWN_DRAIN_TIMEOUT;
+    let _ = tokio::time::timeout_at(deadline, async {
+        if let Err(error) = source.drain_completed(&mut window).await {
+            tracing::warn!(reason = %error, "failed to drain completed QQ events on shutdown");
+            return;
+        }
+        while let Some(result) = replies.join_next_with_id().await {
+            finish_reply(&mut window, result);
+            if let Err(error) = source.drain_completed(&mut window).await {
+                tracing::warn!(reason = %error, "failed to drain completed QQ events on shutdown");
+                return;
+            }
+        }
+    })
+    .await;
+    replies.abort_all();
+    Ok(())
+}
+
+fn finish_reply(window: &mut VecDeque<Entry>, result: Result<(Id, ()), tokio::task::JoinError>) {
+    let id = match result {
+        Ok((id, ())) => id,
+        Err(error) => {
+            tracing::warn!(reason = %error, "identity command reply task stopped");
+            error.id()
+        }
+    };
+    if let Some(entry) = window.iter_mut().find(|entry| entry.reply == Some(id)) {
+        entry.reply = None;
     }
 }
 

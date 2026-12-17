@@ -229,10 +229,15 @@ impl Runtime {
         let cancel = self.cancel.clone();
         let capacity = config.limits.queue_capacity;
         self.tasks.spawn(async move {
-            let result = tokio::select! {
-                _ = cancel.cancelled() => Ok(()),
-                result = pump::pump(&mut source, bridge, &hub, outbox.as_deref(), capacity) => result,
-            };
+            let result = pump::pump(
+                &mut source,
+                bridge,
+                &hub,
+                outbox.as_deref(),
+                capacity,
+                cancel,
+            )
+            .await;
             source.stop().await;
             result
         });

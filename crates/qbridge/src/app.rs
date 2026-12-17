@@ -222,20 +222,27 @@ async fn run_inner(
                 }
                 let setup_web = ResolvedWeb {
                     enabled: true,
-                    bind: crate::config::default_web_bind(),
+                    bind: web_manager
+                        .active_bind()
+                        .unwrap_or_else(crate::config::default_web_bind),
                     token: None,
                 };
+                let setup_state = RuntimeState::Setup {
+                    last_error: setup_error.or(last_error.take()),
+                };
                 if let Err(error) = web_manager
-                    .ensure(
-                        setup_web,
-                        init_mode,
-                        RuntimeState::Setup {
-                            last_error: setup_error.or(last_error.take()),
-                        },
-                    )
+                    .ensure(setup_web, init_mode, setup_state.clone())
                     .await
                 {
-                    break Err(error);
+                    if web_manager.is_active() {
+                        tracing::warn!(
+                            reason = %error,
+                            "failed to rebind Web UI on config error; keeping previous listener in recovery mode"
+                        );
+                        web_manager.set_runtime(setup_state).await;
+                    } else {
+                        break Err(error);
+                    }
                 }
                 if wait_for_reload_or_stop(&mut reload_rx, stop.as_ref()).await {
                     break Ok(());

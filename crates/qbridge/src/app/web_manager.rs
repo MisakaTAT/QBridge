@@ -238,6 +238,13 @@ impl WebManager {
             .is_some_and(|active| !active.task.is_finished())
     }
 
+    pub(super) fn active_bind(&self) -> Option<SocketAddr> {
+        self.active
+            .as_ref()
+            .filter(|active| !active.task.is_finished())
+            .map(|active| active.bind)
+    }
+
     pub(super) async fn set_runtime(&self, runtime: RuntimeState) {
         let _guard = self.config.lock().await;
         self.set_runtime_locked(runtime).await;
