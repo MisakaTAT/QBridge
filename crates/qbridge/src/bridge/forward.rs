@@ -81,7 +81,11 @@ async fn upload_local_image(
     bridge: &Bridge,
     file: &str,
 ) -> Result<markdown_image::MarkdownImage, ActionError> {
-    match media::decode_local_media(file, None, "forward image")? {
+    match media::decode_local_media(
+        file,
+        qbridge_qq::limits::MARKDOWN_IMAGE_MAX_BYTES,
+        "forward image",
+    )? {
         Some(LocalMedia::Bytes(data)) => {
             let image = ImageBytes::new(data);
             markdown_image::upload(bridge, &image, image.file_name).await

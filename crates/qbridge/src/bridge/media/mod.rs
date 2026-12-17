@@ -27,23 +27,38 @@ pub(super) enum LocalMedia {
     File(PathBuf),
 }
 
+fn format_byte_limit(limit: usize) -> String {
+    if limit.is_multiple_of(1024 * 1024) {
+        format!("{} MiB", limit / (1024 * 1024))
+    } else if limit.is_multiple_of(1_000_000) {
+        format!("{} MB", limit / 1_000_000)
+    } else {
+        format!("{limit} bytes")
+    }
+}
+
 /// 统一解析 `base64://` 与 `file://` 本地媒体来源；若非这两种协议则返回 `Ok(None)`。
 pub(super) fn decode_local_media(
     raw: &str,
-    max_base64_bytes: Option<usize>,
+    max_base64_bytes: usize,
     label: &str,
 ) -> Result<Option<LocalMedia>, ActionError> {
     if let Some(encoded) = raw.strip_prefix("base64://") {
+        let size_error = || {
+            ActionError::BadParam(format!(
+                "{label} must contain 1 byte to {}",
+                format_byte_limit(max_base64_bytes)
+            ))
+        };
+        let max_encoded_len = max_base64_bytes.div_ceil(3).saturating_mul(4);
+        if encoded.is_empty() || encoded.len() > max_encoded_len {
+            return Err(size_error());
+        }
         let bytes = STANDARD
             .decode(encoded)
             .map_err(|error| ActionError::BadParam(format!("invalid {label} base64: {error}")))?;
-        if let Some(limit) = max_base64_bytes
-            && (bytes.is_empty() || bytes.len() > limit)
-        {
-            return Err(ActionError::BadParam(format!(
-                "{label} must contain 1 byte to {} MiB",
-                limit / (1024 * 1024)
-            )));
+        if bytes.is_empty() || bytes.len() > max_base64_bytes {
+            return Err(size_error());
         }
         return Ok(Some(LocalMedia::Bytes(bytes.into())));
     }
@@ -163,5 +178,32 @@ impl MediaPipeline {
         self.materials
             .upload_explicit(image.as_memory()?, file_name)
             .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decode_local_media_enforces_base64_limits_and_formats_units() {
+        let err = decode_local_media("base64://", 10_000_000, "media image")
+            .err()
+            .expect("empty base64 must fail");
+        assert!(matches!(err, ActionError::BadParam(msg) if msg.contains("10 MB")));
+
+        let oversized_encoded = format!("base64://{}", "A".repeat(16));
+        let err = decode_local_media(&oversized_encoded, 10, "media image")
+            .err()
+            .expect("oversized base64 must fail before decode");
+        assert!(matches!(err, ActionError::BadParam(msg) if msg.contains("10 bytes")));
+
+        let err = decode_local_media("base64://", 10 * 1024 * 1024, "direct media")
+            .err()
+            .expect("empty direct media must fail");
+        assert!(matches!(err, ActionError::BadParam(msg) if msg.contains("10 MiB")));
+
+        let ok = decode_local_media("base64://YWJj", 3, "media image").unwrap();
+        assert!(matches!(ok, Some(LocalMedia::Bytes(bytes)) if bytes.as_ref() == b"abc"));
     }
 }

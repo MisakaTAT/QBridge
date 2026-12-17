@@ -136,7 +136,11 @@ pub(super) async fn upload_media_image(
     let uploaded = if media::is_http_url(file) {
         bridge.media.upload_material_url(file, name).await?
     } else {
-        match media::decode_local_media(file, None, "media image")? {
+        match media::decode_local_media(
+            file,
+            qbridge_qq::limits::MARKDOWN_IMAGE_MAX_BYTES,
+            "media image",
+        )? {
             Some(LocalMedia::Bytes(data)) => bridge.media.upload_material_bytes(data, name).await?,
             Some(LocalMedia::File(path)) => {
                 let file_name = name

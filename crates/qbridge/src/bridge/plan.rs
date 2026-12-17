@@ -455,7 +455,7 @@ fn direct_media(kind: MediaKind, media: &Media) -> Result<MediaPlan, ActionError
 fn media_source(kind: MediaKind, media: &Media) -> Result<(MediaSource, String), ActionError> {
     if let Some(local) = media::decode_local_media(
         &media.file,
-        Some(qbridge_qq::limits::DIRECT_MEDIA_MAX_BYTES),
+        qbridge_qq::limits::DIRECT_MEDIA_MAX_BYTES,
         "direct media",
     )? {
         return Ok(match local {

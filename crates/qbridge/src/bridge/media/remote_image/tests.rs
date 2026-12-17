@@ -159,16 +159,29 @@ async fn enforces_download_limits_for_known_and_streamed_lengths() {
 }
 
 #[tokio::test]
-async fn switches_from_proxy_to_direct_on_redirect_without_forwarding_credentials() {
-    let origin = Router::new().route(
-        "/image",
-        get(|request: Request| async move {
-            assert!(!request.headers().contains_key(PROXY_AUTHORIZATION));
-            PNG
-        }),
-    );
-    let (base, direct) = serve(origin).await;
-    let target = format!("{base}/image");
+async fn blocks_public_redirect_to_local_and_recognizes_local_ranges() {
+    let origin_hits = Arc::new(AtomicUsize::new(0));
+    let origin = Router::new()
+        .route(
+            "/image",
+            get({
+                let origin_hits = origin_hits.clone();
+                move |request: Request| {
+                    let origin_hits = origin_hits.clone();
+                    async move {
+                        origin_hits.fetch_add(1, Ordering::Relaxed);
+                        assert!(!request.headers().contains_key(PROXY_AUTHORIZATION));
+                        PNG
+                    }
+                }
+            }),
+        )
+        .route(
+            "/local-redirect",
+            get(|| async { Redirect::temporary("/image") }),
+        );
+    let (local_base, direct) = serve(origin).await;
+    let target = format!("{local_base}/image");
     let proxy = Router::new().route(
         "/image",
         get(move |request: Request| {
@@ -179,26 +192,47 @@ async fn switches_from_proxy_to_direct_on_redirect_without_forwarding_credential
             }
         }),
     );
-    let (base, proxy_task) = serve(proxy).await;
-    let proxy = reqwest::Proxy::all(base.replace("http://", "http://user:p%40ss@")).unwrap();
+    let (proxy_base, proxy_task) = serve(proxy).await;
+    let proxy = reqwest::Proxy::all(proxy_base.replace("http://", "http://user:p%40ss@")).unwrap();
     let images = downloader(Some(proxy));
+
+    // 公网 URL 重定向到回环/内网地址必须被拦截，且不会触发对本地目标的请求。
+    let err = images
+        .download("http://images.example.test/image")
+        .await
+        .err()
+        .expect("public redirect to loopback must fail");
+    assert!(matches!(err, ActionError::BadParam(msg) if msg.contains("local or private")));
+    assert_eq!(origin_hits.load(Ordering::Relaxed), 0);
+
+    // 调用方直接传入本地 URL 时仍走直连，且允许本地到局部路径的重定向且不携带代理凭据。
     assert_eq!(
         images
-            .download("http://images.example.test/image")
+            .download(&format!("{local_base}/local-redirect"))
             .await
             .unwrap()
             .bytes,
         PNG
     );
+    assert_eq!(origin_hits.load(Ordering::Relaxed), 1);
+
     for (url, expected) in [
         ("http://192.168.1.20:8080/image", true),
+        ("http://169.254.169.254/latest/meta-data", true),
+        ("http://0.0.0.0/image", true),
+        ("http://100.64.0.1/image", true),
         ("http://localhost:8080/image", true),
+        ("http://foo.localhost:8080/image", true),
         ("http://[::1]/image", true),
+        ("http://[::]/image", true),
+        ("http://[fd00::1]/image", true),
+        ("http://[fe80::1]/image", true),
+        ("http://[::ffff:169.254.169.254]/image", true),
         ("http://sub.example.test./image", true),
         ("http://example.test/image", false),
         ("http://example.test.other/image", false),
     ] {
-        assert_eq!(images.uses_material(url).unwrap(), expected);
+        assert_eq!(images.uses_material(url).unwrap(), expected, "url={url}");
     }
     direct.abort();
     proxy_task.abort();

@@ -79,14 +79,29 @@ pub(in crate::bridge) fn is_http_url(value: &str) -> bool {
     })
 }
 
+fn is_local_or_private_ipv4(ip: std::net::Ipv4Addr) -> bool {
+    let octets = ip.octets();
+    let is_cgnat = octets[0] == 100 && (octets[1] & 0b1100_0000) == 64;
+    ip.is_loopback() || ip.is_private() || ip.is_link_local() || ip.is_unspecified() || is_cgnat
+}
+
 fn direct_host(url: &Url) -> bool {
     match url.host() {
-        Some(Host::Ipv4(ip)) => ip.is_loopback() || ip.is_private(),
+        Some(Host::Ipv4(ip)) => is_local_or_private_ipv4(ip),
         Some(Host::Ipv6(ip)) => match IpAddr::V6(ip).to_canonical() {
-            IpAddr::V4(ip) => ip.is_loopback() || ip.is_private(),
-            IpAddr::V6(ip) => ip.is_loopback(),
+            IpAddr::V4(ip) => is_local_or_private_ipv4(ip),
+            IpAddr::V6(ip) => {
+                ip.is_loopback()
+                    || ip.is_unspecified()
+                    || ip.is_unique_local()
+                    || ip.is_unicast_link_local()
+            }
         },
-        Some(Host::Domain(host)) => host.trim_end_matches('.').eq_ignore_ascii_case("localhost"),
+        Some(Host::Domain(host)) => {
+            let trimmed = host.trim_end_matches('.');
+            trimmed.eq_ignore_ascii_case("localhost")
+                || trimmed.to_ascii_lowercase().ends_with(".localhost")
+        }
         None => false,
     }
 }
@@ -256,10 +271,16 @@ impl RemoteImages {
                 .ok_or_else(|| {
                     ActionError::BadParam("image redirect omitted a valid Location".into())
                 })?;
+            let previous_direct = direct_host(&url);
             url = url.join(location).map_err(|error| {
                 ActionError::BadParam(format!("invalid image redirect: {error}"))
             })?;
             check_scheme(&url)?;
+            if !previous_direct && direct_host(&url) {
+                return Err(ActionError::BadParam(
+                    "image redirect to local or private address is not allowed".into(),
+                ));
+            }
         }
         unreachable!()
     }
