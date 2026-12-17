@@ -10,6 +10,8 @@ export function validateNewPassword(password, confirm) {
   const p1 = String(password ?? "").trim();
   const p2 = String(confirm ?? "").trim();
   if (p1.length < 6) return "新密码长度至少为 6 位。";
+  if (!/^[\x21-\x7e]+$/.test(p1))
+    return "新密码仅支持可见 ASCII 字符（字母、数字和符号，不含空格）。";
   if (p1 !== p2) return "两次输入的密码不一致。";
   return null;
 }

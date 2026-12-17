@@ -90,14 +90,30 @@ async fn save_log_level_falls_back_in_setup_for_broken_toml_and_enforces_passwor
         .unwrap();
     assert_eq!(gated.status(), StatusCode::FORBIDDEN);
 
+    // In Setup mode with broken TOML, password change succeeds in memory without deadlocking recovery.
+    let changed = router(state.clone())
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/auth/change-password")
+                .header(header::AUTHORIZATION, "Bearer admin-password")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"new_password":"recovered-password"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(changed.status(), StatusCode::OK);
+    assert!(!state.must_change_password());
+    assert_eq!(state.token().await, "recovered-password");
+
     // Once password changed, broken TOML in Setup mode still lets in-memory log level update.
-    state.set_must_change_password(false);
     let ok = router(state)
         .oneshot(
             Request::builder()
                 .method(Method::PUT)
                 .uri("/api/logs/level")
-                .header(header::AUTHORIZATION, "Bearer admin-password")
+                .header(header::AUTHORIZATION, "Bearer recovered-password")
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(r#"{"level":"debug"}"#))
                 .unwrap(),
@@ -105,4 +121,80 @@ async fn save_log_level_falls_back_in_setup_for_broken_toml_and_enforces_passwor
         .await
         .unwrap();
     assert_eq!(ok.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn setup_mode_allows_inspecting_and_repairing_conflicting_mappings_file() {
+    let temp = tempfile::tempdir().unwrap();
+    let config_path = temp.path().join("qbridge.toml");
+    let mappings_path = temp.path().join("mappings.toml");
+    let address = "127.0.0.1:0".parse().unwrap();
+    let mut cfg = Config::starter_template(address);
+    cfg.self_id = 10000;
+    cfg.identity.mapping_file = mappings_path.clone();
+    cfg.save(&config_path).unwrap();
+    // Write a mappings.toml that conflicts with self_id = 10000.
+    std::fs::write(&mappings_path, "[users]\nUSER_A = 10000\nUSER_B = 10000\n").unwrap();
+
+    let (reload, _receiver) = mpsc::channel(1);
+    let state = WebState::new(
+        config_path,
+        address,
+        "admin-password".into(),
+        false,
+        false,
+        RuntimeState::Setup {
+            last_error: Some("mapping conflict".into()),
+        },
+        reload,
+    );
+
+    let listed = router(state.clone())
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/mappings")
+                .header(header::AUTHORIZATION, "Bearer admin-password")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(listed.status(), StatusCode::OK);
+
+    // Rebinding USER_A to a valid non-conflicting ID succeeds even while USER_B still conflicts.
+    let rebound = router(state.clone())
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/mappings")
+                .header(header::AUTHORIZATION, "Bearer admin-password")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"kind":"user","openid":"USER_A","id":"10001"}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rebound.status(), StatusCode::OK);
+
+    // Deleting the second conflicting entry succeeds and leaves a valid mappings.toml.
+    let deleted = router(state)
+        .oneshot(
+            Request::builder()
+                .method(Method::DELETE)
+                .uri("/api/mappings")
+                .header(header::AUTHORIZATION, "Bearer admin-password")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"kind":"user","openid":"USER_B"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(deleted.status(), StatusCode::OK);
+
+    let repaired = crate::store::CustomMappings::load(&mappings_path, 10000).unwrap();
+    assert_eq!(repaired.users.get("USER_A"), Some(&10001));
+    assert!(!repaired.users.contains_key("USER_B"));
 }

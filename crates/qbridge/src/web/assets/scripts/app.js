@@ -357,9 +357,12 @@ import { mountSecretField } from "./secret.js";
       sessionStorage.setItem(TOKEN_KEY, token);
       $("init-new-pwd").value = "";
       $("init-confirm-pwd").value = "";
-      status.must_change_password = false;
-      toast("密码已修改，请继续配置 QQ 官方参数");
-      showInitStep(2);
+      await loadAll();
+      toast(
+        $("view-init").hidden
+          ? "密码已修改"
+          : "密码已修改，请继续配置 QQ 官方参数",
+      );
     } catch (err) {
       if (err instanceof Unauthorized) return;
       $("init-pwd-error").textContent = err.message;
@@ -454,8 +457,14 @@ import { mountSecretField } from "./secret.js";
 
   async function toLogin(msg = "") {
     token = "";
+    status = null;
     configResp = null;
+    settings.reset();
     $("map-search").value = "";
+    $("init-new-pwd").value = "";
+    $("init-confirm-pwd").value = "";
+    $("init-appid").value = "";
+    initSecret.reset({ mode: "unset" });
     sessionStorage.removeItem(TOKEN_KEY);
     $("login-error").hidden = !msg;
     $("login-error").textContent = msg;

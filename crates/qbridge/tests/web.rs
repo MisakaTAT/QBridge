@@ -897,14 +897,16 @@ async fn rate_limits_failed_auth_sets_security_headers_and_gates_mappings_read()
     assert_eq!(gated.status(), 403);
     assert_eq!(gated.headers()["cache-control"], "no-store");
 
-    let short_cjk = client
-        .post(server.url("/api/auth/change-password"))
-        .bearer_auth("initial-password")
-        .json(&json!({"new_password": "密码"}))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(short_cjk.status(), 400);
+    for invalid_password in ["密码", "我的管理密码", "abc def", "abc\ndef"] {
+        let resp = client
+            .post(server.url("/api/auth/change-password"))
+            .bearer_auth("initial-password")
+            .json(&json!({"new_password": invalid_password}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 400, "password={invalid_password:?}");
+    }
 
     for _ in 0..6 {
         let resp = client

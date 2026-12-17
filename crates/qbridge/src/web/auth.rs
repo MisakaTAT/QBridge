@@ -4,6 +4,7 @@ use super::WebState;
 use crate::{
     config::{Error as ConfigError, Secret, WebConfig},
     infra::constant_time_eq,
+    management::RuntimeState,
 };
 use axum::{
     Json,
@@ -274,6 +275,11 @@ async fn persist_password(state: WebState, request: ChangePasswordRequest) -> We
             "新密码长度至少为 {MIN_PASSWORD_LEN} 位"
         )));
     }
+    if !new_password.bytes().all(|byte| byte.is_ascii_graphic()) {
+        return Err(WebError::bad_request(
+            "新密码仅支持可见 ASCII 字符（字母、数字和符号，不含空格）",
+        ));
+    }
     let current = state.token.read().await.clone();
     if state.must_change_password() && constant_time_eq(new_password.as_bytes(), current.as_bytes())
     {
@@ -281,11 +287,16 @@ async fn persist_password(state: WebState, request: ChangePasswordRequest) -> We
     }
 
     // 若配置文件已存在，同步持久化新密码到 [web].token。
+    // 恢复模式下若配置文件存在 TOML 语法错误，允许先完成改密，再由后续 PUT /api/config 一并持久化。
+    let in_setup = matches!(*state.runtime.read().await, RuntimeState::Setup { .. });
     let controller = state.config.clone();
     let password_for_save = new_password.clone();
     let persisted = tokio::task::spawn_blocking(move || -> Result<bool, ConfigError> {
-        let Some(mut config) = controller.load()? else {
-            return Ok(false);
+        let mut config = match controller.load() {
+            Ok(Some(config)) => config,
+            Ok(None) => return Ok(false),
+            Err(ConfigError::Toml(_)) if in_setup => return Ok(false),
+            Err(error) => return Err(error),
         };
         let web = config.web.get_or_insert(WebConfig {
             enabled: true,

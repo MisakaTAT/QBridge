@@ -438,8 +438,27 @@ export function createSettings({
     }
   });
 
+  function reset() {
+    rws = [];
+    posts = [];
+    renderRws();
+    renderPosts();
+    for (const field of Object.values(secrets)) {
+      field.reset({ mode: "unset" });
+    }
+    for (const el of $("settings-root").querySelectorAll("input, textarea")) {
+      if (el.type === "checkbox" || el.type === "radio") {
+        el.checked = false;
+      } else {
+        el.value = "";
+      }
+    }
+    setDirty(false);
+  }
+
   return {
     fillSettings,
+    reset,
     get dirty() {
       return dirty;
     },

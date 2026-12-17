@@ -41,14 +41,22 @@ test("isPositiveI64 checks inclusive [1, MAX_I64] decimal strings", () => {
   assert.equal(isPositiveI64(123), false);
 });
 
-test("validateNewPassword enforces trimmed minimum length and confirmation", () => {
+test("validateNewPassword enforces trimmed minimum length, visible ASCII, and confirmation", () => {
   assert.equal(validateNewPassword("12345", "12345"), "新密码长度至少为 6 位。");
   assert.equal(
     validateNewPassword("   123   ", "   123   "),
     "新密码长度至少为 6 位。",
   );
+  assert.equal(
+    validateNewPassword("我的管理密码", "我的管理密码"),
+    "新密码仅支持可见 ASCII 字符（字母、数字和符号，不含空格）。",
+  );
+  assert.equal(
+    validateNewPassword("abc def", "abc def"),
+    "新密码仅支持可见 ASCII 字符（字母、数字和符号，不含空格）。",
+  );
   assert.equal(validateNewPassword("abcdef", "abcdeg"), "两次输入的密码不一致。");
-  assert.equal(validateNewPassword("  abcdef  ", "abcdef"), null);
+  assert.equal(validateNewPassword("  Abc123!@#  ", "Abc123!@#"), null);
 });
 
 test("createApi invokes onUnauthorized with message and filters stale or aborted requests", async () => {
