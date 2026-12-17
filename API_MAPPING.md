@@ -35,7 +35,7 @@ OneBot v11 共 38 个标准动作，QBridge 已实现 22 个标准动作及 `.ha
 | `set_group_ban` | 群成员禁言；`duration` 单位为秒，`0` 表示解除禁言 |
 | `set_group_kick` | 移出群成员；`reject_add_request` 或 `add_blacklist` 为真时同步加入群黑名单 |
 | `set_group_add_request` | 仅支持 `sub_type=add`；原样回传由 QBridge 生成的 `flag` |
-| `get_login_info` | 返回配置的 `self_id` 与机器人昵称（Gateway 来自 `READY`，Webhook 等场景首次调用按需拉取 `GET /users/@me`） |
+| `get_login_info` | 返回配置的 `self_id` 与机器人昵称（Gateway 来自 `READY`，Webhook 启动时后台自动同步 `GET /users/@me`，未同步完成时首次调用按需拉取） |
 | `get_status` | `online`/`good` 反映 QQ 事件源连接状态；`identity` 返回映射与资料统计；`event_delivery` 返回 HTTP POST 上报状态（见第 7 节） |
 | `get_version_info` | 返回 `app_name="qbridge"`、`app_version`、`protocol_version="v11"` |
 | `can_send_image` | 固定返回 `{"yes": true}` |
@@ -214,7 +214,6 @@ OneBot v11 共 38 个标准动作，QBridge 已实现 22 个标准动作及 `.ha
 | 406 | POST 的 `Content-Type` 既不是 `application/json` 也不是 `application/x-www-form-urlencoded` |
 | 408 | 15 秒内未读完已鉴权的 POST 请求体 |
 | 413 | 请求体超过 `limits.max_body_bytes` |
-| 503 | HTTP 动作请求达到 256 个并发上限 |
 
 ### WebSocket 与 HTTP POST 投递细节
 
@@ -226,7 +225,7 @@ WebSocket 请求格式：
 
 - 单条 WebSocket 连接最多并发执行 64 个动作请求；事件广播消费落后时断开该连接并记录原因。有订阅者时，消息写入广播队列即视为已投递，不代表客户端已处理完毕。
 - HTTP POST 上报 JSON，请求头含 `X-Self-ID`，配置 `secret` 时附带 `X-Signature: sha1=<hex>`；仅在收到 `2xx` 后执行响应体中的快速操作（消息回复与群成员操作绑定原始入站消息的 OpenID）。超时重试或进程在记录投递结果前退出时可能重复上报。
-- HTTP POST 按目标地址持久化普通消息的上报进度，收到 `2xx`、重试耗尽或消息过期后停止发送。每批最多上报 8 条消息后穿插处理 1 条内存队列中的通知或心跳，两类事件不保证严格顺序，进程退出时内存队列中的通知/心跳可能丢失。
+- HTTP POST 按目标地址持久化普通消息的上报进度，收到 `2xx`、重试耗尽或消息过期后停止发送。每批最多读取 8 条消息，每上报 2 条消息或间隔 2 秒穿插处理 1 条内存队列中的通知或心跳，并分批刷盘确认进度；两类事件不保证严格顺序，进程退出时内存队列中的通知/心跳可能丢失。
 
 ### HTTP POST 上报状态
 
